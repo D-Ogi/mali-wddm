@@ -55,6 +55,7 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
 {
     ULONG i;
     ULONG j;
+    ULONG memIdx = 0u;
     PHYSICAL_ADDRESS foundBase;
     SIZE_T           foundLen = 0u;
     ULONG            rawGpuId;
@@ -64,14 +65,34 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
     }
 
     foundBase.QuadPart = 0;
-    for (i = 0u; i < TranslatedResources->Count && foundLen == 0u; i++) {
+    for (i = 0u; i < TranslatedResources->Count; i++) {
         PCM_FULL_RESOURCE_DESCRIPTOR full = &TranslatedResources->List[i];
         for (j = 0u; j < full->PartialResourceList.Count; j++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &full->PartialResourceList.PartialDescriptors[j];
-            if (desc->Type == CmResourceTypeMemory && desc->u.Memory.Length >= 0x4000u) {
-                foundBase = desc->u.Memory.Start;
-                foundLen  = desc->u.Memory.Length;
-                break;
+            if (desc->Type == CmResourceTypeMemory) {
+                if (memIdx == 0u && desc->u.Memory.Length >= 0x4000u) {
+                    foundBase = desc->u.Memory.Start;
+                    foundLen  = desc->u.Memory.Length;
+                } else if (memIdx == 1u && desc->u.Memory.Length >= 0x2000u && !Ctx->VopMmioVa) {
+                    Ctx->VopMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
+                        desc->u.Memory.Start,
+                        desc->u.Memory.Length,
+                        PAGE_READWRITE | PAGE_NOCACHE);
+                    if (Ctx->VopMmioVa) {
+                        Ctx->VopMmioPhys  = desc->u.Memory.Start;
+                        Ctx->VopMmioBytes = desc->u.Memory.Length;
+                    }
+                } else if (memIdx == 2u && desc->u.Memory.Length >= 0x1000u && !Ctx->PmuMmioVa) {
+                    Ctx->PmuMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
+                        desc->u.Memory.Start,
+                        desc->u.Memory.Length,
+                        PAGE_READWRITE | PAGE_NOCACHE);
+                    if (Ctx->PmuMmioVa) {
+                        Ctx->PmuMmioPhys  = desc->u.Memory.Start;
+                        Ctx->PmuMmioBytes = desc->u.Memory.Length;
+                    }
+                }
+                memIdx++;
             }
         }
     }
@@ -131,9 +152,20 @@ VOID MagiUnmapMaliMmio(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     if (Ctx->MaliMmioVa && Ctx->MaliMmioBytes > 0u) {
         MmUnmapIoSpace((PVOID)Ctx->MaliMmioVa, Ctx->MaliMmioBytes);
     }
+    if (Ctx->VopMmioVa && Ctx->VopMmioBytes > 0u) {
+        MmUnmapIoSpace((PVOID)Ctx->VopMmioVa, Ctx->VopMmioBytes);
+    }
+    if (Ctx->PmuMmioVa && Ctx->PmuMmioBytes > 0u) {
+        MmUnmapIoSpace((PVOID)Ctx->PmuMmioVa, Ctx->PmuMmioBytes);
+    }
     Ctx->MaliMmioVa    = NULL;
     Ctx->MaliMmioBytes = 0u;
+    Ctx->VopMmioVa     = NULL;
+    Ctx->VopMmioBytes  = 0u;
+    Ctx->PmuMmioVa     = NULL;
+    Ctx->PmuMmioBytes  = 0u;
     Ctx->MaliProbed    = FALSE;
+    Ctx->GpuPowered    = FALSE;
 }
 
 NTSTATUS APIENTRY MagiQueryAdapterInfo(
@@ -232,6 +264,67 @@ NTSTATUS APIENTRY MagiEscape(
             rep.MmIoReadCount = ctx->MmIoReadCount;
             rep.DisplayActive = ctx->DisplayActive ? 1u : 0u;
             rep.MaliProbed    = ctx->MaliProbed ? 1u : 0u;
+            RtlCopyMemory(payload, &rep, sizeof(rep));
+            hdr->payload_bytes = (uint32_t)sizeof(rep);
+            hdr->status        = (int32_t)STATUS_SUCCESS;
+            return STATUS_SUCCESS;
+        }
+
+        case MAGI_ESC_OP_SUBMIT_JOB:
+        {
+            magi_job_submit_req_t * req;
+            NTSTATUS st;
+            if (avail < sizeof(magi_job_submit_req_t)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            req = (magi_job_submit_req_t *)payload;
+            req->out_fence_id = ++ctx->NextEscapeFence;
+            st = MagiJmSubmitJobChain(
+                ctx,
+                req->slot,
+                req->as_id,
+                req->jc_gpu_va,
+                req->affinity_mask,
+                req->out_fence_id);
+            hdr->payload_bytes = (uint32_t)sizeof(magi_job_submit_req_t);
+            hdr->status        = (int32_t)st;
+            return st;
+        }
+
+        case MAGI_ESC_OP_WAIT_FENCE:
+        {
+            magi_fence_wait_req_t * req;
+            if (avail < sizeof(magi_fence_wait_req_t)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            req = (magi_fence_wait_req_t *)payload;
+            if (req->slot >= MAGI_NUM_GPU_NODES) {
+                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+            }
+            req->completed_fence = ctx->JmSlots[req->slot].LastCompletedFence;
+            hdr->payload_bytes   = (uint32_t)sizeof(magi_fence_wait_req_t);
+            hdr->status          = (int32_t)STATUS_SUCCESS;
+            return STATUS_SUCCESS;
+        }
+
+        case MAGI_ESC_OP_GET_VOP_INFO:
+        {
+            magi_vop_info_reply_t rep;
+            if (avail < sizeof(rep)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            RtlZeroMemory(&rep, sizeof(rep));
+            rep.active_fb_phys     = ctx->ActiveFbPhys ? ctx->ActiveFbPhys : (ULONGLONG)ctx->PostDisplay.PhysicAddress.QuadPart;
+            rep.width              = ctx->PostDisplay.Width;
+            rep.height             = ctx->PostDisplay.Height;
+            rep.pitch              = ctx->PostDisplay.Pitch;
+            rep.vop_hw_flip_active = ctx->VopHwFlipActive ? 1u : 0u;
+            rep.vop_win_mst_offset = ctx->VopWinMstOffset;
+            rep.vsync_count        = ctx->VSyncCount;
             RtlCopyMemory(payload, &rep, sizeof(rep));
             hdr->payload_bytes = (uint32_t)sizeof(rep);
             hdr->status        = (int32_t)STATUS_SUCCESS;

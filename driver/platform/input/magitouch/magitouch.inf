@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 KMDF + VHF Multi-Touch HID Driver for Silead GSL3673 (DOOGEE U10, ACPI\RKCP3673).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = HIDClass
+ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
+Provider    = %MagiMfg%
+CatalogFile = magitouch.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magitouch.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0
+
+[Standard.NTARM64.10.0]
+%MagiTouch.DeviceDesc% = MagiTouch_Inst, ACPI\RKCP3673
+
+[MagiTouch_Inst.NTARM64]
+CopyFiles = MagiTouch_CopyFiles
+
+[MagiTouch_Inst.NTARM64.HW]
+AddReg = MagiTouch_VhfLowerFilter
+
+[MagiTouch_VhfLowerFilter]
+HKR,,"LowerFilters",0x00010000,"vhf"
+
+[MagiTouch_CopyFiles]
+magitouch.sys
+
+[MagiTouch_Inst.NTARM64.Services]
+AddService = magitouch, 0x00000002, MagiTouch_Service_Inst
+
+[MagiTouch_Service_Inst]
+DisplayName   = %MagiTouch.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\magitouch.sys
+
+[MagiTouch_Inst.NTARM64.Wdf]
+KmdfService = magitouch, MagiTouch_WdfSect
+
+[MagiTouch_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+MagiMfg               = "Magi (mali-wddm)"
+DiskName              = "Magi ARM64 Touch Driver Media"
+MagiTouch.DeviceDesc  = "Magi Silead GSL3673 Multi-Touch Digitizer (I2C2)"
+MagiTouch.ServiceDesc = "Magi Silead GSL3673 KMDF/VHF Multi-Touch Driver"

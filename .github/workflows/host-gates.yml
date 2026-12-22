@@ -66,6 +66,41 @@ jobs:
             -o build/host-tests/acpi_check_test
           ./build/host-tests/acpi_check_test
 
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/common/board/board_identity.c driver/common/board/test/board_identity_test.c \
+            -o build/host-tests/board_identity_test
+          ./build/host-tests/board_identity_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/kmd/adapter_owner.c driver/kmd/test/adapter_owner_test.c \
+            -o build/host-tests/adapter_owner_test
+          ./build/host-tests/adapter_owner_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/storage/rk3562emmc/rk3562emmc_scsi.c driver/platform/storage/rk3562emmc/test/rk3562emmc_test.c \
+            -o build/host-tests/rk3562emmc_test
+          ./build/host-tests/rk3562emmc_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/input/magitouch/magitouch_hid.c driver/platform/input/magitouch/test/magitouch_test.c \
+            -o build/host-tests/magitouch_test
+          ./build/host-tests/magitouch_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/bt/magibt/magibt_hci.c driver/platform/bt/magibt/test/magibt_test.c \
+            -o build/host-tests/magibt_test
+          ./build/host-tests/magibt_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/net/magiwifi/magiwifi_sdio.c driver/platform/net/magiwifi/test/magiwifi_test.c \
+            -o build/host-tests/magiwifi_test
+          ./build/host-tests/magiwifi_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/dualboot/android_bcb.c driver/platform/dualboot/test/android_bcb_test.c \
+            -o build/host-tests/android_bcb_test
+          ./build/host-tests/android_bcb_test
+
       - name: Check prose style hygiene (no em dashes)
         run: |
           python3 -c '

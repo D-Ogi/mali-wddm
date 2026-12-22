@@ -1,0 +1,66 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 KMDF Bluetooth HCI Transport Driver (BTHX) for SeekWave SKW6621S (ACPI\RKCP662B).
+; Pairs directly with Microsoft inbox bthport.sys for native Windows 11 Bluetooth 5.x support.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Bluetooth
+ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Provider    = %MagiMfg%
+CatalogFile = magibt.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magibt.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0
+
+[Standard.NTARM64.10.0]
+%MagiBt.DeviceDesc% = MagiBt_Inst, ACPI\RKCP662B
+
+[MagiBt_Inst.NTARM64]
+Include   = bth.inf
+Needs     = BthPort3.NT
+CopyFiles = MagiBt_CopyFiles
+
+[MagiBt_CopyFiles]
+magibt.sys
+
+[MagiBt_Inst.NTARM64.HW]
+AddReg = MagiBt_LowerFilter
+
+[MagiBt_LowerFilter]
+HKR,,"LowerFilters",0x00010000,"magibt"
+
+[MagiBt_Inst.NTARM64.Services]
+Include    = bth.inf
+Needs      = BthPort3.NT.Services
+AddService = magibt, 0x00000000, MagiBt_Service_Inst
+
+[MagiBt_Service_Inst]
+DisplayName   = %MagiBt.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\magibt.sys
+
+[MagiBt_Inst.NTARM64.Wdf]
+KmdfService = magibt, MagiBt_WdfSect
+
+[MagiBt_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+MagiMfg            = "Magi (mali-wddm)"
+DiskName           = "Magi ARM64 Bluetooth Driver Media"
+MagiBt.DeviceDesc  = "Magi SeekWave SKW6621S Bluetooth 5.x UART HCI Radio"
+MagiBt.ServiceDesc = "Magi SeekWave SKW6621S BTHX HCI Transport"

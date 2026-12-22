@@ -12,6 +12,9 @@
 #define MAGI_CAP_FLAG_JM_SUBMIT      (1u << 1)
 #define MAGI_CAP_FLAG_LPAE_MMU       (1u << 2)
 #define MAGI_CAP_FLAG_COHERENT_IO    (1u << 3)
+#define MAGI_CAP_FLAG_FULL_WDDM      (1u << 4)
+#define MAGI_CAP_FLAG_VOP_HW_FLIP    (1u << 5)
+#define MAGI_CAP_FLAG_SCMI_DVFS      (1u << 6)
 #define MAGI_CAP_FLAG_LAB_FLAVOUR    (1u << 31)
 
 typedef struct magi_adapter_caps_v1 {

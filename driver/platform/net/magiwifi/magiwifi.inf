@@ -1,0 +1,61 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 NDIS 6.80 SDIO Wi-Fi Miniport for SeekWave SKW6621S (DOOGEE U10, ACPI\RKCP6621).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %MagiMfg%
+CatalogFile = magiwifi.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magiwifi.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0
+
+[Standard.NTARM64.10.0]
+%MagiWifi.DeviceDesc% = MagiWifi_Inst, ACPI\RKCP6621
+
+[MagiWifi_Inst.NTARM64]
+Characteristics = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType         = 15   ; PNPBus
+*IfType         = 71   ; IF_TYPE_IEEE80211
+*MediaType      = 16   ; NdisMediumNative802_11
+*PhysicalMediaType = 9 ; NdisPhysicalMediumNative802_11
+CopyFiles       = MagiWifi_CopyFiles
+AddReg          = MagiWifi_Reg
+
+[MagiWifi_Reg]
+HKR, Ndi,            Service,    0, "magiwifi"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "wlan,ethernet,vwifi"
+
+[MagiWifi_CopyFiles]
+magiwifi.sys
+
+[MagiWifi_Inst.NTARM64.Services]
+AddService = magiwifi, 0x00000002, MagiWifi_Service_Inst
+
+[MagiWifi_Service_Inst]
+DisplayName    = %MagiWifi.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\magiwifi.sys
+LoadOrderGroup = NDIS
+
+[Strings]
+MagiMfg              = "Magi (mali-wddm)"
+DiskName             = "Magi ARM64 Wi-Fi Driver Media"
+MagiWifi.DeviceDesc  = "Magi SeekWave SKW6621S Wi-Fi 6 SDIO Adapter"
+MagiWifi.ServiceDesc = "Magi SeekWave SKW6621S NDIS Wi-Fi Miniport"

@@ -6,8 +6,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+. (Join-Path $RepoRoot "tools\common\magi_root.ps1")
+$WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "build\efi-arm64"
+    $OutDir = Join-Path $WorkspaceRoot "build\efi-arm64"
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 

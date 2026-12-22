@@ -10,12 +10,14 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+. (Join-Path $RepoRoot "tools\common\magi_root.ps1")
+$WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
 
 if ([string]::IsNullOrWhiteSpace($Kits)) {
-    $Kits = Join-Path $RepoRoot "toolchain\nuget"
+    $Kits = Join-Path $WorkspaceRoot "toolchain\nuget"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) {
-    $OutDir = Join-Path $RepoRoot "build\kmd-arm64-$Flavour"
+    $OutDir = Join-Path $WorkspaceRoot "build\kmd-arm64-$Flavour"
 }
 
 $wdkRoot    = Join-Path $Kits "microsoft.windows.wdk.arm64\c"
@@ -41,8 +43,15 @@ if ($LASTEXITCODE -ne 0) { throw "driver/kmd/mali_regs.generated.h is stale" }
 
 $sources = @(
     "entry.c",
+    "adapter_owner.c",
+    "..\common\board\board_identity.c",
     "display_gop.c",
     "mali_mmio.c",
+    "mali_power.c",
+    "mali_mmu.c",
+    "mali_jm.c",
+    "vop_display.c",
+    "wddm_full.c",
     "mali_gpu_id.c",
     "mali_profile.c",
     "mali_lpae.c"
@@ -81,7 +90,7 @@ Write-Host "==> Compiling magikmd.sys (ARM64, flavour=$Flavour, WDK=$KitVersion)
 $objs = @()
 foreach ($src in $sources) {
     $srcPath = Join-Path $PSScriptRoot $src
-    $objPath = Join-Path $objDir ([IO.Path]::ChangeExtension($src, ".obj"))
+    $objPath = Join-Path $objDir (([IO.Path]::GetFileNameWithoutExtension($src)) + ".obj")
     & $clangCl @ccFlags "/Fo$objPath" $srcPath
     if ($LASTEXITCODE -ne 0) { throw "Compile failed: $src" }
     $objs += $objPath

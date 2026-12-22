@@ -10,8 +10,10 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$AcpiDir  = Join-Path $RepoRoot "build\acpi-rk3562"
-$OutDir   = Join-Path $RepoRoot "build\edk2-rk3562"
+. (Join-Path $RepoRoot "tools\common\magi_root.ps1")
+$WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
+$AcpiDir  = Join-Path $WorkspaceRoot "build\acpi-rk3562"
+$OutDir   = Join-Path $WorkspaceRoot "build\edk2-rk3562"
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 if (-not (Test-Path (Join-Path $Edk2Dir "edksetup.bat"))) {

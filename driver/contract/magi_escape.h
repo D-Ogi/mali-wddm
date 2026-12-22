@@ -9,10 +9,40 @@
 #define MAGI_ESCAPE_VERSION    1u
 
 typedef enum magi_escape_op {
-    MAGI_ESC_OP_QUERY_IDENTITY = 1u, /* Read-only adapter and GPU_ID query (release allowed) */
-    MAGI_ESC_OP_QUERY_STATS    = 2u, /* Read-only submission and fault counters (release allowed) */
+    MAGI_ESC_OP_QUERY_IDENTITY = 1u,      /* Read-only adapter and GPU_ID query (release allowed) */
+    MAGI_ESC_OP_QUERY_STATS    = 2u,      /* Read-only submission and fault counters (release allowed) */
+    MAGI_ESC_OP_SUBMIT_JOB     = 3u,      /* Submit Bifrost JM job chain (JS0/JS1/JS2) */
+    MAGI_ESC_OP_WAIT_FENCE     = 4u,      /* Wait/poll completed fence on a JM slot */
+    MAGI_ESC_OP_GET_VOP_INFO   = 5u,      /* Query VOP2 scanout/VSync state */
     MAGI_ESC_OP_LAB_MMIO_READ  = 0x1001u, /* Gated: MAGI_WDDM_LAB_FLAVOUR only */
 } magi_escape_op_t;
+
+typedef struct magi_job_submit_req {
+    uint32_t slot;            /* 0=Fragment(JS0), 1=Vertex/Tiler(JS1), 2=Compute(JS2) */
+    uint32_t as_id;           /* Hardware address space 0..7 */
+    uint64_t jc_gpu_va;       /* 64-byte aligned Bifrost Job Chain GPU virtual address */
+    uint64_t affinity_mask;   /* Core affinity bitmask (0 = all ready cores) */
+    uint32_t config_flags;    /* Optional flush/clean bits */
+    uint32_t out_fence_id;    /* Assigned monotonic submission fence */
+} magi_job_submit_req_t;
+
+typedef struct magi_fence_wait_req {
+    uint32_t slot;            /* 0..2 */
+    uint32_t target_fence;    /* Target fence to check/wait */
+    uint32_t timeout_ms;      /* Bounded wait in ms (0 = non-blocking poll) */
+    uint32_t completed_fence; /* Latest retired hardware fence */
+} magi_fence_wait_req_t;
+
+typedef struct magi_vop_info_reply {
+    uint64_t active_fb_phys;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch;
+    uint32_t vop_hw_flip_active;
+    uint32_t vop_win_mst_offset;
+    uint32_t vsync_count;
+    uint32_t reserved;
+} magi_vop_info_reply_t;
 
 typedef struct magi_escape_header {
     uint32_t magic;

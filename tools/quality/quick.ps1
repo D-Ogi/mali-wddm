@@ -6,7 +6,9 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$BuildDir = Join-Path $RepoRoot "build\host-tests"
+. (Join-Path $RepoRoot "tools\common\magi_root.ps1")
+$WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
+$BuildDir = Join-Path $WorkspaceRoot "build\host-tests"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
 Write-Host "==> 1. Python unit tests (regcalc, facts, acpi, boot-kit)"
@@ -24,19 +26,19 @@ if ($LASTEXITCODE -ne 0) { throw "facts pages are stale" }
 Write-Host "==> 3. ACPI 6.5 table generation and ACPICA iasl round-trip verification"
 & python (Join-Path $RepoRoot "tools\acpi\build_acpi_tables.py") `
     --board (Join-Path $RepoRoot "firmware\rk3562-edk2\AcpiTables\board_rk3562.json") `
-    --out (Join-Path $RepoRoot "build\acpi-rk3562") `
+    --out (Join-Path $WorkspaceRoot "build\acpi-rk3562") `
     --verify
 if ($LASTEXITCODE -ne 0) { throw "RK3562 ACPI verification failed" }
 
 & python (Join-Path $RepoRoot "tools\acpi\build_acpi_tables.py") `
     --board (Join-Path $RepoRoot "firmware\rk3562-edk2\AcpiTables\board_rk3566_template.json") `
-    --out (Join-Path $RepoRoot "build\acpi-rk3566") `
+    --out (Join-Path $WorkspaceRoot "build\acpi-rk3566") `
     --verify
 if ($LASTEXITCODE -ne 0) { throw "RK3566 template ACPI verification failed" }
 
 & python (Join-Path $RepoRoot "tools\acpi\build_acpi_tables.py") `
     --board (Join-Path $RepoRoot "firmware\rk3562-edk2\AcpiTables\board_allwinner_a53_g31_template.json") `
-    --out (Join-Path $RepoRoot "build\acpi-allwinner-a53") `
+    --out (Join-Path $WorkspaceRoot "build\acpi-allwinner-a53") `
     --verify
 if ($LASTEXITCODE -ne 0) { throw "Allwinner A53 G31 template ACPI verification failed" }
 
@@ -72,6 +74,55 @@ $tests = @(
             "tools\efi\magi-stage\src\acpi_check.c",
             "tools\efi\magi-stage\test\acpi_check_test.c"
         )
+    },
+    @{
+        Name = "board_identity_test"
+        Src  = @(
+            "driver\common\board\board_identity.c",
+            "driver\common\board\test\board_identity_test.c"
+        )
+    },
+    @{
+        Name = "adapter_owner_test"
+        Src  = @(
+            "driver\kmd\adapter_owner.c",
+            "driver\kmd\test\adapter_owner_test.c"
+        )
+    },
+    @{
+        Name = "rk3562emmc_test"
+        Src  = @(
+            "driver\platform\storage\rk3562emmc\rk3562emmc_scsi.c",
+            "driver\platform\storage\rk3562emmc\test\rk3562emmc_test.c"
+        )
+    },
+    @{
+        Name = "magitouch_test"
+        Src  = @(
+            "driver\platform\input\magitouch\magitouch_hid.c",
+            "driver\platform\input\magitouch\test\magitouch_test.c"
+        )
+    },
+    @{
+        Name = "magibt_test"
+        Src  = @(
+            "driver\platform\bt\magibt\magibt_hci.c",
+            "driver\platform\bt\magibt\test\magibt_test.c"
+        )
+    },
+    @{
+        Name = "magiwifi_test"
+        Src  = @(
+            "driver\platform\net\magiwifi\magiwifi_sdio.c",
+            "driver\platform\net\magiwifi\test\magiwifi_test.c"
+        )
+    },
+    @{
+        Name = "android_bcb_test"
+        Src  = @(
+            "driver\platform\dualboot\android_bcb.c",
+            "driver\platform\dualboot\test\android_bcb_test.c"
+        )
     }
 )
 
@@ -85,7 +136,7 @@ foreach ($t in $tests) {
 }
 
 $clangCl = Join-Path $LlvmBin "clang-cl.exe"
-$wdkHdr  = Join-Path $RepoRoot "toolchain\nuget\microsoft.windows.wdk.arm64\c\Include\10.0.26100.0\km\dispmprt.h"
+$wdkHdr  = Join-Path $WorkspaceRoot "toolchain\nuget\microsoft.windows.wdk.arm64\c\Include\10.0.26100.0\km\dispmprt.h"
 
 if (Test-Path $clangCl) {
     Write-Host "==> 5. ARM64 UEFI stage cross-build (magi-stage.efi)"
@@ -96,13 +147,27 @@ if (Test-Path $clangCl) {
 }
 
 if ((Test-Path $clangCl) -and (Test-Path $wdkHdr)) {
-    Write-Host "==> 6. ARM64 WDDM KMD cross-build + PE/HVCI/flavour gate (release + lab)"
+    Write-Host "==> 6. ARM64 WDDM/Platform Driver & Tool cross-builds + PE/HVCI/flavour gate"
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\kmd\build.ps1") -Flavour release -LlvmBin $LlvmBin
     if ($LASTEXITCODE -ne 0) { throw "magikmd.sys release build failed" }
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\kmd\build.ps1") -Flavour lab -LlvmBin $LlvmBin
     if ($LASTEXITCODE -ne 0) { throw "magikmd.sys lab build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\umd\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magiumd.dll build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\icd\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magi_vk_icd.dll build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\storage\rk3562emmc\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "rk3562emmc.sys build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\input\magitouch\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magitouch.sys build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\bt\magibt\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magibt.sys build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\net\magiwifi\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magiwifi.sys build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\dualboot\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "MagiBootSwitch.exe build failed" }
 } else {
-    Write-Host "==> 6. Skipping ARM64 magikmd.sys cross-build (run tools/toolchain/setup_arm64_wdk.ps1)"
+    Write-Host "==> 6. Skipping ARM64 driver cross-builds (run tools/toolchain/setup_arm64_wdk.ps1)"
 }
 
 if ($WithQemu) {

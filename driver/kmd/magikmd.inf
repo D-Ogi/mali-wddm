@@ -1,8 +1,12 @@
 ; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 ;
-; Magi ARM64 Windows 11 WDDM Display-Only Driver (Stage M3/M4)
-; Matches Arm Mali Bifrost GPUs exposed via ACPI across RK3562 (DOOGEE U10), RK3566, RK3568,
+; Magi ARM64 Windows 11 Full WDDM 2.0+ GPU Driver (magikmd.sys + magiumd.dll)
+; Supports Arm Mali Bifrost GPUs exposed via ACPI across RK3562 (DOOGEE U10), RK3566, RK3568,
 ; and sibling Mali-G52 / Mali-G31 / Mali-G72 ARM64 boards.
+;
+; Parameters\EnableFullWddm:
+;   0 = Safe Display-Only KMDOD fallback
+;   2 = Full WDDM 2.0+ (3-engine Mali JM + 4-level LPAE MMU + VOP2 hardware page-flip)
 
 [Version]
 Signature   = "$Windows NT$"
@@ -10,17 +14,19 @@ Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %MagiMfg%
 CatalogFile = magikmd.cat
-DriverVer   = 12/22/2026,0.1.0.0
+DriverVer   = 12/22/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
+Magi_UmdFiles  = 11
 
 [SourceDisksNames]
 1 = %DiskName%,,,
 
 [SourceDisksFiles]
 magikmd.sys = 1
+magiumd.dll = 1
 
 [Manufacturer]
 %MagiMfg% = Standard,NTARM64.10.0
@@ -32,11 +38,18 @@ magikmd.sys = 1
 %MagiRk3562.DeviceDesc% = Magi_Inst, ACPI\RK3562GPU
 
 [Magi_Inst.NTARM64]
-FeatureScore = F9
-CopyFiles    = Magi_CopyFiles
+FeatureScore = F8
+CopyFiles    = Magi_CopyFiles, Magi_UmdFiles
+AddReg       = Magi_UserModeReg
 
 [Magi_CopyFiles]
 magikmd.sys
+
+[Magi_UmdFiles]
+magiumd.dll
+
+[Magi_UserModeReg]
+HKR,, UserModeDriverName, 0x00010000, magiumd.dll, magiumd.dll, magiumd.dll
 
 [Magi_Inst.NTARM64.Services]
 AddService = magikmd, 0x00000002, Magi_Service_Inst
@@ -46,13 +59,18 @@ DisplayName    = %MagiServiceDesc%
 ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
 StartType      = 3 ; SERVICE_DEMAND_START
 ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+LoadOrderGroup = Video
 ServiceBinary  = %13%\magikmd.sys
+AddReg         = Magi_DriverDefaults
+
+[Magi_DriverDefaults]
+HKR, Parameters, EnableFullWddm, 0x00010001, 2
 
 [Strings]
 MagiMfg              = "Magi (mali-wddm)"
 DiskName             = "Magi ARM64 WDDM Driver Media"
-MagiServiceDesc      = "Magi Mali ARM64 WDDM Display-Only Driver"
-MagiG52.DeviceDesc   = "Magi Arm Mali-G52 Display Adapter (WDDM Display-Only)"
-MagiG31.DeviceDesc   = "Magi Arm Mali-G31 Display Adapter (WDDM Display-Only)"
-MagiG72.DeviceDesc   = "Magi Arm Mali-G72 Display Adapter (WDDM Display-Only)"
-MagiRk3562.DeviceDesc = "Magi Rockchip RK3562 Mali-G52 Adapter (WDDM Display-Only)"
+MagiServiceDesc      = "Magi Mali ARM64 Full WDDM Display & GPU Driver"
+MagiG52.DeviceDesc   = "Magi Arm Mali-G52 GPU (WDDM 2.0)"
+MagiG31.DeviceDesc   = "Magi Arm Mali-G31 GPU (WDDM 2.0)"
+MagiG72.DeviceDesc   = "Magi Arm Mali-G72 GPU (WDDM 2.0)"
+MagiRk3562.DeviceDesc = "Magi Rockchip RK3562 Mali-G52 GPU (WDDM 2.0)"

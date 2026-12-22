@@ -1,0 +1,55 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Boot-Start ARM64 Windows Storport Miniport for Rockchip RK3562 internal eMMC (ACPI\RKCP0D40).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = SCSIAdapter
+ClassGUID   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %MagiMfg%
+CatalogFile = rk3562emmc.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+rk3562emmc.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0
+
+[Standard.NTARM64.10.0]
+%Rk3562Emmc.DeviceDesc% = Rk3562Emmc_Inst, ACPI\RKCP0D40
+
+[Rk3562Emmc_Inst.NTARM64]
+CopyFiles = Rk3562Emmc_CopyFiles
+
+[Rk3562Emmc_CopyFiles]
+rk3562emmc.sys
+
+[Rk3562Emmc_Inst.NTARM64.Services]
+AddService = rk3562emmc, 0x00000002, Rk3562Emmc_Service_Inst
+
+[Rk3562Emmc_Service_Inst]
+DisplayName    = %Rk3562Emmc.ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+LoadOrderGroup = SCSI miniport
+ServiceBinary  = %13%\rk3562emmc.sys
+AddReg         = Rk3562Emmc_PnpReg
+
+[Rk3562Emmc_PnpReg]
+HKR, "Parameters\PnpInterface", "15", 0x00010001, 1 ; PNPBus
+HKR, "Parameters\PnpInterface", "0",  0x00010001, 1 ; Internal
+
+[Strings]
+MagiMfg               = "Magi (mali-wddm)"
+DiskName              = "Magi RK3562 ARM64 Storage Driver Media"
+Rk3562Emmc.DeviceDesc = "Magi Rockchip RK3562 DWCMSHC eMMC Host Controller"
+Rk3562Emmc.ServiceDesc = "Magi RK3562 Internal eMMC Storport Miniport"

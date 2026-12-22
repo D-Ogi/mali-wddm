@@ -1,0 +1,5 @@
+LIBRARY magi_vk_icd.dll
+EXPORTS
+    vk_icdNegotiateLoaderICDInterfaceVersion
+    vk_icdGetInstanceProcAddr
+    vk_icdGetPhysicalDeviceProcAddr
