@@ -1,1 +1,0 @@
-[  980.265486] [drm] Failed to add display topology, DTM TA is not initialized.

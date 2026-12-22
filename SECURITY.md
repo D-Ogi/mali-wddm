@@ -1,29 +1,18 @@
-# Security and authenticity
+# Security policy
 
-A GPU driver runs in the Windows kernel. The BC-250 community has already seen fake "drivers" that were malware (`docs/prior-art.md`). A license does not stop people who ignore licenses, so this project relies on verifiability.
+## Scope
 
-## What counts as genuine
+Magi includes a Windows kernel-mode WDDM driver (`magikmd.sys`) and ARM64 UEFI/ACPI bring-up code.
+Security vulnerabilities in privilege boundaries, KMD escape validation, GPU virtual memory
+isolation (ARM LPAE page tables), or UEFI image verification are treated as high priority.
 
-- The source in the author's repository, and releases cut from it by the author (D-Ogi).
-- Every release lists SHA-256 checksums of its files, and the checksum file is signed with the author's key. The key fingerprint is published in the repository README once the first release exists.
-- The project does not distribute Windows images, activators, "all-in-one" installers, modified BIOS files or AMD firmware. Anything bundling our name with those is not ours.
+## Reporting
 
-## What users should do
+Report vulnerabilities privately to the repository maintainer (D-Ogi) rather than opening a public
+issue with an active exploit. Include the commit hash, target board, reproduction steps, and expected
+versus observed behavior.
 
-- Build from source, or verify the signature and checksums before installing anything.
-- Never disable driver signature enforcement or enable Windows Test Mode for a binary whose source you cannot inspect. Preview releases are catalog-signed and run with UEFI Secure Boot on and Windows Test Mode off via Microsoft Custom Kernel Signers (CKS). Full Windows 11 25H2 HLK verification proceeds toward Microsoft WHQL signing.
-- Treat any "BC-250 Windows driver" executable from chats, file hosts or video descriptions as hostile.
+## Build integrity
 
-## Use of the project name
-
-The license grants copyright permissions only. It does not grant permission to present a modified or repackaged version as the original. Forks must use a different name and must keep the `Required Notice` lines from `NOTICE`.
-
-## Reporting a vulnerability or an impersonation
-
-Open a private security advisory on the repository hosting service, or contact the author through the address in the commit history. Please do not open a public issue for an exploitable bug in kernel code.
-
-## Safety of the tools in this repository
-
-- `tools/diagusb` writes to two GPU registers only (documented in its README) and has a strictly read-only mode.
-- `tools/diagusb/write_usb.ps1` erases a disk. It refuses to run without an explicit disk number, a matching device name, and an acknowledgement switch. Read it before running it.
-- Nothing in this repository flashes firmware or BIOS.
+- Release builds (`MAGI_WDDM_LAB_FLAVOUR` unset) must compile out all raw MMIO and diagnostic write escapes.
+- Never commit private keys, signing certificates, Wi-Fi credentials, or stock vendor firmware blobs.

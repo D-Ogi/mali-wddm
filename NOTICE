@@ -1,8 +1,8 @@
-amdgpu-wddm (working name bc250-win) - Windows GPU support for AMD GPUs, first the ASRock BC-250
+mali-wddm (Magi - Magi's ARM Graphics Infrastructure) - Windows 11 ARM64 GPU and platform support for Arm Mali GPUs, first on Rockchip RK3562 (DOOGEE U10)
 
 Required Notice: Copyright (c) 2026 D-Ogi. Licensed under the PolyForm Noncommercial License 1.0.0 (https://polyformproject.org/licenses/noncommercial/1.0.0).
-Required Notice: Unofficial community project, not affiliated with or endorsed by AMD, ASRock or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md). Tester pre-releases are binary zips published by D-Ogi on the GitHub releases page of D-Ogi/amdgpu-wddm, with their SHA256 in the release notes and in manifest.json. A binary obtained anywhere else does not come from this project.
+Required Notice: Unofficial community project, not affiliated with or endorsed by Arm, Rockchip, DOOGEE, or Microsoft. Genuine releases are published only by D-Ogi, as source code with signed checksums (see SECURITY.md).
 
 Under the license these two lines must travel with every copy of any part of this software, modified or not.
 
-Third-party code listed in THIRD-PARTY.md, including imports outside third_party/, is not covered by the project license above. It keeps its own licenses and copyright notices. This includes the AMD MIT sources in driver/amdgpu-import/ and the extracted AMD functions and tables in driver/shim/generated/. Our separate adapters use the project license.
+Third-party code listed in THIRD-PARTY.md, including MIT-licensed headers in driver/mali-import/, is not covered by the project license above. It keeps its own licenses and copyright notices. No GPL-2.0 Linux kernel code is imported into driver/.

@@ -62,7 +62,7 @@ The first time you are notified in writing that you have violated any of these t
 
 ## Definitions
 
-The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under these terms.
+The **licensor** is the individual or entity offering these terms, and the **software** is the software the licensor makes available under the terms.
 
 **You** refers to the individual or entity agreeing to these terms.
 

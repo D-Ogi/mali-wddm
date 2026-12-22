@@ -1,0 +1,26 @@
+area: firmware
+order: 2
+title: "Bootloader, UEFI and ACPI"
+description: "Boot chain, FIT signatures, U-Boot capabilities, EDK II chainload, and ACPI table handoff."
+facts:
+  - id: M9
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Stock DOOGEE U10 uboot_a.bin FIT has no RSA signature value and MiniLoaderAll RSAK key block is empty"
+    detail: "In uboot_a.bin, /configurations/conf/signature sets algo=sha256,rsa2048 and key-name-hint=dev with no value property; only SHA-256 hashes are present. MiniLoaderAll.bin RSAK at 0xee2a has 7 non-zero bytes in its 512-byte key area."
+    evidence: "[E00](../evidence/firmware/2026-12-22-E00-doogee-u10-stock-dump/dump-recon.txt)"
+  - id: M10
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Stock DOOGEE U10 u-boot.bin supports booti and drm-logo handoff, and omits EFI_LOADER (bootefi)"
+    detail: "String inspection of extracted u-boot.bin (1232488 bytes) shows booti=True, drm-logo=True, logo-memory-region=True, bootefi=False, efi_bootmgr=False. ATF BL31 loads at 0x00040000, U-Boot at 0x00200000, OP-TEE at 0x08400000."
+    evidence: "[E00](../evidence/firmware/2026-12-22-E00-doogee-u10-stock-dump/dump-recon.txt)"
+  - id: M11
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Stock rk-kernel.dtb reserves /reserved-memory/drm-logo@0 for dynamic U-Boot framebuffer handoff"
+    detail: "U-Boot patches /reserved-memory/drm-logo@0 (rockchip,drm-logo) with the active MIPI-DSI framebuffer physical address before jumping to boot.img; exact live address is queued in E01."
+    evidence: "[E00](../evidence/firmware/2026-12-22-E00-doogee-u10-stock-dump/dump-recon.txt)"
+    edges:
+      - {"type": "uses", "to": "M3"}
+      - {"type": "uses", "to": "M10"}

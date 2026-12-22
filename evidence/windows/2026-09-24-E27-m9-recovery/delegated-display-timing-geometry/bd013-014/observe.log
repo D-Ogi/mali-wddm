@@ -1,3 +1,0 @@
-Extracted actual observer, timing reader, diagnostic whitelist and escape prefix
-dcn_observe_actual.c
-DCN observer: 104 checks, 0 failures

@@ -1,3 +1,0 @@
-Extracted DcnFlipWriteSequence from P:\bc-250\bc250-win\driver\kmd\dcn.c
-dcn_flip_actual.c
-dcn flip: 30350 checks, 0 failures

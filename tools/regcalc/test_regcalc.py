@@ -1,75 +1,34 @@
-"""Run: python -m unittest discover -s tools/regcalc"""
-
 import unittest
+from pathlib import Path
+import sys
 
-from regcalc import RegMap
-
-
-class GcAddressing(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.rm = RegMap()
-
-    def test_segment_bases_are_dword_indices(self):
-        self.assertEqual(self.rm.segs[0], 0x1260)
-        self.assertEqual(self.rm.segs[1], 0xA000)
-
-    def test_historic_radeon_addresses(self):
-        # GRBM_STATUS at 0x8010 is the same byte address since R600: sanity check of the formula.
-        self.assertEqual(self.rm.byte_offset("mmGRBM_STATUS"), 0x8010)
-        self.assertEqual(self.rm.byte_offset("mmGRBM_SOFT_RESET"), 0x8020)
-        self.assertEqual(self.rm.byte_offset("mmCP_ME_CNTL"), 0x86D8)
-
-    def test_seg0_registers(self):
-        self.assertEqual(self.rm.byte_offset("mmSPI_PG_ENABLE_STATIC_WGP_MASK"), 0x935C)
-        self.assertEqual(self.rm.byte_offset("mmCC_GC_SHADER_ARRAY_CONFIG"), 0x89BC)
-        self.assertEqual(self.rm.byte_offset("mmCP_RB0_BASE"), 0xC100)
-        self.assertEqual(self.rm.byte_offset("mmCP_RB0_CNTL"), 0xC104)
-        self.assertEqual(self.rm.byte_offset("mmCP_HQD_PQ_BASE"), 0xC844)
-
-    def test_seg1_registers(self):
-        self.assertEqual(self.rm.byte_offset("mmSCRATCH_REG0"), 0x30100)
-        self.assertEqual(self.rm.byte_offset("mmGRBM_GFX_INDEX"), 0x30800)
-        self.assertEqual(self.rm.byte_offset("mmRLC_PG_ALWAYS_ON_WGP_MASK"), 0x3B14C)
-
-    def test_reverse_roundtrip(self):
-        self.assertIn("mmGRBM_STATUS", self.rm.reverse(0x8010))
-
-    def test_predecessor_addresses_are_not_what_they_claimed(self):
-        # Addresses used by Keshas-dev/AMD-BC-250-Windows-Driver @63f8956.
-        self.assertNotIn("mmSPI_PG_ENABLE_STATIC_WGP_MASK", self.rm.reverse(0x5C3C))
-        self.assertNotIn("mmCC_GC_SHADER_ARRAY_CONFIG", self.rm.reverse(0x9C1C))
-        self.assertIn("mmGCEA_PERFCOUNTER1_CFG", self.rm.reverse(0x9C1C))
-
-    def test_fabricated_names_do_not_exist(self):
-        for name in ("mmKIQ_BASE_LO", "mmKIQ_CNTL", "mmCP_RING0_BASE_LO", "mmCOMPUTE_RING0_BASE_LO"):
-            self.assertNotIn(name, self.rm.regs)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import regcalc
 
 
-class DmuIndirectIndices(unittest.TestCase):
-    """The Azalia endpoint's indirect indices (ix names) come from dcn_2_0_1_offset.h itself."""
+class RegCalcTests(unittest.TestCase):
+    def test_unique_names_and_aligned_offsets(self):
+        cat = regcalc.load_catalog()
+        names = set()
+        offsets = set()
+        for r in cat["registers"]:
+            off = int(r["offset"], 16)
+            self.assertEqual(off % 4, 0, f"Unaligned register {r['name']}: {r['offset']}")
+            self.assertNotIn(r["name"], names)
+            self.assertNotIn(off, offsets)
+            names.add(r["name"])
+            offsets.add(off)
 
-    @classmethod
-    def setUpClass(cls):
-        from regcalc import HDR_DIR
-        cls.rm = RegMap(ip="DMU", reg_header=HDR_DIR / "dcn_2_0_1_offset.h")
-
-    def test_endpoint_pair_is_a_bar5_register(self):
-        # The INDEX/DATA pair itself is an ordinary BAR5 register (scratch design table 1.2, regcalc output).
-        self.assertEqual(self.rm.byte_offset("mmAZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX"), 0x0E118)
-        self.assertEqual(self.rm.byte_offset("mmAZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_DATA"), 0x0E11C)
-
-    def test_indices_match_the_dce11_table(self):
-        # dce_audio.c reaches these through dce_11_0_d.h for every generation; the DCN 2.0.1 header carries the
-        # same numbers under the per-endpoint names.
-        self.assertEqual(self.rm.index("ixAZF0ENDPOINT0_AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL"), 0x54)
-        self.assertEqual(self.rm.index("ixAZF0ENDPOINT0_AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_CONFIGURATION_DEFAULT"), 0x56)
-        self.assertEqual(self.rm.index("ixAZF0ENDPOINT1_AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER"), 0x25)
-
-    def test_indices_are_not_offsets(self):
-        self.assertNotIn("ixAZF0ENDPOINT0_AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL", self.rm.regs)
-        # DCE 11 has ACP_DATA (0x27); the DCN 2.0.1 header does not, so this driver does not write it.
-        self.assertNotIn("ixAZF0ENDPOINT0_AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA", self.rm.ix)
+    def test_core_bifrost_offsets(self):
+        cat = regcalc.load_catalog()
+        by_name = {r["name"]: int(r["offset"], 16) for r in cat["registers"]}
+        self.assertEqual(by_name["GPU_ID"], 0x0000)
+        self.assertEqual(by_name["GPU_IRQ_RAWSTAT"], 0x0020)
+        self.assertEqual(by_name["SHADER_PRESENT_LO"], 0x0100)
+        self.assertEqual(by_name["JOB_IRQ_RAWSTAT"], 0x1000)
+        self.assertEqual(by_name["JS0_HEAD_LO"], 0x1800)
+        self.assertEqual(by_name["MMU_IRQ_RAWSTAT"], 0x2000)
+        self.assertEqual(by_name["AS0_TRANSTAB_LO"], 0x2400)
 
 
 if __name__ == "__main__":

@@ -1,2 +1,0 @@
-unit: 3109 checks, 0 failed, 1012 caller allocations, 0 outstanding
-PASS unit

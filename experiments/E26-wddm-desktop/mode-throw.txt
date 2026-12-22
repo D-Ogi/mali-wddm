@@ -1,2 +1,0 @@
-sxe -c ".echo MODE EXCEPTION; .exr -1; kb; qd" 0xe06d7363
-g

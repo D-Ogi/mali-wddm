@@ -1,1 +1,0 @@
-graphics summary pause: 21 checks, 0 failures
