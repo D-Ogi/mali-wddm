@@ -11,7 +11,7 @@ Zero-photo automated RAM-boot + ramoops/pstore UEFI log reader for DOOGEE U10 (R
 #>
 [CmdletBinding()]
 param(
-    [string]$BootImg = "P:\mali-wddm\build\edk2-rk3562\rk3562_uefi_boot.img",
+    [string]$BootImg = "P:\Magi\build\edk2-rk3562\rk3562_uefi_boot.img",
     [string]$PlatformTools = "E:\Android\sdk\platform-tools",
     [int]$WaitAndroidSec = 75
 )

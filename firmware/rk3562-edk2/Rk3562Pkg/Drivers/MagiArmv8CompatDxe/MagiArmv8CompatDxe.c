@@ -214,10 +214,12 @@ TryPatchNtoskrnlAt (
   TextSlackVa = (TextVa + TextVsz + 15U) & ~15U;
   if (((TextSlackVa + StubSize) > ((TextVa + TextVsz + 0xFFFU) & ~0xFFFU)) ||
       !IsAllZero ((CONST UINT8 *)(ImageBase + TextSlackVa), StubSize)) {
-    /* Fallback: check zero-filled slack in any other executable section within +/- 120 MB. */
+    /* Fallback: check zero-filled slack ONLY in non-paged, non-discardable RX sections within +/- 120 MB. */
     TextSlackVa = 0;
     for (i = 0; i < NumSec; i++) {
-      if ((Sec[i].Characteristics & EFI_IMAGE_SCN_MEM_EXECUTE) == 0) {
+      if (((Sec[i].Characteristics & EFI_IMAGE_SCN_MEM_EXECUTE) == 0) ||
+          ((Sec[i].Characteristics & EFI_IMAGE_SCN_MEM_NOT_PAGED) == 0) ||
+          ((Sec[i].Characteristics & EFI_IMAGE_SCN_MEM_DISCARDABLE) != 0)) {
         continue;
       }
       UINT32  Cand = (Sec[i].VirtualAddress + Sec[i].Misc.VirtualSize + 15U) & ~15U;

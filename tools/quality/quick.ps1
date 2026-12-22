@@ -90,6 +90,13 @@ $tests = @(
         )
     },
     @{
+        Name = "mali_scmi_test"
+        Src  = @(
+            "driver\kmd\mali_scmi_proto.c",
+            "driver\kmd\test\mali_scmi_test.c"
+        )
+    },
+    @{
         Name = "rk3562emmc_test"
         Src  = @(
             "driver\platform\storage\rk3562emmc\rk3562emmc_scsi.c",
@@ -166,6 +173,8 @@ if ((Test-Path $clangCl) -and (Test-Path $wdkHdr)) {
     if ($LASTEXITCODE -ne 0) { throw "magiwifi.sys build failed" }
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\dualboot\build.ps1") -LlvmBin $LlvmBin
     if ($LASTEXITCODE -ne 0) { throw "MagiBootSwitch.exe build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "tools\gpu-diag\build.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magi_gpu_diag.exe build failed" }
 } else {
     Write-Host "==> 6. Skipping ARM64 driver cross-builds (run tools/toolchain/setup_arm64_wdk.ps1)"
 }

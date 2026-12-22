@@ -77,6 +77,11 @@ jobs:
           ./build/host-tests/adapter_owner_test
 
           gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/kmd/mali_scmi_proto.c driver/kmd/test/mali_scmi_test.c \
+            -o build/host-tests/mali_scmi_test
+          ./build/host-tests/mali_scmi_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
             driver/platform/storage/rk3562emmc/rk3562emmc_scsi.c driver/platform/storage/rk3562emmc/test/rk3562emmc_test.c \
             -o build/host-tests/rk3562emmc_test
           ./build/host-tests/rk3562emmc_test

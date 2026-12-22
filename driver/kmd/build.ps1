@@ -48,6 +48,7 @@ $sources = @(
     "display_gop.c",
     "mali_mmio.c",
     "mali_power.c",
+    "mali_scmi_proto.c",
     "mali_mmu.c",
     "mali_jm.c",
     "vop_display.c",

@@ -7,6 +7,7 @@
  */
 
 #include "magikmd.h"
+#include "mali_scmi_proto.h"
 
 /* RK3562 PMU power-domain offsets (0xFF258000, verified from rk3562_pmu_info). */
 #define RK3562_PMU_PWR_GATE_SFTCON  0x0210u
@@ -131,6 +132,48 @@ BOOLEAN MagiPowerUpMaliCores(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     PowerWriteMali32(Ctx, MALI_REG_GPU_IRQ_MASK, MALI_GPU_IRQ_FAULT | MALI_GPU_IRQ_RESET_DONE);
 
     Ctx->GpuPowered = TRUE;
+
+    /*
+     * Optional SCMI GPU DVFS boost (strictly gated by Nagi ADR-0021 board envelope):
+     * queries current clk_mali rate via ATF BL31 SCMI mailbox (0x0010F000 / smc 0x82000010)
+     * and requests 800 MHz within the admitted 300..900 MHz envelope.
+     */
+    if (Ctx->BoardEnv.scmi_dvfs_allowed && Ctx->BoardEnv.max_gpu_khz >= 800000u) {
+        PHYSICAL_ADDRESS shmPhys;
+        volatile magi_scmi_shmem_t *shmVa;
+        shmPhys.QuadPart = (LONGLONG)MAGI_SCMI_RK3562_SHMEM_PHYS;
+        shmVa = (volatile magi_scmi_shmem_t *)MmMapIoSpaceEx(
+            shmPhys, MAGI_SCMI_RK3562_SHMEM_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (shmVa) {
+            if ((shmVa->channel_status & MAGI_SCMI_CH_STATUS_FREE) != 0u) {
+                magi_scmi_shmem_t pkt;
+                if (magi_scmi_build_clock_rate_set(
+                        &pkt,
+                        Ctx->BoardEnv.scmi_clk_id,
+                        800000000ULL,
+                        (uint64_t)Ctx->BoardEnv.min_gpu_khz * 1000ULL,
+                        (uint64_t)Ctx->BoardEnv.max_gpu_khz * 1000ULL,
+                        1u)) {
+                    RtlCopyMemory((PVOID)shmVa, &pkt, sizeof(pkt));
+                    KeMemoryBarrier();
+                    {
+                        register ULONGLONG x0 __asm__("x0") = (ULONGLONG)MAGI_SCMI_RK3562_SMC_ID;
+                        register ULONGLONG x1 __asm__("x1") = 0ULL;
+                        register ULONGLONG x2 __asm__("x2") = 0ULL;
+                        register ULONGLONG x3 __asm__("x3") = 0ULL;
+                        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
+                        if (x0 == 0ULL && (shmVa->channel_status & MAGI_SCMI_CH_STATUS_FREE) != 0u &&
+                            (shmVa->channel_status & MAGI_SCMI_CH_STATUS_ERROR) == 0u &&
+                            shmVa->payload[0] == 0u) {
+                            Ctx->Caps.flags |= MAGI_CAP_FLAG_SCMI_DVFS;
+                        }
+                    }
+                }
+            }
+            MmUnmapIoSpace((PVOID)shmVa, MAGI_SCMI_RK3562_SHMEM_SIZE);
+        }
+    }
+
     return TRUE;
 }
 
