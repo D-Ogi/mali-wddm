@@ -1,0 +1,33 @@
+UEFI firmware (version edk2-stable202408-prebuilt.qemu.org built at 16:28:50 on Sep 12 2024)
+ArmTrngLib could not be correctly initialized.
+Error: Image at 0007FDB6000 start failed: 00000001
+Error: Image at 0007FCB2000 start failed: Unsupported
+Error: Image at 0007FC37000 start failed: Not Found
+Error: Image at 0007FB5D000 start failed: Aborted
+Tpm2SubmitCommand - Tcg2 - Not Found
+Tpm2GetCapabilityPcrs fail!
+Tpm2SubmitCommand - Tcg2 - Not Found
+Image type X64 can't be loaded on AARCH64 UEFI system.
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)
+ConvertPages: failed to find range 140000000 - 140007FFF
+BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x2,0x0)
+
+===========================================================
+Magi ARM64 UEFI Stage (magi-stage.efi) v0.1
+===========================================================
+[cpu] CurrentEL=1 (raw=0x00000004)
+[cpu] MIDR_EL1=0x410FD034 impl=0x41 part=0xD03 (Cortex-A53 r0p4)
+[cpu] ID_AA64MMFR0_EL1=0x0000000000001122 pa_bits=40 tgran4_supported=YES
+[timer] CNTFRQ_EL0=62500000 Hz
+[gop] PRESENT 800x600 fmt=1 fb=0x000000007C7A0000 size=0x00300000
+[acpi] EFI_ACPI_TABLE_PROTOCOL=PRESENT
+[acpi] PASS FACP rev=6 len=276 oem="MAGI  /RK3562U " csum=OK
+[acpi] PASS APIC rev=6 len=396 oem="MAGI  /RK3562U " csum=OK
+[acpi] PASS GTDT rev=3 len=104 oem="MAGI  /RK3562U " csum=OK
+[acpi] PASS SPCR rev=2 len=80 oem="MAGI  /RK3562U " csum=OK
+[acpi] PASS PPTT rev=2 len=136 oem="MAGI  /RK3562U " csum=OK
+[acpi] EFI_ACPI_TABLE_PROTOCOL round-trip PPTT install+uninstall: OK (key=11)
+[acpi] PASS DSDT rev=2 len=708 oem="MAGI  /RK3562U " csum=OK
+[acpi] verified_tables=6/6 pptt_install_roundtrip=PASS
+MAGI_STAGE_SELFTEST_PASS
+[stage] Requesting EfiResetShutdown for clean exit...
