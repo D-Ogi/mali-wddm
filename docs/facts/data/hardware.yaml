@@ -49,7 +49,29 @@ facts:
     status: HYPOTHESIS
     date: "2026-12-22"
     claim: "Unit A hardware BootROM OTP Secure Boot eFuse is not blown; fastboot Secure boot=yes reflects AVB only"
-    detail: "Supported by unsigned uboot_a.bin FIT and empty MiniLoaderAll RSAK block (M9), pending direct read-only rockchip-otp capture on live Unit A in E01."
+    detail: "Supported by unsigned uboot_a.bin FIT and empty MiniLoaderAll RSAK block (M9), pending privileged rockchip-otp capture on live Unit A in E01b (non-root shell blocked by SELinux in E01a)."
     evidence: "[E01](../experiments/E01-live-otp-and-currentel/README.md)"
     edges:
       - {"type": "uses", "to": "M9"}
+  - id: M12
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "Unit A live GPU is Arm Mali-G52 r1p0 (1 shader core, arch/product 0x07040002 / GPU_ID 0x74021000) supplied by CRU, pd_gpu, SCMI, and vdd-gpu"
+    detail: "Live /sys/devices/platform/ff320000.gpu/gpuinfo reports 'Mali-G52 1 cores r1p0 0x07040002' on kernel 6.1.141 (sys.gmali.version g25p0-00eac0-11, OpenGL ES 3.2). Devlink suppliers confirm ff100000.clock-controller, ff258000.power-management:power-controller, firmware:scmi (protocol@14), and vdd-gpu."
+    evidence: "[E01a](../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt)"
+    edges:
+      - {"type": "supports", "to": "M1"}
+  - id: M13
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Unit A live Wi-Fi controller on SDIO mmc1 (0xff890000) is Seekwave SKW6621S, not Broadcom AP6255"
+    detail: "Live /sys/bus/sdio/devices lists mmc1:0001:1 and kernel logcat reports [SKWIFI6621S] and [SKWSDIO] on bus sdio (whereas stock DTB node /wireless-wlan with ap6255 was disabled)."
+    evidence: "[E01a](../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt)"
+  - id: M14
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "Unit A runs 4x Cortex-A53 (part 0xd03 rev 4, 4 KB pages), 3995580 kB RAM, and native 800x1280 at 60.00 Hz display"
+    detail: "Live /proc/cpuinfo, /proc/meminfo, and SurfaceFlinger mDisplayModePtr confirm 800x1280 @ 60.00 Hz (150.52 dpi), 4 KB page size, and ~4 GB RAM."
+    evidence: "[E01a](../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt)"
+    edges:
+      - {"type": "supports", "to": "M3"}

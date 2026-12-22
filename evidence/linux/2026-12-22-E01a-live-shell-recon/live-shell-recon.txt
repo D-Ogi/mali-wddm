@@ -1,0 +1,134 @@
+DATE=2026-12-22
+UNIT=Unit A (DOOGEE U10, RK3562)
+=== ro.boot.* & board props ===
+[ro.board.first_api_level]: [34]
+[ro.board.platform]: [rk3562]
+[ro.boot.dtb_idx]: [0]
+[ro.boot.dtbo_idx]: [0]
+[ro.boot.flash.locked]: [1]
+[ro.boot.hardware]: [rk30board]
+[ro.boot.hardware.cpu.pagesize]: [4096]
+[ro.boot.slot_suffix]: [_a]
+[ro.boot.verifiedbootstate]: [green]
+[ro.boot.veritymode]: [enforcing]
+[ro.hardware.egl]: [mali]
+[ro.opengles.version]: [196610]
+[sys.gmali.version]: [g25p0-00eac0-11_for_redmine#576100_v2]
+=== kernel & cpu ===
+Linux localhost 6.1.141-android14-11-g116caa629126-ab13819685 #1 SMP PREEMPT Tue Jul 22 04:01:36 UTC 2025 aarch64 Toybox
+processor	: 0
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd03
+CPU revision	: 4
+
+processor	: 1
+BogoMIPS	: 48.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x0
+CPU part	: 0xd03
+MemTotal:        3995580 kB
+MemFree:         1111216 kB
+MemAvailable:    2673192 kB
+=== Mali sysfs ===
+Mali-G52 1 cores r1p0 0x07040002
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 driver -> ../../../bus/platform/drivers/mali
+-rw-r--r--   1 root root 4096 2026-12-20 16:24 driver_override
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 of_node -> ../../../firmware/devicetree/base/gpu@ff320000
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 supplier:platform:ff100000.clock-controller -> ../../virtual/devlink/platform:ff100000.clock-controller--platform:ff320000.gpu
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 supplier:platform:ff258000.power-management:power-controller -> ../../virtual/devlink/platform:ff258000.power-management:power-controller--platform:ff320000.gpu
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 supplier:platform:firmware:scmi -> ../../virtual/devlink/platform:firmware:scmi--platform:ff320000.gpu
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 supplier:platform:vdd-gpu -> ../../virtual/devlink/platform:vdd-gpu--platform:ff320000.gpu
+lrwxrwxrwx   1 root root    0 2026-12-20 16:24 supplier:regulator:regulator.19 -> ../../virtual/devlink/regulator:regulator.19--platform:ff320000.gpu
+=== Firmware DT nodes ===
+/proc/device-tree/firmware:
+name
+optee
+scmi
+
+/proc/device-tree/firmware/scmi:
+#address-cells
+#size-cells
+arm,smc-id
+compatible
+name
+phandle
+protocol@14
+shmem
+
+/proc/device-tree/reserved-memory:
+#address-cells
+#size-cells
+drm-cubic-lut@0
+drm-logo@0
+name
+phandle
+ramoops@110000
+ranges
+vendor-storage-rm@00000000
+=== SDIO & I2C live buses ===
+mmc1:0001:1
+0-0020
+0-0021
+2-0019
+2-0027
+2-0040
+4-000c
+4-0010
+4-0018
+4-0033
+4-0035
+4-0036
+4-0037
+i2c-0
+i2c-2
+i2c-4
+=== Block by-name ===
+backup
+baseparameter
+boot_a
+boot_b
+cache
+dtbo_a
+dtbo_b
+frp
+init_boot_a
+init_boot_b
+metadata
+misc
+mmcblk2
+mmcblk2boot0
+mmcblk2boot1
+resource_a
+resource_b
+security
+super
+trust_a
+trust_b
+uboot_a
+uboot_b
+userdata
+vbmeta_a
+vbmeta_b
+vendor_boot_a
+vendor_boot_b
+=== SurfaceFlinger mode ===
+	mDisplayModePtr={id=0, hwcId=0, resolution=800x1280, vsyncRate=60.00 Hz, dpi=150.52x150.52, group=0, vrrConfig=N/A, supportedHdrTypes=INVALID}
+=== Kernel logcat PSCI + Wi-Fi sample ===
+12-22 14:26:29.899  1086  1086 E [SKWSDIO INFO] skw_sdio_rx_thread: line:1533 cp fifo status(87,87) ret=0
+12-22 14:26:29.901  1086  1086 E [SKWIFI6621S WARN] skw_cmd_ack_handler: SKW_CMD_GET_STA expect len: 172, recv len: 385
+12-22 14:26:29.902  1569  1569 E [SKWIFI6621S DBG] skw_dump_survey: last idx: 0
+12-22 14:26:32.911  1086  1086 E [SKWSDIO INFO] skw_sdio_rx_thread: line:1533 cp fifo status(110,110) ret=0
+12-22 14:26:32.912  1086  1086 E [SKWIFI6621S WARN] skw_cmd_ack_handler: SKW_CMD_GET_STA expect len: 172, recv len: 385
+12-22 14:26:32.913  1569  1569 E [SKWIFI6621S DBG] skw_dump_survey: last idx: 0
+12-22 14:26:35.922  1086  1086 E [SKWSDIO INFO] skw_sdio_rx_thread: line:1533 cp fifo status(144,144) ret=0
+12-22 14:26:35.924  1086  1086 E [SKWIFI6621S WARN] skw_cmd_ack_handler: SKW_CMD_GET_STA expect len: 172, recv len: 385
+12-22 14:26:35.925  1569  1569 E [SKWIFI6621S DBG] skw_dump_survey: last idx: 0
+12-22 14:26:38.933  1086  1086 E [SKWSDIO INFO] skw_sdio_rx_thread: line:1533 cp fifo status(160,160) ret=0
+12-22 14:26:38.934  1086  1086 E [SKWIFI6621S WARN] skw_cmd_ack_handler: SKW_CMD_GET_STA expect len: 172, recv len: 385
+12-22 14:26:38.934  1569  1569 E [SKWIFI6621S DBG] skw_dump_survey: last idx: 0

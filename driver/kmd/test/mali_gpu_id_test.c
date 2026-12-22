@@ -12,6 +12,20 @@ int main(void)
     mali_gpu_id_info_t info;
     mali_device_profile_t prof;
 
+    /* Positive control: Unit A live silicon Mali-G52 r1p0 (0x07040002 -> GPU_ID 0x74021000, M12) */
+    mali_gpu_id_decode(0x74021000u, &info);
+    assert(info.product_id == 0x7402u);
+    assert(info.arch_major == 7u);
+    assert(info.arch_minor == 4u);
+    assert(info.arch_rev == 0u);
+    assert(info.product_major == 2u);
+    assert(info.version_major == 1u);
+    assert(info.version_minor == 0u);
+    assert(info.family == MALI_FAMILY_BIFROST_JM);
+    assert(strcmp(info.name, "Mali-G52r1") == 0);
+    assert(info.supported == true);
+    assert(mali_profile_resolve(&info, &prof) == true);
+
     /* Positive control: Mali-G52 r0p0 (Bifrost JM, product 0x7212) */
     mali_gpu_id_decode(0x72120000u, &info);
     assert(info.product_id == 0x7212u);

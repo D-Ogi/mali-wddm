@@ -30,4 +30,13 @@ writes to OTP, flash, or registers):
 
 ## Result
 
-Pending Unit A USB reconnection.
+- **E01a (2026-12-22, non-root ADB shell `uid=2000`):** Partial capture completed in
+  [live-shell-recon.txt](../../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt).
+  - Confirmed live GPU: `Mali-G52 1 cores r1p0 0x07040002` (`GPU_ID 0x74021000`, `M12`) with
+    `ff100000.clock-controller`, `pd_gpu`, `firmware:scmi` (`protocol@14`), and `vdd-gpu`.
+  - Identified live SDIO Wi-Fi chip: `Seekwave SKW6621S` (`M13`, not Broadcom AP6255).
+  - Confirmed 4x Cortex-A53 (`part 0xd03 rev 4`), 4 KB pages, `3995580 kB` RAM, native `800x1280` @
+    `60.00 Hz` (`M14`), and full A/B eMMC slots (`uboot_a/b`, `boot_a/b`, `vbmeta_a/b`, `M15`).
+- **E01b (pending privileged / U-Boot capture):** `uid=2000` shell is blocked by SELinux from
+  reading `rockchip-otp0/nvmem`, `/proc/device-tree/reserved-memory/drm-logo@0/reg`, and early boot
+  `dmesg` (`CurrentEL`). Those three items stay queued for a root/init or U-Boot serial capture.

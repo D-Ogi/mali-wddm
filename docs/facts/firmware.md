@@ -21,6 +21,13 @@ Boot chain, FIT signatures, U-Boot capabilities, EDK II chainload, and ACPI tabl
 
 - **Status:** `MEASURED` (2026-12-22)
 - **Claim:** Stock rk-kernel.dtb reserves /reserved-memory/drm-logo@0 for dynamic U-Boot framebuffer handoff
-- **Detail:** U-Boot patches /reserved-memory/drm-logo@0 (rockchip,drm-logo) with the active MIPI-DSI framebuffer physical address before jumping to boot.img; exact live address is queued in E01.
+- **Detail:** U-Boot patches /reserved-memory/drm-logo@0 (rockchip,drm-logo) with the active MIPI-DSI framebuffer physical address before jumping to boot.img; exact live address is queued in E01b.
 - **Evidence:** [E00](../../evidence/firmware/2026-12-22-E00-doogee-u10-stock-dump/dump-recon.txt)
 - **Edges:** uses [M3](hardware.md#m3), uses [M10](firmware.md#m10)
+
+## M15
+
+- **Status:** `MEASURED` (2026-12-22)
+- **Claim:** Unit A exposes full A/B eMMC partition slots (uboot_a/b, trust_a/b, boot_a/b, vbmeta_a/b, resource_a/b) and currently boots slot _a with AVB green
+- **Detail:** Live /dev/block/by-name on mmcblk2 confirms dedicated _a and _b partitions for uboot, trust, resource, dtbo, vendor_boot, init_boot, vbmeta, and boot. Live getprop reports ro.boot.slot_suffix=_a, ro.boot.flash.locked=1, ro.boot.verifiedbootstate=green, and ro.boot.veritymode=enforcing.
+- **Evidence:** [E01a](../../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt)
