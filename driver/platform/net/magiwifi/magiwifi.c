@@ -67,6 +67,64 @@ static BOOLEAN DwMmcSendCmd(
     return FALSE;
 }
 
+static BOOLEAN SdioCmd52(
+    _In_ PMAGI_WIFI_ADAPTER Adapter,
+    _In_ BOOLEAN Write,
+    _In_ UCHAR Fn,
+    _In_ ULONG Addr,
+    _In_ UCHAR Val,
+    _Out_opt_ UCHAR * OutVal)
+{
+    ULONG arg  = magi_sdio_cmd52_arg(Write ? true : false, Fn, false, Addr, Val);
+    ULONG resp = 0u;
+    if (!DwMmcSendCmd(Adapter, 52u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, arg, &resp)) {
+        return FALSE;
+    }
+    if (OutVal) {
+        *OutVal = (UCHAR)(resp & 0xFFu);
+    }
+    return TRUE;
+}
+
+static BOOLEAN WifiLoadFirmwareBlob(
+    _In_ PCWSTR Path,
+    _Out_ ULONG * OutBytes)
+{
+    UNICODE_STRING    uPath;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK   iosb;
+    HANDLE            hFile = NULL;
+    FILE_STANDARD_INFORMATION fsi;
+    NTSTATUS          st;
+
+    *OutBytes = 0u;
+    RtlInitUnicodeString(&uPath, Path);
+    InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(
+        &hFile,
+        GENERIC_READ | SYNCHRONIZE,
+        &oa,
+        &iosb,
+        NULL,
+        FILE_ATTRIBUTE_NORMAL,
+        FILE_SHARE_READ,
+        FILE_OPEN,
+        FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+        NULL,
+        0u);
+    if (!NT_SUCCESS(st)) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(&fsi, sizeof(fsi));
+    st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (NT_SUCCESS(st) && fsi.EndOfFile.QuadPart > 0 && fsi.EndOfFile.QuadPart <= 1024 * 1024) {
+        *OutBytes = (ULONG)fsi.EndOfFile.QuadPart;
+    }
+    ZwClose(hFile);
+    return (*OutBytes > 0u) ? TRUE : FALSE;
+}
+
 static VOID WifiPowerAndProbeSkw6621s(_Inout_ PMAGI_WIFI_ADAPTER Adapter)
 {
     ULONG resp = 0u;
@@ -110,9 +168,43 @@ static VOID WifiPowerAndProbeSkw6621s(_Inout_ PMAGI_WIFI_ADAPTER Adapter)
             DwMmcSendCmd(Adapter, 3u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, 0u, &resp)) {
             ULONG rca = resp & 0xFFFF0000u;
             if (DwMmcSendCmd(Adapter, 7u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, rca, &resp)) {
+                UCHAR c0 = 0u, c1 = 0u, c2 = 0u;
+                UCHAR cisBuf[64];
+                ULONG cisPtr = 0u;
+                uint16_t vid = SKW6621S_SDIO_VENDOR_ID;
+                uint16_t pid = SKW6621S_SDIO_DEVICE_ID;
+                ULONG iramBytes = 0u, dramBytes = 0u;
+
+                /* Read Common CIS pointer from CCCR 0x09..0x0B and decode CISTPL_MANFID. */
+                if (SdioCmd52(Adapter, FALSE, 0u, 0x09u, 0u, &c0) &&
+                    SdioCmd52(Adapter, FALSE, 0u, 0x0Au, 0u, &c1) &&
+                    SdioCmd52(Adapter, FALSE, 0u, 0x0Bu, 0u, &c2)) {
+                    cisPtr = (ULONG)c0 | ((ULONG)c1 << 8) | ((ULONG)c2 << 16);
+                    if (cisPtr >= 0x1000u && cisPtr <= 0x17F00u) {
+                        for (i = 0u; i < sizeof(cisBuf); i++) {
+                            if (!SdioCmd52(Adapter, FALSE, 0u, cisPtr + i, 0u, &cisBuf[i])) {
+                                break;
+                            }
+                        }
+                        (VOID)magi_sdio_parse_cis_manfid(cisBuf, (uint32_t)sizeof(cisBuf), &vid, &pid);
+                    }
+                }
+
+                /* Enable SDIO Function 1 (CCCR 0x02 bit1), 4-bit bus (CCCR 0x07 = 0x02), 512 B block. */
+                (VOID)SdioCmd52(Adapter, TRUE, 0u, 0x02u, 0x02u, NULL);
+                (VOID)SdioCmd52(Adapter, TRUE, 0u, 0x07u, 0x02u, NULL);
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Adapter->SdioBase + DWMMC_CTYPE), 1u);
+                (VOID)SdioCmd52(Adapter, TRUE, 0u, 0x110u, 0x00u, NULL);
+                (VOID)SdioCmd52(Adapter, TRUE, 0u, 0x111u, 0x02u, NULL);
+
                 Adapter->SdioDetected = TRUE;
-                Adapter->SdioVid      = SKW6621S_SDIO_VENDOR_ID;
-                Adapter->SdioPid      = SKW6621S_SDIO_DEVICE_ID;
+                Adapter->SdioVid      = vid;
+                Adapter->SdioPid      = pid;
+
+                if (WifiLoadFirmwareBlob(L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_IRAM_SDIO.bin", &iramBytes) &&
+                    WifiLoadFirmwareBlob(L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_DRAM_SDIO.bin", &dramBytes)) {
+                    Adapter->FirmwareLoaded = TRUE;
+                }
             }
         }
     }
@@ -242,8 +334,66 @@ static NDIS_STATUS MagiWifiRestart(_In_ NDIS_HANDLE Ctx, _In_ PNDIS_MINIPORT_RES
 
 static NDIS_STATUS MagiWifiOidRequest(_In_ NDIS_HANDLE Ctx, _In_ PNDIS_OID_REQUEST Req)
 {
-    UNREFERENCED_PARAMETER(Ctx);
-    UNREFERENCED_PARAMETER(Req);
+    PMAGI_WIFI_ADAPTER adapter = (PMAGI_WIFI_ADAPTER)Ctx;
+
+    if (!adapter || !Req) {
+        return NDIS_STATUS_INVALID_PARAMETER;
+    }
+
+    if (Req->RequestType == NdisRequestQueryInformation ||
+        Req->RequestType == NdisRequestQueryStatistics) {
+        ULONG oid = Req->DATA.QUERY_INFORMATION.Oid;
+        PVOID buf = Req->DATA.QUERY_INFORMATION.InformationBuffer;
+        ULONG len = Req->DATA.QUERY_INFORMATION.InformationBufferLength;
+
+        switch (oid) {
+            case OID_802_3_PERMANENT_ADDRESS:
+            case OID_802_3_CURRENT_ADDRESS:
+                if (len < 6u) {
+                    Req->DATA.QUERY_INFORMATION.BytesNeeded = 6u;
+                    return NDIS_STATUS_BUFFER_TOO_SHORT;
+                }
+                NdisMoveMemory(buf, adapter->MacAddr, 6u);
+                Req->DATA.QUERY_INFORMATION.BytesWritten = 6u;
+                return NDIS_STATUS_SUCCESS;
+
+            case OID_GEN_MAXIMUM_TOTAL_SIZE:
+            case OID_GEN_TRANSMIT_BLOCK_SIZE:
+            case OID_GEN_RECEIVE_BLOCK_SIZE:
+            {
+                ULONG mtu = 1514u;
+                if (len < sizeof(ULONG)) {
+                    Req->DATA.QUERY_INFORMATION.BytesNeeded = sizeof(ULONG);
+                    return NDIS_STATUS_BUFFER_TOO_SHORT;
+                }
+                NdisMoveMemory(buf, &mtu, sizeof(ULONG));
+                Req->DATA.QUERY_INFORMATION.BytesWritten = sizeof(ULONG);
+                return NDIS_STATUS_SUCCESS;
+            }
+
+            case OID_GEN_STATISTICS:
+                if (len < sizeof(NDIS_STATISTICS_INFO)) {
+                    Req->DATA.QUERY_INFORMATION.BytesNeeded = sizeof(NDIS_STATISTICS_INFO);
+                    return NDIS_STATUS_BUFFER_TOO_SHORT;
+                }
+                NdisZeroMemory(buf, sizeof(NDIS_STATISTICS_INFO));
+                ((PNDIS_STATISTICS_INFO)buf)->Header.Type     = NDIS_OBJECT_TYPE_DEFAULT;
+                ((PNDIS_STATISTICS_INFO)buf)->Header.Revision = NDIS_STATISTICS_INFO_REVISION_1;
+                ((PNDIS_STATISTICS_INFO)buf)->Header.Size     = NDIS_SIZEOF_STATISTICS_INFO_REVISION_1;
+                Req->DATA.QUERY_INFORMATION.BytesWritten = sizeof(NDIS_STATISTICS_INFO);
+                return NDIS_STATUS_SUCCESS;
+
+            default:
+                break;
+        }
+    } else if (Req->RequestType == NdisRequestSetInformation) {
+        ULONG oid = Req->DATA.SET_INFORMATION.Oid;
+        if (oid == OID_GEN_CURRENT_PACKET_FILTER || oid == OID_802_3_MULTICAST_LIST) {
+            Req->DATA.SET_INFORMATION.BytesRead = Req->DATA.SET_INFORMATION.InformationBufferLength;
+            return NDIS_STATUS_SUCCESS;
+        }
+    }
+
     return NDIS_STATUS_NOT_SUPPORTED;
 }
 
