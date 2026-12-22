@@ -31,10 +31,18 @@ Before writing any ACPI table or firmware constant, record a read-only capture u
 
 Copy an existing descriptor under `firmware/rk3562-edk2/AcpiTables/`:
 
-- GICv2 SoC (Cortex-A53 + GIC-400, such as RK3562): start from
+- GICv2 SoC with Mali-G52 (Cortex-A53 ARMv8.0 + GIC-400, such as RK3562): start from
   `firmware/rk3562-edk2/AcpiTables/board_rk3562.json`.
-- GICv3 SoC (Cortex-A55 + GIC-600, such as RK3566 / RK3568): start from
+- GICv2 SoC with Mali-G31 (Cortex-A53 ARMv8.0 + GIC-400, such as Allwinner A133 / H616 / T507):
+  start from `firmware/rk3562-edk2/AcpiTables/board_allwinner_a53_g31_template.json`.
+- GICv3 SoC with Mali-G52 (Cortex-A55 ARMv8.2+ + GIC-600, such as RK3566 / RK3568): start from
   `firmware/rk3562-edk2/AcpiTables/board_rk3566_template.json`.
+
+For ARMv8.0 Cortex-A53 tablets running bleeding-edge Windows 11 24H2+, include
+`MagiArmv8CompatDxe.inf` in your EDK II firmware (or deploy `MagiChainBootApp.efi` as
+`\EFI\BOOT\BOOTAA64.EFI` alongside `\EFI\MAGI\MagiArmv8CompatDxe.efi` on the ESP). On ARMv8.2+
+boards (RK3566/RK3568/RK3588), `MagiArmv8CompatDxe` automatically detects hardware LSE/RCPC support
+and bypasses with zero runtime overhead.
 
 Fill in your measured `cpus`, `gic`, `timer`, `psci`, `uart0`, `gpu`, `usb_xhci`, `emmc_sdhci`,
 and `display` entries, and point `provenance` to your immutable `evidence/` file.

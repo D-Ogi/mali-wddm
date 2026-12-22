@@ -20,11 +20,27 @@ with Device Tree (`.dtb`). Magi therefore consists of two cleanly separated trac
    `EFI_GRAPHICS_OUTPUT_PROTOCOL` (GOP), giving immediate display output before any GPU driver loads.
 4. **Minimal RAM-only ACPI tables:**
    - `MADT`: `arm,gic-400` (GICv2 @ `0xfe901000` / `0xfe902000`, 4 Cortex-A53 cores)
-   - `GTDT`: ARMv8 generic timer
-   - `FADT`: HW-reduced ACPI + PSCI 1.0 compliant flags
+   - `GTDT`: ARMv8 generic timer (24 MHz verified in `E01b`)
+   - `FADT`: HW-reduced ACPI + PSCI 1.1 compliant flags (SMC conduit verified in `E01b`)
    - `DSDT`: `snps,dwc3` xHCI USB (`0xfe500000`), `rockchip,rk3562-dwcmshc` SDHCI eMMC (`0xff870000`),
      and `arm,mali-bifrost` GPU (`0xff320000`, 16 KB MMIO + GPU/MMU/Job IRQs)
-5. **Nagi-style EFI stage (`tools/efi/`):**
+5. **ARMv8.0 -> Windows 11 24H2+ UEFI compatibility layer (`MagiArmv8CompatDxe`):**
+   - On ARMv8.2+ sibling boards (RK3566/RK3568/RK3588 with hardware `ID_AA64ISAR0_EL1.Atomic >= 2`
+     and `ID_AA64ISAR1_EL1.LRCPC >= 1`), `MagiArmv8CompatDxe` exits immediately with zero overhead.
+   - On ARMv8.0 Cortex-A53 tablets (DOOGEE U10 RK3562, Allwinner A133/H616, QEMU `-cpu cortex-a53`),
+     `MagiArmv8CompatDxe` hooks `ExitBootServices`, installs a `2608 B` position-independent AArch64
+     trap stub into `winload.efi` `.trans` and `ntoskrnl.exe` `.text` page slack, and transparently
+     emulates ARMv8.1 LSE (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/
+     `SWP`/`CAS`/`CASP`), ARMv8.3 RCPC (`LDAPR{B,H}`), and ARMv8.4 RCPC2 (`LDAPUR`/`STLUR`) across
+     EL1 kernel/drivers and EL0 user mode while forwarding unmapped/COW faults via `AT S1E1/E0`
+     to exact architectural `FAR_EL1`/`ESR_EL1` Data Aborts.
+   - Verified in `E05` booting official Windows 11 24H2 (`10.1.26100.9457`) to the `winpeshl.exe`
+     GUI on pure `-cpu cortex-a53 -M virt,gic-version=2`.
+6. **Zero-photo persistent UEFI telemetry (`ramoops` / `pstore`):**
+   - `Rk3562FbDebugLib` mirrors every UEFI `DEBUG()` line into `/reserved-memory/ramoops@110000`
+     (`console-ramoops-0` at `0x00138000` and `pmsg-ramoops-0` at `0x001B8000`) so the host
+     automatically pulls full firmware logs over USB-C ADB via `tools/boot-kit/run_u10_ram_test.ps1`.
+7. **Nagi-style EFI stage (`tools/efi/`):**
    Optional RAM-only pre-boot stage for ACPI table verification/overrides and boot image gating.
 
 ## 2. Windows 11 ARM64 WDDM driver track (`driver/`)

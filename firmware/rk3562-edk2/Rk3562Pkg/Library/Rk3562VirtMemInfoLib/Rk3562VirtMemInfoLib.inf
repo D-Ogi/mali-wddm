@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Rk3562VirtMemInfoLib
+  FILE_GUID                      = 3A41B290-3562-4E8D-9C12-4D4147494D45
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 0.1
+  LIBRARY_CLASS                  = ArmVirtMemInfoLib
+  CONSTRUCTOR                    = Rk3562VirtMemInfoLibConstructor
+
+[Sources]
+  Rk3562VirtMemInfoLib.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmVirtPkg/ArmVirtPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  ArmLib
+  BaseMemoryLib
+  DebugLib
+  HobLib
+  MemoryAllocationLib
+  PcdLib
+
+[Pcd]
+  gArmTokenSpaceGuid.PcdSystemMemoryBase
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+  gArmTokenSpaceGuid.PcdFvBaseAddress
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdFvSize
+
+[Guids]
+  gArmVirtSystemMemorySizeGuid

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# MagiChainBootApp: portable UEFI application (deployable as \EFI\BOOT\BOOTAA64.EFI)
+# that loads \EFI\MAGI\MagiArmv8CompatDxe.efi (ARMv8.1-8.4 compat shim on ARMv8.0 CPUs,
+# automatic zero-overhead bypass on ARMv8.2+ CPUs) and chainloads
+# \EFI\Microsoft\Boot\bootmgfw.efi from the same ESP.
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = MagiChainBootApp
+  FILE_GUID                      = 4D414749-C4A1-4B00-8E11-434841494E42
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = MagiChainBootMain
+
+[Sources]
+  MagiChainBootApp.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  DevicePathLib
+  MemoryAllocationLib
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid

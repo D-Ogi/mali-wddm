@@ -9,6 +9,11 @@ facts:
     claim: "Live U-Boot MIPI-DSI framebuffer (/reserved-memory/drm-logo@0) sits at 0xF9E00000 (size 0x7D0000) in linear 32-bit BGRA8 (800x1280, stride 3200)"
     detail: "Direct writes of 0xFF0A192F (navy), 0xFFFFD700 (gold), 0xFF00E5FF (cyan), 0xFF7CFC00 (green), and 0xFFFFFFFF (white) to 0xF9E00000 rendered crisp, unswapped text on the DOOGEE U10 panel in E01b-live, confirming UEFI PixelBlueGreenRedReserved8BitPerColor compatibility for FdtDrmLogoGopDxe and magikmd.sys."
     evidence: "[E01b-live](../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-screen.jpg)"
+    measurements:
+      - {"subject": "doogee-u10-dsi-panel", "metric": "width_px", "value": 800, "unit": "px", "relation": "eq"}
+      - {"subject": "doogee-u10-dsi-panel", "metric": "height_px", "value": 1280, "unit": "px", "relation": "eq"}
+      - {"subject": "doogee-u10-dsi-panel", "metric": "stride_bytes", "value": 3200, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-dsi-panel", "metric": "drm_logo_size_bytes", "value": 8192000, "unit": "B", "relation": "eq"}
     edges:
       - {"type": "uses", "to": "M3"}
       - {"type": "uses", "to": "M11"}

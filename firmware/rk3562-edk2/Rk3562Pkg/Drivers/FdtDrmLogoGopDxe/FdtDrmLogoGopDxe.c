@@ -18,11 +18,41 @@
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
+#include <Protocol/DevicePath.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/Fdt.h>
 #include <Guid/FdtHob.h>
 #include <libfdt.h>
 #include <Rk3562Platform.h>
+
+#pragma pack (1)
+typedef struct {
+  VENDOR_DEVICE_PATH          Vendor;
+  EFI_DEVICE_PATH_PROTOCOL    End;
+} RK3562_GOP_DEVICE_PATH;
+#pragma pack ()
+
+STATIC RK3562_GOP_DEVICE_PATH  mGopDevicePath = {
+  {
+    {
+      HARDWARE_DEVICE_PATH,
+      HW_VENDOR_DP,
+      {
+        (UINT8)(sizeof (VENDOR_DEVICE_PATH)),
+        (UINT8)(sizeof (VENDOR_DEVICE_PATH) >> 8)
+      }
+    },
+    { 0x8A19C030, 0x3562, 0x4D1E, { 0xA4, 0xF1, 0x4D, 0x41, 0x47, 0x49, 0x47, 0x4F } }
+  },
+  {
+    END_DEVICE_PATH_TYPE,
+    END_ENTIRE_DEVICE_PATH_SUBTYPE,
+    {
+      (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL)),
+      (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL) >> 8)
+    }
+  }
+};
 
 typedef struct {
   EFI_GRAPHICS_OUTPUT_PROTOCOL          Gop;
@@ -137,6 +167,11 @@ Rk3562GopBlt (
     case EfiBltVideoFill:
       if ((BltBuffer == NULL) || (DestinationX + Width > ScreenW) || (DestinationY + Height > ScreenH)) {
         return EFI_INVALID_PARAMETER;
+      }
+      /* Preserve lower-half bring-up diagnostic strip (y >= 696) when active. */
+      if ((*(volatile UINT32 *)(UINTN)(This->Mode->FrameBufferBase + 0x007C0000ULL) == 0x4D414749u) &&
+          (DestinationY < 696U) && (DestinationY + Height > 696U)) {
+        Height = 696U - DestinationY;
       }
       CopyMem (&FillPixel, BltBuffer, sizeof (FillPixel));
       for (Row = 0; Row < Height; Row++) {
@@ -309,13 +344,16 @@ FdtDrmLogoGopInitialize (
   mGopPrivate.Gop.Blt                     = Rk3562GopBlt;
   mGopPrivate.Gop.Mode                    = &mGopPrivate.Mode;
 
-  /* Clear screen to deep navy so UEFI console text is immediately crisp over boot splash. */
+  /* Clear screen to deep navy and paint a top gold/cyan status bar for instant DXE confirmation. */
   SetMem32 ((VOID *)(UINTN)FbBase, MinSize, 0xFF0A192Fu);
+  SetMem32 ((VOID *)(UINTN)FbBase, (UINTN)Width * 6U * RK3562_PANEL_BPP, 0xFF00D4FFu);
   WriteBackDataCacheRange ((VOID *)(UINTN)FbBase, MinSize);
 
   Handle = NULL;
   return gBS->InstallMultipleProtocolInterfaces (
                 &Handle,
+                &gEfiDevicePathProtocolGuid,
+                &mGopDevicePath,
                 &gEfiGraphicsOutputProtocolGuid,
                 &mGopPrivate.Gop,
                 NULL

@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Rk3562HighMemDxe
+  FILE_GUID                      = 4C92E110-3562-4A08-B3F2-4D414749484D
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = Rk3562HighMemInitialize
+
+[Sources]
+  Rk3562HighMemDxe.c
+
+[Packages]
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  DebugLib
+  DxeServicesTableLib
+  FdtLib
+  HobLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiCpuArchProtocolGuid        ## CONSUMES
+
+[Guids]
+  gFdtTableGuid                  ## CONSUMES
+  gFdtHobGuid                    ## CONSUMES
+  gEdkiiPlatformHasAcpiGuid      ## PRODUCES
+
+[Depex]
+  gEfiCpuArchProtocolGuid

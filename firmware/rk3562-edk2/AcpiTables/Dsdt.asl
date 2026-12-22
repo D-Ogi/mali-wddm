@@ -52,11 +52,11 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* Synopsys DWC3 USB DRD / xHCI controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181) */
+        /* Synopsys DWC3 USB DRD / xHCI controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181).
+         * Uses board-specific _HID until UEFI switches DWC3 out of fastboot device mode. */
         Device (USB0)
         {
             Name (_HID, "RKCP0D10")
-            Name (_CID, "PNP0D10")
             Name (_UID, 0)
             Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
@@ -67,11 +67,11 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* Synopsys DWCMSHC SDHCI eMMC controller (0xff870000, 64 KB, SPI 63 -> GSIV 95) */
+        /* Synopsys DWCMSHC SDHCI eMMC controller (0xff870000, 64 KB, SPI 63 -> GSIV 95).
+         * Uses board-specific _HID because RK3562 requires PERI_CRU 0xFF130148 + DLL quirks. */
         Device (MMC0)
         {
             Name (_HID, "RKCP0D40")
-            Name (_CID, "PNP0D40")
             Name (_UID, 0)
             Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
@@ -82,11 +82,11 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* Debug UART0 (DW-APB-UART 16550 MMIO32, 0xff210000, SPI 30 -> GSIV 62) */
+        /* Debug UART0 (DW-APB-UART 32-bit MMIO, 0xff210000, SPI 30 -> GSIV 62).
+         * Uses board-specific _HID because DW-APB-UART requires 32-bit MMIO (not 8-bit PNP0501). */
         Device (URT0)
         {
             Name (_HID, "RKCP0501")
-            Name (_CID, "PNP0501")
             Name (_UID, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()

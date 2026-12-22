@@ -1,0 +1,21 @@
+DATE=2026-12-22
+UNIT=Unit A (DOOGEE U10, Rockchip RK3562, 4x Cortex-A53, 4 GB RAM, 800x1280 MIPI-DSI)
+MODE=RAM-only fastboot boot of native-built TianoCore EDK II (Rk3562Pkg, edk2-stable202411, LLVM 23 CLANGDWARF, ZERO eMMC writes)
+ARTIFACT=build/edk2-rk3562/rk3562_uefi_boot.img (3309568 B; RK3562_EFI.fd 3145728 B + minimal 156 KB RSCE DTB + SHA-1 boot_id)
+
+=== Observed on physical 800x1280 MIPI-DSI panel (see uefi-shell-live.jpg) ===
+1. Display cleared from U-Boot splash to deep navy + cyan DXE bar (FdtDrmLogoGopDxe @ 0xF9E00000, Normal Non-Cacheable).
+2. TianoCore UEFI splash logo displayed cleanly via LogoDxe + GraphicsConsoleDxe.
+3. 5-second BDS countdown completed in real time via GIC-400 (0xFE901000/0xFE902000) + 24 MHz ARMv8 Generic Timer.
+4. UEFI Interactive Shell v2.2 launched cleanly:
+     UEFI Interactive Shell v2.2
+     EDK II
+     UEFI v2.70 (Magi (mali-wddm), 0x00010000)
+     map: No mapping found.
+     Press ESC in 1 seconds to skip startup.nsh or any other key to continue.
+     Shell> _
+5. Root cause of initial 'No mapping found' on internal eMMC (0xFF870000, rockchip,rk3562-dwcmshc):
+   Synopsys dwcmshc reports SlotType=0 (RemovableSlot) with CardDetect=0 on soldered eMMC, causing
+   upstream SdMmcPciHcDxe to skip the slot unless EDKII_SD_MMC_OVERRIDE forces EmbeddedSlot (01b),
+   sets DWCMSHC_EMMC_CTRL (0x52C) BIT0 (CARD_IS_EMMC), clears CMD_CONFLICT_CHECK (0x508 BIT0),
+   and bypasses DLL for <= 52 MHz SDR. Implemented in Rk3562DevicesDxe + BootManagerPolicyDxe.

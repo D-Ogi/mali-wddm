@@ -34,7 +34,7 @@ def parse_scalar(raw: str) -> str:
 def parse_area_yaml(path: Path) -> dict:
     area_doc: dict = {"facts": []}
     current_fact: dict | None = None
-    in_edges = False
+    open_list_key: str | None = None
 
     for lineno, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw_line.rstrip()
@@ -42,7 +42,7 @@ def parse_area_yaml(path: Path) -> dict:
             continue
 
         if not line.startswith(" "):
-            in_edges = False
+            open_list_key = None
             key, sep, val = line.partition(":")
             if not sep:
                 raise ValueError(f"{path}:{lineno}: expected top-level key: value")
@@ -62,8 +62,8 @@ def parse_area_yaml(path: Path) -> dict:
             continue
 
         if line.startswith("  - "):
-            in_edges = False
-            current_fact = {"edges": []}
+            open_list_key = None
+            current_fact = {"edges": [], "measurements": []}
             area_doc["facts"].append(current_fact)
             k, sep, v = line[4:].partition(":")
             if not sep:
@@ -71,9 +71,9 @@ def parse_area_yaml(path: Path) -> dict:
             current_fact[k.strip()] = parse_scalar(v)
             continue
 
-        if line.startswith("      - ") and in_edges and current_fact is not None:
-            edge = json.loads(line[8:].strip())
-            current_fact["edges"].append(edge)
+        if line.startswith("      - ") and open_list_key in ("edges", "measurements") and current_fact is not None:
+            item = json.loads(line[8:].strip())
+            current_fact[open_list_key].append(item)
             continue
 
         if line.startswith("    ") and current_fact is not None:
@@ -82,13 +82,13 @@ def parse_area_yaml(path: Path) -> dict:
                 raise ValueError(f"{path}:{lineno}: expected fact property")
             k = k.strip()
             v = v.strip()
-            if k == "edges":
-                in_edges = True
+            if k in ("edges", "measurements"):
+                open_list_key = k
                 if v == "[]":
-                    current_fact["edges"] = []
-                    in_edges = False
+                    current_fact[k] = []
+                    open_list_key = None
             else:
-                in_edges = False
+                open_list_key = None
                 current_fact[k] = parse_scalar(v)
             continue
 

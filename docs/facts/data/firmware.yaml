@@ -62,6 +62,10 @@ facts:
     claim: "Stock DOOGEE U10 U-Boot hands off bare-metal AArch64 images in EL2 with live PSCI 1.1 (SMC) and 24 MHz generic timer"
     detail: "Live RAM-only fastboot boot of tools/efi/e01b-probe on Unit A measured CurrentEL=EL2 (0x08), MIDR_EL1=0x410FD034 (Cortex-A53 r0p4), ID_AA64MMFR0_EL1=0x1122 (40-bit PA, 4 KB granule), SCTLR_EL2=0x30C50830 (MMU/I/D off), CNTFRQ_EL0=24000000 Hz, and PSCI_VERSION=0x00010001 via SMC."
     evidence: "[E01b-live](../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)"
+    measurements:
+      - {"subject": "doogee-u10-rk3562", "metric": "current_el", "value": 2, "unit": "EL", "relation": "eq"}
+      - {"subject": "doogee-u10-rk3562", "metric": "cntfrq_hz", "value": 24000000, "unit": "Hz", "relation": "eq"}
+      - {"subject": "doogee-u10-rk3562", "metric": "pa_bits", "value": 40, "unit": "bits", "relation": "eq"}
     edges:
       - {"type": "uses", "to": "M2"}
       - {"type": "uses", "to": "M19"}
@@ -71,6 +75,11 @@ facts:
     claim: "Unit A live U-Boot FDT (at 0x08300000) maps two DRAM banks around a 10 MiB OP-TEE carveout (0x08400000..0x08E00000)"
     detail: "Live FDT at 0x08300000 (size 0x27000) reports MEM0=0x00200000 size 0x08200000 (130 MiB) and MEM1=0x08E00000 size 0xF3200000 (3890 MiB), reserving 0x00000000..0x00200000 for ATF BL31 and 0x08400000..0x08E00000 for OP-TEE."
     evidence: "[E01b-live](../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)"
+    measurements:
+      - {"subject": "doogee-u10-rk3562", "metric": "fdt_size_bytes", "value": 159744, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-rk3562", "metric": "mem0_size_bytes", "value": 136314880, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-rk3562", "metric": "optee_carveout_bytes", "value": 10485760, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-rk3562", "metric": "mem1_size_bytes", "value": 4078960640, "unit": "B", "relation": "eq"}
     edges:
       - {"type": "uses", "to": "M10"}
       - {"type": "uses", "to": "M20"}
@@ -82,3 +91,57 @@ facts:
     evidence: "[E01b-live](../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)"
     edges:
       - {"type": "uses", "to": "M19"}
+  - id: M24
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "TianoCore EDK II UEFI v2.70 (Rk3562Pkg) boots live on Unit A silicon to TianoCore logo and UEFI Interactive Shell v2.2 via RAM-only fastboot boot"
+    detail: "Native LLVM 23 CLANGDWARF build of firmware/rk3562-edk2/Rk3562Pkg (3145728 B RK3562_EFI.fd with 256 KB FDT window, EL2 MMU, GIC-400, 24 MHz timer, 6 ACPI 6.5 tables, Rk3562HighMemDxe, and FdtDrmLogoGopDxe at 0xF9E00000) booted cleanly on real DOOGEE U10 silicon to TianoCore logo and UEFI Interactive Shell v2.2 with zero eMMC writes."
+    evidence: "[E04](../evidence/firmware/2026-12-22-E04-live-rk3562-edk2-uefi/edk2-boot-summary.txt)"
+    measurements:
+      - {"subject": "rk3562-edk2", "metric": "efi_fd_size_bytes", "value": 3145728, "unit": "B", "relation": "eq"}
+      - {"subject": "rk3562-edk2", "metric": "acpi_tables_installed", "value": 6, "unit": "tables", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M16"}
+      - {"type": "uses", "to": "M20"}
+      - {"type": "uses", "to": "M21"}
+      - {"type": "uses", "to": "M22"}
+      - {"type": "uses", "to": "M23"}
+  - id: M25
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "MagiArmv8CompatDxe boots bleeding-edge Windows 11 24H2 (10.1.26100.9457) to user-mode winpeshl.exe GUI on pure ARMv8.0 Cortex-A53 + GICv2 (EL1 and EL2)"
+    detail: "The 2608 B position-independent AArch64 trap shim hooks winload.efi early VBAR (.trans slack) and ntoskrnl.exe KiArm64ExceptionVectors (EL1 + EL0 in .text slack) at ExitBootServices, emulating ARMv8.1 LSE, ARMv8.3 LDAPR, and ARMv8.4 RCPC2 with AT S1E1/E0 Data Abort synthesis; auto-bypasses with zero overhead on ARMv8.2+ CPUs. Verified to winpeshl.exe GUI under QEMU cortex-a53 + gic-version=2 in both EL1 and EL2 (virtualization=on)."
+    evidence: "[E05](../evidence/windows/2026-12-22-E05-win11-24h2-cortex-a53-boot/README.md)"
+    measurements:
+      - {"subject": "magi-armv8-compat", "metric": "stub_size_bytes", "value": 2608, "unit": "B", "relation": "eq"}
+      - {"subject": "win11-24h2-arm64", "metric": "os_build", "value": 26100, "unit": "build", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M18"}
+      - {"type": "uses", "to": "M20"}
+  - id: M26
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "Rk3562Pkg enumerates all 28 internal 128 GB eMMC BlockIo partitions (BLK[0]..BLK[27]) on live DOOGEE U10 silicon with zero-photo USB-C ramoops/pstore telemetry"
+    detail: "Rk3562DevicesDxe drives PERI_CRU 0xFF130148 (0xC0FF803B = 400 KHz, 0xC0FF8000 = 24 MHz), applies RK3562 DWCMSHC DLL bypass (0x800=0x01000001, 0x804=0x80000000, 0x80C=0x0C000000), pulses EMMC_RST_N out of U-Boot HS400, and runs 8-bit 24 MHz Legacy SDR CPU PIO. Rk3562FbDebugLib mirrors UEFI DEBUG() logs into /reserved-memory/ramoops@110000 (0x00138000, DBGC header), pulled via ADB from /sys/fs/pstore/console-ramoops-0 confirming 28 BlockIo handles (244318208 512-byte sectors)."
+    evidence: "[E04-emmc](../evidence/firmware/2026-12-22-E04-live-rk3562-edk2-uefi/emmc-live-blk0-27-ramoops.txt)"
+    measurements:
+      - {"subject": "doogee-u10-emmc", "metric": "blockio_handles", "value": 28, "unit": "handles", "relation": "eq"}
+      - {"subject": "doogee-u10-emmc", "metric": "total_sectors_512b", "value": 244318208, "unit": "sectors", "relation": "eq"}
+      - {"subject": "doogee-u10-emmc", "metric": "uefi_clock_hz", "value": 24000000, "unit": "Hz", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M15"}
+      - {"type": "uses", "to": "M24"}
+  - id: M27
+    status: CONFIRMED
+    date: "2026-12-22"
+    claim: "Bleeding-edge Windows 11 24H2 ARM64 (10.1.26100.9457) boots live on physical DOOGEE U10 silicon through wpeinit to interactive cmd.exe while keeping Android intact"
+    detail: "Flashed the 368 MiB FAT32 Windows 11 24H2 ARM64 ESP (containing magikmd.sys, magikmd.inf, 6 RK3562 ACPI tables, and MagiArmv8CompatDxe) to DOOGEE U10 cache (384 MiB) as a 6-transfer Android sparse image in 12.926 s; RAM-booted Rk3562Pkg via fastboot boot, which mounted cache, silenced the bring-up overlay, auto-launched bootmgfw.efi, patched winload.efi/ntoskrnl.exe, and booted all the way through wpeinit completion to a live interactive cmd.exe window with blinking prompt on Unit A's 800x1280 MIPI-DSI panel."
+    evidence: "[E06](../evidence/windows/2026-12-22-E06-live-doogee-u10-win11-24h2-boot/README.md)"
+    measurements:
+      - {"subject": "doogee-u10-win11-esp", "metric": "esp_size_bytes", "value": 385875968, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-win11-esp", "metric": "cache_partition_bytes", "value": 402653184, "unit": "B", "relation": "eq"}
+      - {"subject": "doogee-u10-win11-esp", "metric": "sparse_transfers", "value": 6, "unit": "chunks", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M21"}
+      - {"type": "uses", "to": "M25"}
+      - {"type": "uses", "to": "M26"}

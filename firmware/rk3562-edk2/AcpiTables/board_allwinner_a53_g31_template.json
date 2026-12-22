@@ -1,0 +1,66 @@
+{
+  "board_id": "generic-allwinner-a53-mali-g31-template",
+  "board_name": "Generic Allwinner A133/H616 Cortex-A53 ARMv8.0 Mali-G31 Tablet/SBC (Template - verify against unit DTB)",
+  "oem_id": "MAGI  ",
+  "oem_table_id": "AWA53G31",
+  "oem_revision": 1,
+  "provenance": "Template placeholder - replace every MMIO base and GSIV from target unit DTB before booting; pairs with MagiArmv8CompatDxe for Windows 11 24H2 on ARMv8.0 Cortex-A53",
+  "cpus": [
+    {"uid": 0, "mpidr": "0x0"},
+    {"uid": 1, "mpidr": "0x1"},
+    {"uid": 2, "mpidr": "0x2"},
+    {"uid": 3, "mpidr": "0x3"}
+  ],
+  "gic": {
+    "version": 2,
+    "gicd_base": "0x03021000",
+    "gicc_base": "0x03022000",
+    "gich_base": "0x03024000",
+    "gicv_base": "0x03026000",
+    "maint_gsiv": 25
+  },
+  "timer": {
+    "sec_el1_gsiv": 29,
+    "nonsec_el1_gsiv": 30,
+    "virt_gsiv": 27,
+    "hyp_gsiv": 26
+  },
+  "psci": {
+    "compliant": true,
+    "use_hvc": false
+  },
+  "uart0": {
+    "base": "0x05000000",
+    "size": "0x400",
+    "gsiv": 32,
+    "baud_index": 7
+  },
+  "gpu": {
+    "hid": "MALI0031",
+    "base": "0x01800000",
+    "size": "0x4000",
+    "gsiv_gpu": 115,
+    "gsiv_mmu": 117,
+    "gsiv_job": 116,
+    "cca": 0
+  },
+  "usb_xhci": {
+    "base": "0x05100000",
+    "size": "0x10000",
+    "gsiv": 56,
+    "cca": 0
+  },
+  "emmc_sdhci": {
+    "base": "0x04022000",
+    "size": "0x1000",
+    "gsiv": 69,
+    "cca": 0
+  },
+  "display": {
+    "vop_base": "0x01000000",
+    "dsi_base": "0x06504000",
+    "width": 800,
+    "height": 1280,
+    "refresh_hz": 60
+  }
+}

@@ -34,6 +34,12 @@ if ($LASTEXITCODE -ne 0) { throw "RK3562 ACPI verification failed" }
     --verify
 if ($LASTEXITCODE -ne 0) { throw "RK3566 template ACPI verification failed" }
 
+& python (Join-Path $RepoRoot "tools\acpi\build_acpi_tables.py") `
+    --board (Join-Path $RepoRoot "firmware\rk3562-edk2\AcpiTables\board_allwinner_a53_g31_template.json") `
+    --out (Join-Path $RepoRoot "build\acpi-allwinner-a53") `
+    --verify
+if ($LASTEXITCODE -ne 0) { throw "Allwinner A53 G31 template ACPI verification failed" }
+
 Write-Host "==> 4. Pure-C11 host unit tests (driver/kmd, driver/contract, magi-stage)"
 $gcc = Get-Command gcc -ErrorAction SilentlyContinue
 if (-not $gcc) { throw "No host C compiler (gcc) found in PATH" }

@@ -1,0 +1,197 @@
+EMMC@0xFF870000 VER=5 VOFF=500 CAP0=226DC881 CAP1=08000007 PRES=03F700F0
+SdMmcPciHcDriverBindingStart: Start
+SdMmcPciHcDriverBindingStart: found SD/MMC override protocol
+ == Slot [0] Capability is 0x80000006205C881 ==
+   Timeout Clk Freq  1MHz
+   Base Clk Freq     200MHz
+   Max Blk Len       1024bytes
+   8-bit Support     TRUE
+   ADMA2 Support     FALSE
+   HighSpeed Support FALSE
+   SDMA Support      FALSE
+   Suspend/Resume    FALSE
+   Voltage 3.3       FALSE
+   Voltage 3.0       TRUE
+   Voltage 1.8       FALSE
+   V4 64-bit Sys Bus FALSE
+   V3 64-bit Sys Bus FALSE
+   Async Interrupt   TRUE
+   SlotType          Embedded Slot
+   SDR50  Support    FALSE
+   SDR104 Support    FALSE
+   DDR50  Support    FALSE
+   Driver Type A     FALSE
+   Driver Type C     FALSE
+   Driver Type D     FALSE
+   Driver Type 4     FALSE
+   Retuning TimerCnt Disabled
+   SDR50 Tuning      FALSE
+   Retuning Mode     Mode 1
+   Clock Multiplier  M = 1
+   HS 400            FALSE
+Slot[0] Base Clock Frequency: 200MHz
+Enabled V4 26 bit data length ADMA support
+BaseClkFreq 200MHz Divisor 250 ClockFreq 400Khz
+INITHOSTPOST: CRU=4004->803B CLK=0007 PWR=0D EMMC=000D PRES=03F700F0
+EmmcIdentification: Found a EMMC device at slot [0], RCA [1]
+EmmcSetBusMode: Target bus mode: timing = 7, width = 8, clock freq = 24, driver strength = 0
+BaseClkFreq 200MHz Divisor 5 ClockFreq 24000Khz
+SWITCHCLKPOST: CRU=8000 CLK=0007
+EmmcSetBusMode: Switch to HighSpeed Success
+SdMmcPciHcDriverBindingStart: Success End on 7564F98
+Error reported by SDHCI
+Interrupt status = 8101
+Error interrupt status = 1
+TRB failed with Device Error
+Printing SD_MMC_HC_TRB
+Slot: 0
+BlockSize: 512
+Data: 0
+DataLen: 0
+Read: 0
+DataPhy: 0
+DataMap: 0
+Mode: 0
+AdmaLengthMode: 0
+Event: 0
+Started: 0
+CommandComplete: 0
+Timeout: 2500000
+Retries: 5
+PioModeTransferCompleted: 0
+PioBlockIndex: 0
+Adma32Desc: 0
+Adma64V3Desc: 0
+Adma64V4Desc: 0
+AdmaMap: 0
+AdmaPages: 0
+Printing EFI_SD_MMC_PASS_THRU_COMMAND_PACKET
+Command index: 7, argument: 0
+Command type: 2, response type: 0
+Response 0: 0, 1: 0, 2: 0, 3: 0
+Timeout: 2500000
+InDataBuffer: 0
+OutDataBuffer: 0
+InTransferLength: 0
+OutTransferLength: 0
+TransactionStatus: Success
+== Dump Emmc Csd Register==
+  CSD structure                    0x3
+  System specification version     0x4
+  Data read access-time 1          0xFF
+  Data read access-time 2          0xFF
+  Max. bus clock frequency         0x32
+  Device command classes           0xF5
+  Max. read data block length      0x9
+  Partial blocks for read allowed  0x0
+  Write block misalignment         0x0
+  Read block misalignment          0x0
+  DSR implemented                  0x0
+  Device size                      0xFFF
+  Max. read current @ VDD min      0x7
+  Max. read current @ VDD max      0x7
+  Max. write current @ VDD min     0x7
+  Max. write current @ VDD max     0x7
+  Device size multiplier           0x7
+  Erase group size                 0x1F
+  Erase group size multiplier      0x1F
+  Write protect group size         0x1F
+  Write protect group enable       0x1
+  Manufacturer default ECC         0x0
+  Write speed factor               0x2
+  Max. write data block length     0x9
+  Partial blocks for write allowed 0x0
+  Content protection application   0x0
+  File format group                0x0
+  Copy flag (OTP)                  0x1
+  Permanent write protection       0x0
+  Temporary write protection       0x0
+  File format                      0x0
+  ECC code                         0x0
+==Dump Emmc ExtCsd Register==
+  Supported Command Sets                 0x0
+  HPI features                           0x1
+  Background operations support          0x1
+  Background operations status           0x0
+  Number of correctly programmed sectors 0x0
+  Initialization time after partitioning 0x1E
+  TRIM Multiplier                        0x2
+  Secure Feature support                 0x55
+  Secure Erase Multiplier                0x19
+  Secure TRIM Multiplier                 0xA
+  Boot information                       0x7
+  Boot partition size                    0x20
+  Access size                            0x6
+  High-capacity erase unit size          0x1
+  High-capacity erase timeout            0x5
+  Reliable write sector count            0x1
+  High-capacity write protect group size 0x20
+  Sleep/awake timeout                    0x16
+  Sector Count                           0xE900000
+  Partition switching timing             0xA
+  Out-of-interrupt busy timing           0xA
+  I/O Driver Strength                    0x1F
+  Device type                            0x57
+  CSD STRUCTURE                          0x2
+  Extended CSD revision                  0x8
+  Command set                            0x0
+  Command set revision                   0x0
+  Power class                            0x0
+  High-speed interface timing            0x0
+  Bus width mode                         0x2
+  Erased memory content                  0x0
+  Partition configuration                0x0
+  Boot config protection                 0x0
+  Boot bus Conditions                    0x0
+  High-density erase group definition    0x0
+  Boot write protection status register  0x0
+  Boot area write protection register    0x0
+  User area write protection register    0x0
+  FW configuration                       0x0
+  RPMB Size                              0x20
+  H/W reset function                     0x0
+  Partitioning Support                   0x7
+  Max Enhanced Area Size                 0x001D20
+  Partitions attribute                   0x0
+  Partitioning Setting                   0x0
+  General Purpose Partition 1 Size       0x000000
+  General Purpose Partition 2 Size       0x000000
+  General Purpose Partition 3 Size       0x000000
+  General Purpose Partition 4 Size       0x000000
+  Enhanced User Data Area Size           0x000000
+  Enhanced User Data Start Address       0x0
+  Bad Block Management mode              0x0
+  Native sector size                     0x1
+  Sector size emulation                  0x0
+  Sector size                            0x0
+MAGI_READY_TO_BOOT: BlkIo=28 (Success)
+  BLK[0]: BlkSz=512 LastBlk=244318207 Logical=0
+  BLK[1]: BlkSz=512 LastBlk=8191 Logical=0
+  BLK[2]: BlkSz=512 LastBlk=8191 Logical=0
+  BLK[3]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[4]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[5]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[6]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[7]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[8]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[9]: BlkSz=512 LastBlk=32767 Logical=1
+  BLK[10]: BlkSz=512 LastBlk=32767 Logical=1
+  BLK[11]: BlkSz=512 LastBlk=81919 Logical=1
+  BLK[12]: BlkSz=512 LastBlk=81919 Logical=1
+  BLK[13]: BlkSz=512 LastBlk=16383 Logical=1
+  BLK[14]: BlkSz=512 LastBlk=16383 Logical=1
+  BLK[15]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[16]: BlkSz=512 LastBlk=8191 Logical=1
+  BLK[17]: BlkSz=512 LastBlk=2047 Logical=1
+  BLK[18]: BlkSz=512 LastBlk=2047 Logical=1
+  BLK[19]: BlkSz=512 LastBlk=131071 Logical=1
+  BLK[20]: BlkSz=512 LastBlk=131071 Logical=1
+  BLK[21]: BlkSz=512 LastBlk=786431 Logical=1
+  BLK[22]: BlkSz=512 LastBlk=786431 Logical=1
+  BLK[23]: BlkSz=512 LastBlk=131071 Logical=1
+  BLK[24]: BlkSz=512 LastBlk=1023 Logical=1
+  BLK[25]: BlkSz=512 LastBlk=2047 Logical=1
+  BLK[26]: BlkSz=512 LastBlk=11468799 Logical=1
+  BLK[27]: BlkSz=512 LastBlk=230540223 Logical=1
+MAGI_READY_TO_BOOT: SimpleFs=0 (Not Found)
+MAGI_READY_TO_BOOT: no ESP yet -> warm reboot to Android/pstore in 2s...

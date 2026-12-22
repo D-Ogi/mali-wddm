@@ -1,0 +1,34 @@
+UEFI firmware (version edk2-stable202408-prebuilt.qemu.org built at 16:28:50 on Sep 12 2024)
+ArmTrngLib could not be correctly initialized.
+Error: Image at 000BFDB6000 start failed: 00000001
+Error: Image at 000BFCB2000 start failed: Unsupported
+Error: Image at 000BFC37000 start failed: Not Found
+Error: Image at 000BFB5D000 start failed: Aborted
+Tpm2SubmitCommand - Tcg2 - Not Found
+Tpm2GetCapabilityPcrs fail!
+Tpm2SubmitCommand - Tcg2 - Not Found
+Image type X64 can't be loaded on AARCH64 UEFI system.
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01HBdsDxe: loading Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+BdsDxe: starting Boot0001 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x3,0x0)
+MagiChainBoot: loading ARMv8 compatibility layer...
+MagiArmv8Compat: ARMv8.0 CPU (Atomic=0 LRCPC=0); ExitBootServices shim armed (2608B stub)
+MagiChainBoot: starting Windows Boot Manager...
+ConvertPages: failed to find range 10000000 - 10340FFF
+ConvertPages: failed to find range 102000 - 102FFF
+ConvertPages: range BD783000 - BE9D5FFF covers multiple entries
+ConvertPages: range BD542000 - BD5CBFFF covers multiple entries
+ConvertPages: range BD3A9000 - BD3CBFFF covers multiple entries
+ConvertPages: range BD187000 - BD197FFF covers multiple entries
+ConvertPages: range BCEF1000 - BCF11FFF covers multiple entries
+ConvertPages: range BCDB5000 - BCDFCFFF covers multiple entries
+ConvertPages: range BB551000 - BB85AFFF covers multiple entries
+ConvertPages: range BB53D000 - BB54EFFF covers multiple entries
+ConvertPages: range BB39F000 - BB3C0FFF covers multiple entries
+ConvertPages: range BAE7C000 - BB323FFF covers multiple entries
+ConvertPages: range BAE59000 - BAE7AFFF covers multiple entries
+ConvertPages: range BAD4C000 - BAD5DFFF covers multiple entries
+ConvertPages: range BA93E000 - BA9C6FFF covers multiple entries
+ConvertPages: range BA7D8000 - BA7E5FFF covers multiple entries
+ConvertPages: range BA5E0000 - BA5F3FFF covers multiple entries
+MagiArmv8Compat: hooked winload early VBAR @0x40A2C800 -> .trans stub @0x40C98080
+MagiArmv8Compat: installed 2608B ARMv8.1-8.4 stub @0xBDDC6490 (EL1=0xBDD84800 EL0=0xBDD85CE4)

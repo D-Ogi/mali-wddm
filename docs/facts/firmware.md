@@ -79,3 +79,35 @@ Boot chain, FIT signatures, U-Boot capabilities, EDK II chainload, and ACPI tabl
 - **Detail:** Stock U-Boot cb_boot runs do_bootm 0x00c00800 without checking unlocked/AVB, requires a Rockchip RSCE image in the Android boot v2 second slot to load rk-kernel.dtb, and verifies a 20-byte SHA-1 boot_id at header offset 0x240.
 - **Evidence:** [E01b-live](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)
 - **Edges:** uses [M19](firmware.md#m19)
+
+## M24
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** TianoCore EDK II UEFI v2.70 (Rk3562Pkg) boots live on Unit A silicon to TianoCore logo and UEFI Interactive Shell v2.2 via RAM-only fastboot boot
+- **Detail:** Native LLVM 23 CLANGDWARF build of firmware/rk3562-edk2/Rk3562Pkg (3145728 B RK3562_EFI.fd with 256 KB FDT window, EL2 MMU, GIC-400, 24 MHz timer, 6 ACPI 6.5 tables, Rk3562HighMemDxe, and FdtDrmLogoGopDxe at 0xF9E00000) booted cleanly on real DOOGEE U10 silicon to TianoCore logo and UEFI Interactive Shell v2.2 with zero eMMC writes.
+- **Evidence:** [E04](../../evidence/firmware/2026-12-22-E04-live-rk3562-edk2-uefi/edk2-boot-summary.txt)
+- **Edges:** uses [M16](firmware.md#m16), uses [M20](firmware.md#m20), uses [M21](display.md#m21), uses [M22](firmware.md#m22), uses [M23](firmware.md#m23)
+
+## M25
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** MagiArmv8CompatDxe boots bleeding-edge Windows 11 24H2 (10.1.26100.9457) to user-mode winpeshl.exe GUI on pure ARMv8.0 Cortex-A53 + GICv2 (EL1 and EL2)
+- **Detail:** The 2608 B position-independent AArch64 trap shim hooks winload.efi early VBAR (.trans slack) and ntoskrnl.exe KiArm64ExceptionVectors (EL1 + EL0 in .text slack) at ExitBootServices, emulating ARMv8.1 LSE, ARMv8.3 LDAPR, and ARMv8.4 RCPC2 with AT S1E1/E0 Data Abort synthesis; auto-bypasses with zero overhead on ARMv8.2+ CPUs. Verified to winpeshl.exe GUI under QEMU cortex-a53 + gic-version=2 in both EL1 and EL2 (virtualization=on).
+- **Evidence:** [E05](../../evidence/windows/2026-12-22-E05-win11-24h2-cortex-a53-boot/README.md)
+- **Edges:** uses [M18](kmd.md#m18), uses [M20](firmware.md#m20)
+
+## M26
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Rk3562Pkg enumerates all 28 internal 128 GB eMMC BlockIo partitions (BLK[0]..BLK[27]) on live DOOGEE U10 silicon with zero-photo USB-C ramoops/pstore telemetry
+- **Detail:** Rk3562DevicesDxe drives PERI_CRU 0xFF130148 (0xC0FF803B = 400 KHz, 0xC0FF8000 = 24 MHz), applies RK3562 DWCMSHC DLL bypass (0x800=0x01000001, 0x804=0x80000000, 0x80C=0x0C000000), pulses EMMC_RST_N out of U-Boot HS400, and runs 8-bit 24 MHz Legacy SDR CPU PIO. Rk3562FbDebugLib mirrors UEFI DEBUG() logs into /reserved-memory/ramoops@110000 (0x00138000, DBGC header), pulled via ADB from /sys/fs/pstore/console-ramoops-0 confirming 28 BlockIo handles (244318208 512-byte sectors).
+- **Evidence:** [E04-emmc](../../evidence/firmware/2026-12-22-E04-live-rk3562-edk2-uefi/emmc-live-blk0-27-ramoops.txt)
+- **Edges:** uses [M15](firmware.md#m15), uses [M24](firmware.md#m24)
+
+## M27
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Bleeding-edge Windows 11 24H2 ARM64 (10.1.26100.9457) boots live on physical DOOGEE U10 silicon through wpeinit to interactive cmd.exe while keeping Android intact
+- **Detail:** Flashed the 368 MiB FAT32 Windows 11 24H2 ARM64 ESP (containing magikmd.sys, magikmd.inf, 6 RK3562 ACPI tables, and MagiArmv8CompatDxe) to DOOGEE U10 cache (384 MiB) as a 6-transfer Android sparse image in 12.926 s; RAM-booted Rk3562Pkg via fastboot boot, which mounted cache, silenced the bring-up overlay, auto-launched bootmgfw.efi, patched winload.efi/ntoskrnl.exe, and booted all the way through wpeinit completion to a live interactive cmd.exe window with blinking prompt on Unit A's 800x1280 MIPI-DSI panel.
+- **Evidence:** [E06](../../evidence/windows/2026-12-22-E06-live-doogee-u10-win11-24h2-boot/README.md)
+- **Edges:** uses [M21](display.md#m21), uses [M25](firmware.md#m25), uses [M26](firmware.md#m26)

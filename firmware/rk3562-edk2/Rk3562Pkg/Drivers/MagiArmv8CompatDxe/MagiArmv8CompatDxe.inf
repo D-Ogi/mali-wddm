@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# MagiArmv8CompatDxe: UEFI boot-services compatibility layer enabling bleeding-edge
+# Windows 11 24H2+ ARM64 (ARMv8.1 LSE atomics + ARMv8.3 RCPC LDAPR + ARMv8.4 RCPC2)
+# to run transparently on ARMv8.0 Cortex-A53 tablets (such as RK3562 DOOGEE U10) while
+# auto-bypassing with zero overhead on ARMv8.2+ SoCs (RK3566/RK3568/RK3588).
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = MagiArmv8CompatDxe
+  FILE_GUID                      = 4D414749-8183-4C53-9A01-434F4D504154
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = MagiArmv8CompatInitialize
+
+[Sources]
+  MagiArmv8CompatDxe.c
+  MagiLseStub.S
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiCpuArchProtocolGuid
+
+[Depex]
+  TRUE

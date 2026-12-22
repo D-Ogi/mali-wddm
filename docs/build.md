@@ -74,12 +74,45 @@ firmware (`edk2-aarch64-code.fd`), `ramfb` UEFI GOP, and the 6 compiled RK3562 A
 pwsh -NoProfile -File tools/efi/magi-stage/run_qemu.ps1
 ```
 
-## 5. Slot B (`boot_b`) Android Boot Image Packer
+## 5. Full RK3562 EDK II Build (`Rk3562Pkg`) and Zero-Photo USB-C Bring-Up
+
+Build the complete TianoCore EDK II UEFI firmware for DOOGEE U10 (RK3562) including
+`Rk3562HighMemDxe`, `FdtDrmLogoGopDxe`, `Rk3562AcpiDxe`, `Rk3562DevicesDxe`,
+`MagiArmv8CompatDxe`, and `MagiChainBootApp`:
+
+```powershell
+pwsh -NoProfile -File firmware/rk3562-edk2/build_edk2.ps1 -Target RELEASE
+```
+
+Run a RAM-only test on Unit A with automatic zero-photo USB-C log retrieval via Linux
+`ramoops`/`pstore` (`/sys/fs/pstore/console-ramoops-0`):
+
+```powershell
+pwsh -NoProfile -File tools/boot-kit/run_u10_ram_test.ps1
+```
+
+## 6. Slot B (`boot_b`) Android Boot Image Packer and FAT32 ESP Packer
 
 Wrap an EDK II `RK3562_EFI.fd` image with the 64-byte AArch64 Linux `Image` header (`ARM\x64`) and
-pack an Android Boot Image v2 or v4 for U-Boot `booti` chainloading on slot B:
+pack an Android Boot Image v2 or v4 for U-Boot `booti` chainloading on slot B or RAM boot:
 
 ```powershell
 python tools/boot-kit/pack_boot_img.py --payload <path/to/RK3562_EFI.fd> --out build/boot_b_uefi.img --header-version 2
 python tools/boot-kit/pack_boot_img.py --inspect build/boot_b_uefi.img
+```
+
+Build a standalone FAT32 EFI System Partition + GPT image (no administrator privileges required):
+
+```powershell
+python tools/boot-kit/pack_fat32_esp.py --src <staged_esp_dir> --out-part build/esp.fat32 --out-gpt build/esp.gpt --size-mib 368
+```
+
+## 7. Facts Graph and NAGI-TKF v1-rc1 Export
+
+Regenerate Markdown fact pages and verify or export the Merkle-verified NAGI-TKF v1-rc1 container
+(`docs/facts/mali-wddm-facts.ntkf`):
+
+```powershell
+python tools/facts/gen_facts.py --write
+python tools/facts/export_ntkf.py
 ```

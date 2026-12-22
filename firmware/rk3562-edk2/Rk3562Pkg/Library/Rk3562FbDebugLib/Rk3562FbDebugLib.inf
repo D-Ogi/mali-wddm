@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Rk3562FbDebugLib
+  FILE_GUID                      = 7E12A400-3562-4F90-B2D1-4D4147494442
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  LIBRARY_CLASS                  = DebugLib|DXE_DRIVER UEFI_DRIVER
+
+[Sources]
+  Rk3562FbDebugLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  PrintLib
+  PcdLib
+
+[FixedPcd]
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight

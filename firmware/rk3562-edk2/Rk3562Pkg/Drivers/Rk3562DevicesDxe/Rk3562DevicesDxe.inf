@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Rk3562DevicesDxe
+  FILE_GUID                      = 6D51F820-3562-4C19-9A4B-4D4147494456
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = Rk3562DevicesInitialize
+
+[Sources]
+  Rk3562DevicesDxe.c
+
+[Packages]
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  IoLib
+  MemoryAllocationLib
+  NonDiscoverableDeviceRegistrationLib
+  PcdLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEdkiiSdMmcOverrideProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+
+[Guids]
+  gEfiEventReadyToBootGuid  ## PRODUCES
+
+[FixedPcd]
+  gRk3562TokenSpaceGuid.PcdRk3562EmmcBase
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciBase
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciSize
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight
+
+[Depex]
+  TRUE
