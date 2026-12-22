@@ -1,0 +1,65 @@
+{
+  "board_id": "generic-rk3566-mali-g52-template",
+  "board_name": "Generic Rockchip RK3566/RK3568 Mali-G52 Tablet/SBC (Template - verify against unit DTB)",
+  "oem_id": "MAGI  ",
+  "oem_table_id": "RK3566T ",
+  "oem_revision": 1,
+  "provenance": "Template placeholder - replace every MMIO base and GSIV from target unit rk-kernel.dtb before booting",
+  "cpus": [
+    {"uid": 0, "mpidr": "0x000"},
+    {"uid": 1, "mpidr": "0x100"},
+    {"uid": 2, "mpidr": "0x200"},
+    {"uid": 3, "mpidr": "0x300"}
+  ],
+  "gic": {
+    "version": 3,
+    "gicd_base": "0xfd400000",
+    "gicr_base": "0xfd460000",
+    "gicr_length": "0x000c0000",
+    "maint_gsiv": 25
+  },
+  "timer": {
+    "sec_el1_gsiv": 29,
+    "nonsec_el1_gsiv": 30,
+    "virt_gsiv": 27,
+    "hyp_gsiv": 26
+  },
+  "psci": {
+    "compliant": true,
+    "use_hvc": false
+  },
+  "uart0": {
+    "base": "0xfe660000",
+    "size": "0x100",
+    "gsiv": 150,
+    "baud_index": 7
+  },
+  "gpu": {
+    "hid": "MALI0052",
+    "base": "0xfde60000",
+    "size": "0x4000",
+    "gsiv_gpu": 73,
+    "gsiv_mmu": 72,
+    "gsiv_job": 71,
+    "cca": 0
+  },
+  "usb_xhci": {
+    "base": "0xfcc00000",
+    "size": "0x400000",
+    "gsiv": 201,
+    "cca": 0
+  },
+  "emmc_sdhci": {
+    "base": "0xfe310000",
+    "size": "0x10000",
+    "gsiv": 51,
+    "cca": 0
+  },
+  "display": {
+    "vop_base": "0xfe040000",
+    "dsi_base": "0xfe060000",
+    "width": 800,
+    "height": 1280,
+    "refresh_hz": 60
+  }
+}

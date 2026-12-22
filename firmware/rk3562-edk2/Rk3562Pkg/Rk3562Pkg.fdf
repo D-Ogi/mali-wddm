@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# Flash Definition File (FDF) for Rockchip RK3562 EDK II chainload via U-Boot booti.
+#
+# The first 64 bytes of RK3562_EFI.fd carry an AArch64 Linux Image header ("ARM\x64" at 0x38)
+# branching directly to the PrePi entry vector so stock U-Boot booti (which omits bootefi)
+# executes EDK II directly from RAM or slot B (boot_b).
+
+[FD.RK3562_EFI]
+BaseAddress   = 0x10000000|gArmTokenSpaceGuid.PcdFdBaseAddress
+Size          = 0x00400000|gArmTokenSpaceGuid.PcdFdSize
+ErasePolarity = 1
+BlockSize     = 0x00001000
+NumBlocks     = 0x400
+
+# 64-byte AArch64 Linux Image header (little-endian, 4 KB pages, relocatable anywhere in RAM).
+0x00000000|0x00001000
+DATA = {
+  # 0x00: code0 = b #0x1000 (0x14000400) -> jump to FVMAIN_COMPACT entry
+  0x00, 0x04, 0x00, 0x14,
+  # 0x04: code1 = nop (0xD503201F)
+  0x1F, 0x20, 0x03, 0xD5,
+  # 0x08: text_offset = 0x0000000000080000 (512 KB aligned)
+  0x00, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+  # 0x10: image_size = 0x0000000000400000 (4 MB)
+  0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+  # 0x18: flags = 0x0A (LE | 4 KB page size | physical placement anywhere)
+  0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  # 0x20..0x37: res2, res3, res4 = 0
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+  # 0x38: magic = "ARM\x64" (0x644D5241)
+  0x41, 0x52, 0x4D, 0x64,
+  # 0x3C: res5 = 0
+  0x00, 0x00, 0x00, 0x00
+}
+
+0x00001000|0x003FF000
+gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
+FV = FVMAIN_COMPACT
+
+[FV.FvMain]
+FvAlignment        = 16
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  INF MdeModulePkg/Core/Dxe/DxeMain.inf
+  INF ArmPkg/Drivers/CpuDxe/CpuDxe.inf
+  INF ArmPkg/Drivers/ArmGic/ArmGicDxe.inf
+  INF ArmPkg/Drivers/TimerDxe/TimerDxe.inf
+  INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
+  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+  INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
+  INF FatPkg/EnhancedFatDxe/Fat.inf
+  INF Rk3562Pkg/Drivers/FdtDrmLogoGopDxe/FdtDrmLogoGopDxe.inf
+  INF Rk3562Pkg/Drivers/Rk3562AcpiDxe/Rk3562AcpiDxe.inf
+
+[FV.FVMAIN_COMPACT]
+FvAlignment        = 16
+ERASE_POLARITY     = 1
+MEMORY_MAPPED      = TRUE
+STICKY_WRITE       = TRUE
+LOCK_CAP           = TRUE
+LOCK_STATUS        = TRUE
+WRITE_DISABLED_CAP = TRUE
+WRITE_ENABLED_CAP  = TRUE
+WRITE_STATUS       = TRUE
+WRITE_LOCK_CAP     = TRUE
+WRITE_LOCK_STATUS  = TRUE
+READ_DISABLED_CAP  = TRUE
+READ_ENABLED_CAP   = TRUE
+READ_STATUS        = TRUE
+READ_LOCK_CAP      = TRUE
+READ_LOCK_STATUS   = TRUE
+
+  INF ArmPlatformPkg/PrePi/PeiUniCore.inf
+
+  FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
+    SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
+      SECTION FV_IMAGE = FvMain
+    }
+  }

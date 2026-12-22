@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = FdtDrmLogoGopDxe
+  FILE_GUID                      = 8A19C030-3562-4D1E-A4F1-4D414749474F
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 0.1
+  ENTRY_POINT                    = FdtDrmLogoGopInitialize
+
+[Sources.common]
+  FdtDrmLogoGopDxe.c
+
+[Packages]
+  EmbeddedPkg/EmbeddedPkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  MdePkg/MdePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  FdtLib
+  MemoryAllocationLib
+  PcdLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid  ## PRODUCES
+
+[Guids]
+  gFdtTableGuid                   ## CONSUMES
+
+[FixedPcd]
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase
+
+[Depex]
+  TRUE

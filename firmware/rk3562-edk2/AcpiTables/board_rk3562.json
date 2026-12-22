@@ -1,0 +1,76 @@
+{
+  "board_id": "doogee-u10-rk3562",
+  "board_name": "DOOGEE U10 (Rockchip RK3562)",
+  "oem_id": "MAGI  ",
+  "oem_table_id": "RK3562U ",
+  "oem_revision": 1,
+  "provenance": "evidence/firmware/2026-12-22-E00-doogee-u10-stock-dump/dump-recon.txt",
+  "cpus": [
+    {"uid": 0, "mpidr": "0x0"},
+    {"uid": 1, "mpidr": "0x1"},
+    {"uid": 2, "mpidr": "0x2"},
+    {"uid": 3, "mpidr": "0x3"}
+  ],
+  "gic": {
+    "version": 2,
+    "gicd_base": "0xfe901000",
+    "gicc_base": "0xfe902000",
+    "gich_base": "0xfe904000",
+    "gicv_base": "0xfe906000",
+    "maint_gsiv": 25
+  },
+  "timer": {
+    "sec_el1_gsiv": 29,
+    "nonsec_el1_gsiv": 30,
+    "virt_gsiv": 27,
+    "hyp_gsiv": 26
+  },
+  "psci": {
+    "compliant": true,
+    "use_hvc": false
+  },
+  "uart0": {
+    "base": "0xff210000",
+    "size": "0x100",
+    "gsiv": 62,
+    "baud_index": 7
+  },
+  "gpu": {
+    "hid": "MALI0052",
+    "base": "0xff320000",
+    "size": "0x4000",
+    "gsiv_gpu": 107,
+    "gsiv_mmu": 109,
+    "gsiv_job": 108,
+    "cca": 0
+  },
+  "usb_xhci": {
+    "base": "0xfe500000",
+    "size": "0x400000",
+    "gsiv": 181,
+    "cca": 0
+  },
+  "emmc_sdhci": {
+    "base": "0xff870000",
+    "size": "0x10000",
+    "gsiv": 95,
+    "cca": 0
+  },
+  "i2c0_pmic": {
+    "base": "0xff200000",
+    "size": "0x1000",
+    "gsiv": 44
+  },
+  "i2c2_touch": {
+    "base": "0xffa10000",
+    "size": "0x1000",
+    "gsiv": 46
+  },
+  "display": {
+    "vop_base": "0xff400000",
+    "dsi_base": "0xffb10000",
+    "width": 800,
+    "height": 1280,
+    "refresh_hz": 60
+  }
+}

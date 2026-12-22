@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+
+[Defines]
+  INF_VERSION                    = 0x0001001B
+  BASE_NAME                      = Rk3562Lib
+  FILE_GUID                      = 7D21A840-3562-4F90-91A4-4D4147494C49
+  MODULE_TYPE                    = BASE
+  VERSION_STRING                 = 0.1
+  LIBRARY_CLASS                  = ArmPlatformLib
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  ArmPlatformPkg/ArmPlatformPkg.dec
+  MdePkg/MdePkg.dec
+  Rk3562Pkg/Rk3562Pkg.dec
+
+[Sources.common]
+  Rk3562Lib.c
+
+[LibraryClasses]
+  ArmLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+
+[FixedPcd]
+  gArmTokenSpaceGuid.PcdSystemMemoryBase
+  gArmTokenSpaceGuid.PcdSystemMemorySize
+  gRk3562TokenSpaceGuid.PcdRk3562GicdBase
+  gRk3562TokenSpaceGuid.PcdRk3562MaliGpuBase
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciBase
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciSize

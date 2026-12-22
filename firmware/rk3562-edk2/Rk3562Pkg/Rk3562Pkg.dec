@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+#
+# Rk3562Pkg package declaration for Magi (mali-wddm) Windows 11 ARM64 bring-up.
+
+[Defines]
+  DEC_SPECIFICATION              = 0x0001001B
+  PACKAGE_NAME                   = Rk3562Pkg
+  PACKAGE_GUID                   = 9E4A6D21-7C3F-4B58-A1E2-5235624D4147
+  PACKAGE_VERSION                = 0.1
+
+[Includes]
+  Include
+
+[Guids]
+  gRk3562TokenSpaceGuid          = { 0x614D4731, 0x3562, 0x4E50, { 0x8A, 0x10, 0x4D, 0x41, 0x47, 0x49, 0x00, 0x01 } }
+  gRk3562AcpiTableStorageGuid    = { 0x614D4731, 0x3562, 0x4E50, { 0x8A, 0x10, 0x4D, 0x41, 0x47, 0x49, 0x00, 0x02 } }
+
+[PcdsFixedAtBuild]
+  # E00-measured DOOGEE U10 (RK3562) physical bases; override in board .dsc for sibling SoCs.
+  gRk3562TokenSpaceGuid.PcdRk3562GicdBase|0xFE901000|UINT64|0x00000001
+  gRk3562TokenSpaceGuid.PcdRk3562GiccBase|0xFE902000|UINT64|0x00000002
+  gRk3562TokenSpaceGuid.PcdRk3562Uart0Base|0xFF210000|UINT64|0x00000003
+  gRk3562TokenSpaceGuid.PcdRk3562MaliGpuBase|0xFF320000|UINT64|0x00000004
+  gRk3562TokenSpaceGuid.PcdRk3562MaliGpuSize|0x00004000|UINT32|0x00000005
+  gRk3562TokenSpaceGuid.PcdRk3562VopBase|0xFF400000|UINT64|0x00000006
+  gRk3562TokenSpaceGuid.PcdRk3562DsiBase|0xFFB10000|UINT64|0x00000007
+  gRk3562TokenSpaceGuid.PcdRk3562EmmcBase|0xFF870000|UINT64|0x00000008
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciBase|0xFE500000|UINT64|0x00000009
+  gRk3562TokenSpaceGuid.PcdRk3562UsbXhciSize|0x00400000|UINT32|0x0000000A
+
+  # Display defaults (DOOGEE U10 MIPI-DSI panel, E00 M3).
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth|800|UINT32|0x00000010
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight|1280|UINT32|0x00000011
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase|0x00000000|UINT64|0x00000012

@@ -6,6 +6,7 @@ __pycache__/
 # Build output (WDK / MSBuild / host tests / EDK2)
 /build/
 /out/
+/toolchain/
 /driver/**/ARM64/
 /driver/**/x64/
 /driver/**/Debug/
