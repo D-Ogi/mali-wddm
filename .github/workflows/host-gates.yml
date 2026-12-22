@@ -1,0 +1,85 @@
+name: host-gates
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  host-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host C compiler and ACPICA tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc acpica-tools
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest discover -s tools/regcalc -v
+          python3 -m unittest discover -s tools/facts -v
+          python3 -m unittest discover -s tools/acpi -v
+          python3 -m unittest discover -s tools/boot-kit -v
+
+      - name: Verify generated register header and facts pages
+        run: |
+          python3 tools/regcalc/regcalc.py emit-header --check
+          python3 tools/facts/gen_facts.py --check
+
+      - name: Build and verify RK3562 and RK3566 ACPI 6.5 tables via ACPICA iasl
+        run: |
+          python3 tools/acpi/build_acpi_tables.py --out build/acpi-rk3562 --verify
+          python3 tools/acpi/build_acpi_tables.py \
+            --board firmware/rk3562-edk2/AcpiTables/board_rk3566_template.json \
+            --out build/acpi-rk3566 \
+            --verify
+
+      - name: Compile and run pure-C host unit tests
+        run: |
+          mkdir -p build/host-tests
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/kmd/mali_gpu_id.c driver/kmd/mali_profile.c driver/kmd/test/mali_gpu_id_test.c \
+            -o build/host-tests/mali_gpu_id_test
+          ./build/host-tests/mali_gpu_id_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/kmd/mali_lpae.c driver/kmd/test/mali_lpae_test.c \
+            -o build/host-tests/mali_lpae_test
+          ./build/host-tests/mali_lpae_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/contract/test/magi_contract_test.c \
+            -o build/host-tests/magi_contract_test
+          ./build/host-tests/magi_contract_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            tools/efi/magi-stage/src/acpi_check.c tools/efi/magi-stage/test/acpi_check_test.c \
+            -o build/host-tests/acpi_check_test
+          ./build/host-tests/acpi_check_test
+
+      - name: Check prose style hygiene (no em dashes)
+        run: |
+          python3 -c '
+          import pathlib, sys
+          bad = []
+          for p in pathlib.Path(".").rglob("*"):
+              if ".git" in p.parts or "build" in p.parts or not p.is_file():
+                  continue
+              if p.suffix in {".md", ".c", ".h", ".py", ".ps1", ".yaml", ".yml", ".asl", ".inf", ".dec", ".dsc", ".fdf"}:
+                  txt = p.read_text(encoding="utf-8", errors="ignore")
+                  if "\u2014" in txt:
+                      bad.append(str(p))
+          if bad:
+              print("Found em dashes in:", bad, file=sys.stderr)
+              sys.exit(1)
+          print("OK: zero em dashes in repository sources.")
+          '

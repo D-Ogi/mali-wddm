@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 Windows 11 WDDM Display-Only Driver (Stage M3/M4)
+; Matches Arm Mali Bifrost GPUs exposed via ACPI across RK3562 (DOOGEE U10), RK3566, RK3568,
+; and sibling Mali-G52 / Mali-G31 / Mali-G72 ARM64 boards.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %MagiMfg%
+CatalogFile = magikmd.cat
+DriverVer   = 12/22/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magikmd.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0
+
+[Standard.NTARM64.10.0]
+%MagiG52.DeviceDesc%    = Magi_Inst, ACPI\MALI0052
+%MagiG31.DeviceDesc%    = Magi_Inst, ACPI\MALI0031
+%MagiG72.DeviceDesc%    = Magi_Inst, ACPI\MALI0072
+%MagiRk3562.DeviceDesc% = Magi_Inst, ACPI\RK3562GPU
+
+[Magi_Inst.NTARM64]
+FeatureScore = F9
+CopyFiles    = Magi_CopyFiles
+
+[Magi_CopyFiles]
+magikmd.sys
+
+[Magi_Inst.NTARM64.Services]
+AddService = magikmd, 0x00000002, Magi_Service_Inst
+
+[Magi_Service_Inst]
+DisplayName    = %MagiServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 0 ; SERVICE_ERROR_IGNORE
+ServiceBinary  = %13%\magikmd.sys
+
+[Strings]
+MagiMfg              = "Magi (mali-wddm)"
+DiskName             = "Magi ARM64 WDDM Driver Media"
+MagiServiceDesc      = "Magi Mali ARM64 WDDM Display-Only Driver"
+MagiG52.DeviceDesc   = "Magi Arm Mali-G52 Display Adapter (WDDM Display-Only)"
+MagiG31.DeviceDesc   = "Magi Arm Mali-G31 Display Adapter (WDDM Display-Only)"
+MagiG72.DeviceDesc   = "Magi Arm Mali-G72 Display Adapter (WDDM Display-Only)"
+MagiRk3562.DeviceDesc = "Magi Rockchip RK3562 Mali-G52 Adapter (WDDM Display-Only)"

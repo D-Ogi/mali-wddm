@@ -1,0 +1,472 @@
+=== Magi ARM64 WDDM KMD Cross-Build & PE Verification (E03) ===
+OK: driver\kmd\mali_regs.generated.h matches catalog (76 registers).
+==> Compiling magikmd.sys (ARM64, flavour=release, WDK=10.0.26100.0)
+==> Linking P:\mali-wddm\build\kmd-arm64-release\package\magikmd.sys
+==> Verifying ARM64 PE / HVCI / flavour gate
+  [pe-ok] magikmd.sys: 17920 bytes | ARM64 (0xAA64) | NATIVE | HVCI align=0x1000 W^X=OK | flavour=release | sections=[.text, .rdata, .data, .pdata, PAGE, .reloc] | imports=[ntoskrnl.exe(15)]
+OK: P:\mali-wddm\build\kmd-arm64-release\package\magikmd.sys (SHA256=62E73D7AC9D198E41EF6D06E6379F83AD8DA9FFF39C4F98B0EFE8DA5F520A183)
+
+--- llvm-readobj (release) ---
+
+File: build\kmd-arm64-release\package\magikmd.sys
+Format: COFF-ARM64
+Arch: aarch64
+AddressSize: 64bit
+ImageFileHeader {
+  Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+  SectionCount: 6
+  TimeDateStamp: 2040-11-14 06:35:36 (0x854E1838)
+  PointerToSymbolTable: 0x0
+  SymbolCount: 0
+  StringTableSize: 0
+  OptionalHeaderSize: 240
+  Characteristics [ (0x22)
+    IMAGE_FILE_EXECUTABLE_IMAGE (0x2)
+    IMAGE_FILE_LARGE_ADDRESS_AWARE (0x20)
+  ]
+}
+ImageOptionalHeader {
+  Magic: 0x20B
+  MajorLinkerVersion: 14
+  MinorLinkerVersion: 0
+  SizeOfCode: 12288
+  SizeOfInitializedData: 4096
+  SizeOfUninitializedData: 0
+  AddressOfEntryPoint: 0x1000
+  BaseOfCode: 0x1000
+  ImageBase: 0x140000000
+  SectionAlignment: 4096
+  FileAlignment: 512
+  MajorOperatingSystemVersion: 10
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 10
+  MinorSubsystemVersion: 0
+  SizeOfImage: 36864
+  SizeOfHeaders: 1024
+  CheckSum: 0x87E6
+  Subsystem: IMAGE_SUBSYSTEM_NATIVE (0x1)
+  Characteristics [ (0x8160)
+    IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+    IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA (0x20)
+    IMAGE_DLL_CHARACTERISTICS_NX_COMPAT (0x100)
+    IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+  ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  NumberOfRvaAndSize: 16
+  DataDirectory {
+    ExportTableRVA: 0x0
+    ExportTableSize: 0x0
+    ImportTableRVA: 0x4490
+    ImportTableSize: 0x28
+    ResourceTableRVA: 0x0
+    ResourceTableSize: 0x0
+    ExceptionTableRVA: 0x6000
+    ExceptionTableSize: 0x158
+    CertificateTableRVA: 0x0
+    CertificateTableSize: 0x0
+    BaseRelocationTableRVA: 0x8000
+    BaseRelocationTableSize: 0x24
+    DebugRVA: 0x42C8
+    DebugSize: 0x1C
+    ArchitectureRVA: 0x0
+    ArchitectureSize: 0x0
+    GlobalPtrRVA: 0x0
+    GlobalPtrSize: 0x0
+    TLSTableRVA: 0x0
+    TLSTableSize: 0x0
+    LoadConfigTableRVA: 0x4100
+    LoadConfigTableSize: 0x148
+    BoundImportRVA: 0x0
+    BoundImportSize: 0x0
+    IATRVA: 0x4538
+    IATSize: 0x80
+    DelayImportDescriptorRVA: 0x0
+    DelayImportDescriptorSize: 0x0
+    CLRRuntimeHeaderRVA: 0x0
+    CLRRuntimeHeaderSize: 0x0
+    ReservedRVA: 0x0
+    ReservedSize: 0x0
+  }
+}
+DOSHeader {
+  Magic: MZ
+  UsedBytesInTheLastPage: 120
+  FileSizeInPages: 1
+  NumberOfRelocationItems: 0
+  HeaderSizeInParagraphs: 4
+  MinimumExtraParagraphs: 0
+  MaximumExtraParagraphs: 0
+  InitialRelativeSS: 0
+  InitialSP: 0
+  Checksum: 0
+  InitialIP: 0
+  InitialRelativeCS: 0
+  AddressOfRelocationTable: 64
+  OverlayNumber: 0
+  OEMid: 0
+  OEMinfo: 0
+  AddressOfNewExeHeader: 120
+}
+Sections [
+  Section {
+    Number: 1
+    Name: .text (2E 74 65 78 74 00 00 00)
+    VirtualSize: 0x2FD0
+    VirtualAddress: 0x1000
+    RawDataSize: 12288
+    PointerToRawData: 0x400
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x60000020)
+      IMAGE_SCN_CNT_CODE (0x20)
+      IMAGE_SCN_MEM_EXECUTE (0x20000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 2
+    Name: .rdata (2E 72 64 61 74 61 00 00)
+    VirtualSize: 0x80C
+    VirtualAddress: 0x4000
+    RawDataSize: 2560
+    PointerToRawData: 0x3400
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x40000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 3
+    Name: .data (2E 64 61 74 61 00 00 00)
+    VirtualSize: 0x68
+    VirtualAddress: 0x5000
+    RawDataSize: 512
+    PointerToRawData: 0x3E00
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0xC0000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+      IMAGE_SCN_MEM_WRITE (0x80000000)
+    ]
+  }
+  Section {
+    Number: 4
+    Name: .pdata (2E 70 64 61 74 61 00 00)
+    VirtualSize: 0x158
+    VirtualAddress: 0x6000
+    RawDataSize: 512
+    PointerToRawData: 0x4000
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x40000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 5
+    Name: PAGE (50 41 47 45 00 00 00 00)
+    VirtualSize: 0x1CC
+    VirtualAddress: 0x7000
+    RawDataSize: 512
+    PointerToRawData: 0x4200
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x60000020)
+      IMAGE_SCN_CNT_CODE (0x20)
+      IMAGE_SCN_MEM_EXECUTE (0x20000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 6
+    Name: .reloc (2E 72 65 6C 6F 63 00 00)
+    VirtualSize: 0x24
+    VirtualAddress: 0x8000
+    RawDataSize: 512
+    PointerToRawData: 0x4400
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x42000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_DISCARDABLE (0x2000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+]
+Import {
+  Name: ntoskrnl.exe
+  ImportLookupTableRVA: 0x44B8
+  ImportAddressTableRVA: 0x4538
+  Symbol: ExAllocatePool2 (195)
+  Symbol: ExAllocatePoolWithTag (199)
+  Symbol: ExFreePoolWithTag (244)
+  Symbol: IoBuildDeviceIoControlRequest (774)
+  Symbol: IoGetDeviceObjectPointer (880)
+  Symbol: IofCallDriver (1104)
+  Symbol: KeDelayExecutionThread (1171)
+  Symbol: KeInitializeEvent (1219)
+  Symbol: KeWaitForSingleObject (1402)
+  Symbol: MmMapIoSpaceEx (1513)
+  Symbol: MmUnmapIoSpace (1558)
+  Symbol: ObfDereferenceObject (1730)
+  Symbol: RtlInitUnicodeString (2314)
+  Symbol: ZwLoadDriver (2942)
+  Symbol: ZwUnloadDriver (3098)
+}
+
+OK: driver\kmd\mali_regs.generated.h matches catalog (76 registers).
+==> Compiling magikmd.sys (ARM64, flavour=lab, WDK=10.0.26100.0)
+==> Linking P:\mali-wddm\build\kmd-arm64-lab\package\magikmd.sys
+==> Verifying ARM64 PE / HVCI / flavour gate
+  [pe-ok] magikmd.sys: 18432 bytes | ARM64 (0xAA64) | NATIVE | HVCI align=0x1000 W^X=OK | flavour=lab | sections=[.text, .rdata, .data, .pdata, PAGE, .reloc] | imports=[ntoskrnl.exe(15)]
+OK: P:\mali-wddm\build\kmd-arm64-lab\package\magikmd.sys (SHA256=AC4C4AAE4F64B49EA508B81A5961B8A7B864BB2CE0D9A92BDC7BD58C8B88EBC8)
+
+--- llvm-readobj (lab) ---
+
+File: build\kmd-arm64-lab\package\magikmd.sys
+Format: COFF-ARM64
+Arch: aarch64
+AddressSize: 64bit
+ImageFileHeader {
+  Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+  SectionCount: 6
+  TimeDateStamp: 2080-05-11 23:50:51 (0xCF95BD5B)
+  PointerToSymbolTable: 0x0
+  SymbolCount: 0
+  StringTableSize: 0
+  OptionalHeaderSize: 240
+  Characteristics [ (0x22)
+    IMAGE_FILE_EXECUTABLE_IMAGE (0x2)
+    IMAGE_FILE_LARGE_ADDRESS_AWARE (0x20)
+  ]
+}
+ImageOptionalHeader {
+  Magic: 0x20B
+  MajorLinkerVersion: 14
+  MinorLinkerVersion: 0
+  SizeOfCode: 12800
+  SizeOfInitializedData: 4096
+  SizeOfUninitializedData: 0
+  AddressOfEntryPoint: 0x1000
+  BaseOfCode: 0x1000
+  ImageBase: 0x140000000
+  SectionAlignment: 4096
+  FileAlignment: 512
+  MajorOperatingSystemVersion: 10
+  MinorOperatingSystemVersion: 0
+  MajorImageVersion: 0
+  MinorImageVersion: 0
+  MajorSubsystemVersion: 10
+  MinorSubsystemVersion: 0
+  SizeOfImage: 40960
+  SizeOfHeaders: 1024
+  CheckSum: 0xCB81
+  Subsystem: IMAGE_SUBSYSTEM_NATIVE (0x1)
+  Characteristics [ (0x8160)
+    IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+    IMAGE_DLL_CHARACTERISTICS_HIGH_ENTROPY_VA (0x20)
+    IMAGE_DLL_CHARACTERISTICS_NX_COMPAT (0x100)
+    IMAGE_DLL_CHARACTERISTICS_TERMINAL_SERVER_AWARE (0x8000)
+  ]
+  SizeOfStackReserve: 1048576
+  SizeOfStackCommit: 4096
+  SizeOfHeapReserve: 1048576
+  SizeOfHeapCommit: 4096
+  NumberOfRvaAndSize: 16
+  DataDirectory {
+    ExportTableRVA: 0x0
+    ExportTableSize: 0x0
+    ImportTableRVA: 0x54B0
+    ImportTableSize: 0x28
+    ResourceTableRVA: 0x0
+    ResourceTableSize: 0x0
+    ExceptionTableRVA: 0x7000
+    ExceptionTableSize: 0x168
+    CertificateTableRVA: 0x0
+    CertificateTableSize: 0x0
+    BaseRelocationTableRVA: 0x9000
+    BaseRelocationTableSize: 0x24
+    DebugRVA: 0x52E8
+    DebugSize: 0x1C
+    ArchitectureRVA: 0x0
+    ArchitectureSize: 0x0
+    GlobalPtrRVA: 0x0
+    GlobalPtrSize: 0x0
+    TLSTableRVA: 0x0
+    TLSTableSize: 0x0
+    LoadConfigTableRVA: 0x5120
+    LoadConfigTableSize: 0x148
+    BoundImportRVA: 0x0
+    BoundImportSize: 0x0
+    IATRVA: 0x5558
+    IATSize: 0x80
+    DelayImportDescriptorRVA: 0x0
+    DelayImportDescriptorSize: 0x0
+    CLRRuntimeHeaderRVA: 0x0
+    CLRRuntimeHeaderSize: 0x0
+    ReservedRVA: 0x0
+    ReservedSize: 0x0
+  }
+}
+DOSHeader {
+  Magic: MZ
+  UsedBytesInTheLastPage: 120
+  FileSizeInPages: 1
+  NumberOfRelocationItems: 0
+  HeaderSizeInParagraphs: 4
+  MinimumExtraParagraphs: 0
+  MaximumExtraParagraphs: 0
+  InitialRelativeSS: 0
+  InitialSP: 0
+  Checksum: 0
+  InitialIP: 0
+  InitialRelativeCS: 0
+  AddressOfRelocationTable: 64
+  OverlayNumber: 0
+  OEMid: 0
+  OEMinfo: 0
+  AddressOfNewExeHeader: 120
+}
+Sections [
+  Section {
+    Number: 1
+    Name: .text (2E 74 65 78 74 00 00 00)
+    VirtualSize: 0x30D0
+    VirtualAddress: 0x1000
+    RawDataSize: 12800
+    PointerToRawData: 0x400
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x60000020)
+      IMAGE_SCN_CNT_CODE (0x20)
+      IMAGE_SCN_MEM_EXECUTE (0x20000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 2
+    Name: .rdata (2E 72 64 61 74 61 00 00)
+    VirtualSize: 0x848
+    VirtualAddress: 0x5000
+    RawDataSize: 2560
+    PointerToRawData: 0x3600
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x40000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 3
+    Name: .data (2E 64 61 74 61 00 00 00)
+    VirtualSize: 0x68
+    VirtualAddress: 0x6000
+    RawDataSize: 512
+    PointerToRawData: 0x4000
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0xC0000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+      IMAGE_SCN_MEM_WRITE (0x80000000)
+    ]
+  }
+  Section {
+    Number: 4
+    Name: .pdata (2E 70 64 61 74 61 00 00)
+    VirtualSize: 0x168
+    VirtualAddress: 0x7000
+    RawDataSize: 512
+    PointerToRawData: 0x4200
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x40000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 5
+    Name: PAGE (50 41 47 45 00 00 00 00)
+    VirtualSize: 0x1CC
+    VirtualAddress: 0x8000
+    RawDataSize: 512
+    PointerToRawData: 0x4400
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x60000020)
+      IMAGE_SCN_CNT_CODE (0x20)
+      IMAGE_SCN_MEM_EXECUTE (0x20000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+  Section {
+    Number: 6
+    Name: .reloc (2E 72 65 6C 6F 63 00 00)
+    VirtualSize: 0x24
+    VirtualAddress: 0x9000
+    RawDataSize: 512
+    PointerToRawData: 0x4600
+    PointerToRelocations: 0x0
+    PointerToLineNumbers: 0x0
+    RelocationCount: 0
+    LineNumberCount: 0
+    Characteristics [ (0x42000040)
+      IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+      IMAGE_SCN_MEM_DISCARDABLE (0x2000000)
+      IMAGE_SCN_MEM_READ (0x40000000)
+    ]
+  }
+]
+Import {
+  Name: ntoskrnl.exe
+  ImportLookupTableRVA: 0x54D8
+  ImportAddressTableRVA: 0x5558
+  Symbol: ExAllocatePool2 (195)
+  Symbol: ExAllocatePoolWithTag (199)
+  Symbol: ExFreePoolWithTag (244)
+  Symbol: IoBuildDeviceIoControlRequest (774)
+  Symbol: IoGetDeviceObjectPointer (880)
+  Symbol: IofCallDriver (1104)
+  Symbol: KeDelayExecutionThread (1171)
+  Symbol: KeInitializeEvent (1219)
+  Symbol: KeWaitForSingleObject (1402)
+  Symbol: MmMapIoSpaceEx (1513)
+  Symbol: MmUnmapIoSpace (1558)
+  Symbol: ObfDereferenceObject (1730)
+  Symbol: RtlInitUnicodeString (2314)
+  Symbol: ZwLoadDriver (2942)
+  Symbol: ZwUnloadDriver (3098)
+}

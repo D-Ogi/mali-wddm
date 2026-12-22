@@ -30,3 +30,20 @@ facts:
     claim: "Unit A exposes full A/B eMMC partition slots (uboot_a/b, trust_a/b, boot_a/b, vbmeta_a/b, resource_a/b) and currently boots slot _a with AVB green"
     detail: "Live /dev/block/by-name on mmcblk2 confirms dedicated _a and _b partitions for uboot, trust, resource, dtbo, vendor_boot, init_boot, vbmeta, and boot. Live getprop reports ro.boot.slot_suffix=_a, ro.boot.flash.locked=1, ro.boot.verifiedbootstate=green, and ro.boot.veritymode=enforcing."
     evidence: "[E01a](../evidence/linux/2026-12-22-E01a-live-shell-recon/live-shell-recon.txt)"
+  - id: M16
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Generated RK3562 ACPI 6.5 tables (FADT, MADT, GTDT, SPCR, PPTT, DSDT) pass ACPICA iasl round-trip disassembly and live UEFI checksum validation"
+    detail: "tools/acpi/build_acpi_tables.py builds FADT (276 B), MADT GIC-400 (396 B), GTDT (104 B), SPCR (80 B), PPTT (136 B), and iasl-compiled DSDT (708 B) from E00-measured board_rk3562.json; all 6 pass iasl -d round-trip with zero decode errors and validate inside live AArch64 EDK II."
+    evidence: "[E02](../evidence/firmware/2026-12-22-E02-qemu-aarch64-magi-stage/qemu-boot.log)"
+    edges:
+      - {"type": "uses", "to": "M1"}
+      - {"type": "uses", "to": "M2"}
+  - id: M17
+    status: MEASURED
+    date: "2026-12-22"
+    claim: "Freestanding ARM64 magi-stage.efi boots under real EDK II on Cortex-A53, reads EL/MIDR/GOP, and completes live EFI_ACPI_TABLE_PROTOCOL install+uninstall"
+    detail: "LLVM 23 compiled magi-stage.efi (18432 B, 0xAA64 EFI_APPLICATION) booted under qemu-system-aarch64 Cortex-A53 + edk2-stable202408, reporting CurrentEL=1, MIDR_EL1=0x410FD034 (Cortex-A53 r0p4), pa_bits=40, tgran4=YES, GOP 800x600, 6/6 RK3562 ACPI checksums PASS, and PPTT InstallAcpiTable+UninstallAcpiTable OK (key=11)."
+    evidence: "[E02](../evidence/firmware/2026-12-22-E02-qemu-aarch64-magi-stage/qemu-boot.log)"
+    edges:
+      - {"type": "uses", "to": "M16"}

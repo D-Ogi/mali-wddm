@@ -3,4 +3,10 @@
 
 PnP start/stop, MMIO positive control, ARM LPAE GPU paging, Job Manager submission, and TDR.
 
-*No facts recorded in this area yet.*
+## M18
+
+- **Status:** `MEASURED` (2026-12-22)
+- **Claim:** ARM64 Windows 11 WDDM Display-Only KMD (magikmd.sys) cross-compiles cleanly with /W4 /WX in both release and lab flavours and passes PE/HVCI/flavour gates
+- **Detail:** Built with LLVM 23.1.4 clang-cl/lld-link and Microsoft WDK 10.0.26100.6584 ARM64. Both release (17920 B) and lab (18432 B) binaries verify as 0xAA64 PE32+ IMAGE_SUBSYSTEM_NATIVE with 0x1000 section alignment, zero RWX sections, NX_COMPAT, DYNAMIC_BASE, displib.lib DxgKrnl bridge, and byte-verified lab escape isolation.
+- **Evidence:** [E03](../../evidence/windows/2026-12-22-E03-arm64-kmd-build/build-verify.txt)
+- **Edges:** uses [M12](hardware.md#m12)
