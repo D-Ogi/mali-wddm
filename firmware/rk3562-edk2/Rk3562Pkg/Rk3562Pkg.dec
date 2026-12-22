@@ -28,7 +28,7 @@
   gRk3562TokenSpaceGuid.PcdRk3562UsbXhciBase|0xFE500000|UINT64|0x00000009
   gRk3562TokenSpaceGuid.PcdRk3562UsbXhciSize|0x00400000|UINT32|0x0000000A
 
-  # Display defaults (DOOGEE U10 MIPI-DSI panel, E00 M3).
+  # Display defaults (DOOGEE U10 MIPI-DSI panel, verified live in E01b: 0xF9E00000, 0x7D0000 B).
   gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth|800|UINT32|0x00000010
   gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight|1280|UINT32|0x00000011
-  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase|0x00000000|UINT64|0x00000012
+  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase|0xF9E00000|UINT64|0x00000012

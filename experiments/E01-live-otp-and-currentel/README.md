@@ -45,5 +45,12 @@ writes to OTP, flash, or registers):
   - Confirmed `variant=userdebug`, `max-download-size=0x04000000` (64 MiB), `boot_b=0x4000000`
     (64 MiB), `uboot_b=0x400000` (4 MiB), `current-slot=a` (`slot-successful:a=yes`,
     `slot-successful:b=no`), and clean return to slot `_a` via `fastboot continue`.
-- **E01b-runtime (next step):** Capture `CurrentEL` and live `/reserved-memory/drm-logo@0/reg` via
-  microSD boot or non-destructive RAM/slot-B payload.
+- **E01b-live (2026-12-22, RAM-only `fastboot boot` of `tools/efi/e01b-probe`, zero eMMC writes):**
+  **CONFIRMED.** Captured live on the 800x1280 MIPI-DSI display in
+  [e01b-live-screen.jpg](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-screen.jpg)
+  and [e01b-live-values.txt](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt).
+  - `CurrentEL = EL2 (0x08)` (`M20`) - full ARMv8 hypervisor/EL2 handoff!
+  - `MIDR_EL1 = 0x410FD034` (Cortex-A53 r0p4), `ID_AA64MMFR0_EL1 = 0x1122` (40-bit PA, 4 KB granule).
+  - `CNTFRQ_EL0 = 24000000 Hz`, `PSCI_VERSION = 0x00010001` (PSCI 1.1 via SMC, `M20`).
+  - `FDT_PHYS = 0x08300000` (size `0x27000`), `MEM0 = 0x00200000` (`0x08200000` B), `MEM1 = 0x08E00000` (`0xF3200000` B) around a 10 MiB OP-TEE carveout (`M22`).
+  - `drm-logo@0 = 0xF9E00000` (size `0x7D0000`), verified visually as 32-bit BGRA8 linear scanout (`M21`).

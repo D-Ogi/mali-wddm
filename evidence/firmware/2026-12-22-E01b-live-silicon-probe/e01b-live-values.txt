@@ -1,0 +1,25 @@
+DATE=2026-12-22
+UNIT=Unit A (DOOGEE U10, Rockchip RK3562)
+METHOD=RAM-only fastboot boot of tools/efi/e01b-probe (176 KB Android v2 + minimal RSCE rk-kernel.dtb, SHA-1 boot_id, zero eMMC writes)
+SCREEN_CAPTURE=e01b-live-screen.jpg
+
+=== Live Silicon Values Transcribed From 800x1280 MIPI-DSI Display ===
+CURRENTEL = EL2 (0X08)
+MIDR_EL1  = 0X410FD034
+MMFR0_EL1 = 0X0000000000001122
+SCTLR_ELX = 0X30C50830
+CNTFRQ    = 24000000 HZ
+PSCI_VER  = 0X00010001
+FDT_PHYS  = 0X0000000008300000
+FDT_VALID = 1 SZ=0X027000
+LOGO_BASE = 0X00000000F9E00000
+LOGO_SIZE = 0X00000000007D0000
+MEM0_BASE = 0X0000000000200000
+MEM0_SIZE = 0X0000000008200000
+MEM1_BASE = 0X0000000008E00000
+MEM1_SIZE = 0X00000000F3200000
+
+=== Visual Pixel Format Verification ===
+Background 0xFF0A192F rendered deep navy, 0xFFFFD700 gold, 0xFF00E5FF cyan, 0xFF7CFC00 green,
+0xFFFFFFFF white on 800x1280 stride=3200 -> confirms 32-bit BGRA8 linear framebuffer
+(UEFI PixelBlueGreenRedReserved8BitPerColor) with zero tiling or byte-swap.

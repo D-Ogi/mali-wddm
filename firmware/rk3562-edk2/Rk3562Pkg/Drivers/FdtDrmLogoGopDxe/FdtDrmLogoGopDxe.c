@@ -1,22 +1,26 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
  * UEFI Graphics Output Protocol (GOP) driver inheriting the live U-Boot MIPI-DSI linear
- * framebuffer from FDT node /reserved-memory/drm-logo@0 (E00 fact M11).
+ * framebuffer from FDT node /reserved-memory/drm-logo@0 (verified live on DOOGEE U10 in E01b).
  *
- * Exposes an 800x1280 32-bit BGRA linear framebuffer so Windows Boot Manager (bootmgfw.efi) and
- * magikmd.sys (DxgkCbAcquirePostDisplayOwnership) display immediately without re-training MIPI-DSI.
+ * Exposes an 800x1280 32-bit BGRA linear framebuffer with D-cache clean on Blt and reserves the
+ * framebuffer pages as EfiReservedMemoryType so UEFI, Windows Boot Manager (bootmgfw.efi), and
+ * magikmd.sys (DxgkCbAcquirePostDisplayOwnership) display cleanly without re-training MIPI-DSI.
  */
 
 #include <Uefi.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
+#include <Library/HobLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Guid/Fdt.h>
+#include <Guid/FdtHob.h>
 #include <libfdt.h>
 #include <Rk3562Platform.h>
 
@@ -68,6 +72,23 @@ Rk3562GopSetMode (
     return EFI_UNSUPPORTED;
   }
   return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+CleanFbRows (
+  IN UINT32  *Fb,
+  IN UINTN   Pitch,
+  IN UINTN   StartY,
+  IN UINTN   Height
+  )
+{
+  UINT8  *Start;
+  UINTN  Bytes;
+
+  Start = (UINT8 *)(Fb + StartY * Pitch);
+  Bytes = Height * Pitch * sizeof (UINT32);
+  WriteBackDataCacheRange (Start, Bytes);
 }
 
 STATIC
@@ -124,6 +145,7 @@ Rk3562GopBlt (
           Dst[Col] = FillPixel;
         }
       }
+      CleanFbRows (Fb, Pitch, DestinationY, Height);
       return EFI_SUCCESS;
 
     case EfiBltBufferToVideo:
@@ -137,6 +159,7 @@ Rk3562GopBlt (
           Width * sizeof (UINT32)
           );
       }
+      CleanFbRows (Fb, Pitch, DestinationY, Height);
       return EFI_SUCCESS;
 
     case EfiBltVideoToBltBuffer:
@@ -174,6 +197,7 @@ Rk3562GopBlt (
             );
         }
       }
+      CleanFbRows (Fb, Pitch, DestinationY, Height);
       return EFI_SUCCESS;
 
     default:
@@ -190,12 +214,21 @@ LocateDrmLogoFromFdt (
 {
   EFI_STATUS    Status;
   VOID          *Fdt;
+  VOID          *Hob;
   INT32         Node;
   CONST UINT64  *Reg;
   INT32         Len;
 
+  Fdt = NULL;
   Status = EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt);
-  if (EFI_ERROR (Status) || (Fdt == NULL) || (fdt_check_header (Fdt) != 0)) {
+  if (EFI_ERROR (Status) || (Fdt == NULL)) {
+    Hob = GetFirstGuidHob (&gFdtHobGuid);
+    if (Hob != NULL) {
+      Fdt = (VOID *)(UINTN)(*(UINT64 *)GET_GUID_HOB_DATA (Hob));
+    }
+  }
+
+  if ((Fdt == NULL) || (fdt_check_header (Fdt) != 0)) {
     return FALSE;
   }
 
@@ -222,6 +255,7 @@ FdtDrmLogoGopInitialize (
   )
 {
   EFI_PHYSICAL_ADDRESS  FbBase;
+  EFI_PHYSICAL_ADDRESS  ReserveAddr;
   UINTN                 FbSize;
   UINT32                Width;
   UINT32                Height;
@@ -247,6 +281,15 @@ FdtDrmLogoGopInitialize (
     return EFI_NOT_FOUND;
   }
 
+  /* Protect the live U-Boot scanout framebuffer from UEFI/OS DRAM allocations. */
+  ReserveAddr = FbBase & ~(EFI_PHYSICAL_ADDRESS)EFI_PAGE_MASK;
+  gBS->AllocatePages (
+         AllocateAddress,
+         EfiReservedMemoryType,
+         EFI_SIZE_TO_PAGES (FbSize + (UINTN)(FbBase - ReserveAddr)),
+         &ReserveAddr
+         );
+
   ZeroMem (&mGopPrivate, sizeof (mGopPrivate));
   mGopPrivate.FbBase                      = FbBase;
   mGopPrivate.FbSize                      = FbSize;
@@ -265,6 +308,10 @@ FdtDrmLogoGopInitialize (
   mGopPrivate.Gop.SetMode                 = Rk3562GopSetMode;
   mGopPrivate.Gop.Blt                     = Rk3562GopBlt;
   mGopPrivate.Gop.Mode                    = &mGopPrivate.Mode;
+
+  /* Clear screen to deep navy so UEFI console text is immediately crisp over boot splash. */
+  SetMem32 ((VOID *)(UINTN)FbBase, MinSize, 0xFF0A192Fu);
+  WriteBackDataCacheRange ((VOID *)(UINTN)FbBase, MinSize);
 
   Handle = NULL;
   return gBS->InstallMultipleProtocolInterfaces (

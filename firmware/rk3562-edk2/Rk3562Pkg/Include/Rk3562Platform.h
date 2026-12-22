@@ -7,12 +7,19 @@
 #ifndef RK3562_PLATFORM_H_
 #define RK3562_PLATFORM_H_
 
-/* DRAM layout (E00 M10, E01a: 3995580 kB total RAM) */
+/* DRAM layout verified live in E01b (e01b-live-values.txt):
+ *   MEM0: 0x00200000 .. 0x08400000 (size 0x08200000)
+ *   OP-TEE carveout: 0x08400000 .. 0x08E00000 (size 0x00A00000)
+ *   MEM1: 0x08E00000 .. 0xFC000000 (size 0xF3200000)
+ *   Live drm-logo framebuffer: 0xF9E00000 .. 0xFA5D0000 (size 0x007D0000, BGRA8 800x1280)
+ */
 #define RK3562_DRAM_BASE               0x00000000ULL
 #define RK3562_ATF_BL31_BASE           0x00040000ULL
 #define RK3562_ATF_BL31_SIZE           0x001C0000ULL
 #define RK3562_OPTEE_BASE              0x08400000ULL
-#define RK3562_OPTEE_SIZE              0x02000000ULL
+#define RK3562_OPTEE_SIZE              0x00A00000ULL
+#define RK3562_DRM_LOGO_LIVE_BASE      0xF9E00000ULL
+#define RK3562_DRM_LOGO_LIVE_SIZE      0x007D0000ULL
 #define RK3562_UEFI_FD_BASE            0x10000000ULL
 #define RK3562_UEFI_FD_SIZE            0x00400000ULL
 

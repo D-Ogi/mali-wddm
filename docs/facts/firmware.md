@@ -55,3 +55,27 @@ Boot chain, FIT signatures, U-Boot capabilities, EDK II chainload, and ACPI tabl
 - **Detail:** Read-only fastboot getvar on stock U-Boot 2017.09-gf3a775a0dd-250825-dirty (VID_18D1 PID_4D00) reports avb-perm-attr-set=0, avb-locked=0, avb-unlock-disabled=0, bootloader-locked=0, avb-min-versions=0:0,4096:0,4097:0, at-attest-dh=not set, variant=userdebug, current-slot=a, boot_b=0x4000000, uboot_b=0x400000, and max-download-size=0x04000000.
 - **Evidence:** [E01b-fastboot](../../evidence/firmware/2026-12-22-E01b-fastboot-getvar/fastboot-getvar.txt)
 - **Edges:** uses [M9](firmware.md#m9), uses [M15](firmware.md#m15)
+
+## M20
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Stock DOOGEE U10 U-Boot hands off bare-metal AArch64 images in EL2 with live PSCI 1.1 (SMC) and 24 MHz generic timer
+- **Detail:** Live RAM-only fastboot boot of tools/efi/e01b-probe on Unit A measured CurrentEL=EL2 (0x08), MIDR_EL1=0x410FD034 (Cortex-A53 r0p4), ID_AA64MMFR0_EL1=0x1122 (40-bit PA, 4 KB granule), SCTLR_EL2=0x30C50830 (MMU/I/D off), CNTFRQ_EL0=24000000 Hz, and PSCI_VERSION=0x00010001 via SMC.
+- **Evidence:** [E01b-live](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)
+- **Edges:** uses [M2](hardware.md#m2), uses [M19](firmware.md#m19)
+
+## M22
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Unit A live U-Boot FDT (at 0x08300000) maps two DRAM banks around a 10 MiB OP-TEE carveout (0x08400000..0x08E00000)
+- **Detail:** Live FDT at 0x08300000 (size 0x27000) reports MEM0=0x00200000 size 0x08200000 (130 MiB) and MEM1=0x08E00000 size 0xF3200000 (3890 MiB), reserving 0x00000000..0x00200000 for ATF BL31 and 0x08400000..0x08E00000 for OP-TEE.
+- **Evidence:** [E01b-live](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)
+- **Edges:** uses [M10](firmware.md#m10), uses [M20](firmware.md#m20)
+
+## M23
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Stock DOOGEE U10 U-Boot boots unsigned AArch64 images in RAM via fastboot boot with zero eMMC writes when packed as Android v2 with minimal RSCE DTB and SHA-1 boot_id
+- **Detail:** Stock U-Boot cb_boot runs do_bootm 0x00c00800 without checking unlocked/AVB, requires a Rockchip RSCE image in the Android boot v2 second slot to load rk-kernel.dtb, and verifies a 20-byte SHA-1 boot_id at header offset 0x240.
+- **Evidence:** [E01b-live](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-values.txt)
+- **Edges:** uses [M19](firmware.md#m19)

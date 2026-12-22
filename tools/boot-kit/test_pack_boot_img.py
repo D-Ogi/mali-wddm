@@ -17,6 +17,7 @@ from pack_boot_img import (
     main,
     pack_android_boot_v2,
     pack_android_boot_v4,
+    pack_rockchip_rsce,
     wrap_arm64_image_header,
 )
 
@@ -57,6 +58,20 @@ class PackBootImgTest(unittest.TestCase):
         self.assertEqual(info["header_version"], 4)
         self.assertEqual(info["kernel_size"], len(kernel))
         self.assertTrue(info["arm64_image_magic"])
+
+    def test_rockchip_rsce_and_sha1_boot_id(self) -> None:
+        fake_dtb = b"\xd0\x0d\xfe\xed" + b"\x11" * 252
+        rsce = pack_rockchip_rsce(fake_dtb)
+        self.assertEqual(rsce[:4], b"RSCE")
+        self.assertEqual(rsce[512:516], b"ENTR")
+        self.assertEqual(rsce[1024 : 1024 + len(fake_dtb)], fake_dtb)
+
+        kernel = wrap_arm64_image_header(b"UEFI_FD_RSCE" * 32)
+        img = pack_android_boot_v2(kernel=kernel, second=rsce)
+        # SHA-1 occupies first 20 bytes of id[32] at header offset 0x240; trailing 12 bytes are zero.
+        boot_id = img[0x240 : 0x260]
+        self.assertNotEqual(boot_id[:20], b"\x00" * 20)
+        self.assertEqual(boot_id[20:32], b"\x00" * 12)
 
     def test_cli_rejects_oversized_payload(self) -> None:
         with tempfile.TemporaryDirectory() as td:

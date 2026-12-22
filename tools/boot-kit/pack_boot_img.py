@@ -68,9 +68,22 @@ def wrap_arm64_image_header(payload: bytes, text_offset: int = 0x80000) -> bytes
     return hdr + payload
 
 
+def pack_rockchip_rsce(dtb_bytes: bytes, entry_name: str = "rk-kernel.dtb") -> bytes:
+    """Build a minimal Rockchip RSCE resource image containing a single DTB entry (~156 KB)."""
+    name_b = entry_name.encode("ascii")[:255].ljust(256, b"\x00")
+    # Block 0 (512 B): RSCE header
+    hdr = struct.pack("<4sHHBBBBI", b"RSCE", 0, 0, 1, 1, 1, 0, 1).ljust(512, b"\x00")
+    # Block 1 (512 B): 1 ENTR descriptor pointing to block 2
+    entry = struct.pack("<4s256sII", b"ENTR", name_b, 2, len(dtb_bytes)).ljust(512, b"\x00")
+    # Block 2+: DTB payload padded to 512-byte sector boundary
+    payload = pad_to(dtb_bytes, 512)
+    return hdr + entry + payload
+
+
 def pack_android_boot_v2(
     kernel: bytes,
     ramdisk: bytes = b"",
+    second: bytes = b"",
     dtb: bytes = b"",
     cmdline: str = "magi.stage=edk2",
     board_name: str = "magi-rk3562-efi",
@@ -80,6 +93,7 @@ def pack_android_boot_v2(
     second_addr: int = 0x10F00000,
     tags_addr: int = 0x10000100,
     dtb_addr: int = 0x11F00000,
+    os_version: int = 0x1C000197,
 ) -> bytes:
     """Build an Android Boot Image v2 (1660-byte header + page-aligned sections)."""
     name_b = board_name.encode("ascii")[:15].ljust(16, b"\x00")
@@ -89,11 +103,13 @@ def pack_android_boot_v2(
     cmd_main = cmd_full[:511].ljust(512, b"\x00")
     cmd_extra = cmd_full[511:511 + 1023].ljust(1024, b"\x00")
 
-    sha = hashlib.sha256()
-    for blob in (kernel, ramdisk, b"", b"", dtb):
+    # Android boot v0/v1/v2 id[32] carries a 20-byte SHA-1 digest (zero-padded to 32 bytes),
+    # verified by Rockchip U-Boot ("ANDROID: sha1(...) + OK").
+    sha = hashlib.sha1()
+    for blob in (kernel, ramdisk, second, b"", dtb):
         sha.update(blob)
         sha.update(struct.pack("<I", len(blob)))
-    boot_id = sha.digest()
+    boot_id = sha.digest().ljust(32, b"\x00")
 
     hdr = struct.pack(
         "<8sIIIIIIIIII16s512s32s1024sIQIIQ",
@@ -102,12 +118,12 @@ def pack_android_boot_v2(
         kernel_addr,
         len(ramdisk),
         ramdisk_addr,
-        0,
+        len(second),
         second_addr,
         tags_addr,
         page_size,
         2,  # header_version = 2
-        0,  # os_version
+        os_version,
         name_b,
         cmd_main,
         boot_id,
@@ -124,6 +140,8 @@ def pack_android_boot_v2(
     out.extend(pad_to(kernel, page_size))
     if ramdisk:
         out.extend(pad_to(ramdisk, page_size))
+    if second:
+        out.extend(pad_to(second, page_size))
     if dtb:
         out.extend(pad_to(dtb, page_size))
     return bytes(out)
@@ -209,12 +227,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Pack or inspect Android boot_b chainload images.")
     parser.add_argument("--inspect", help="Inspect an existing boot image and exit")
     parser.add_argument("--payload", help="Path to AArch64 FD/Image payload")
+    parser.add_argument("--second", help="Optional second-stage image (e.g. Rockchip RSCE resource.img) for boot v2")
+    parser.add_argument("--rsce-dtb", help="Wrap a DTB into a minimal Rockchip RSCE second-stage image for boot v2")
     parser.add_argument("--dtb", help="Optional DTB file for boot image v2")
     parser.add_argument("--ramdisk", help="Optional ramdisk file")
     parser.add_argument("--out", help="Output boot.img path")
     parser.add_argument("--header-version", type=int, choices=(2, 4), default=2)
     parser.add_argument("--cmdline", default="magi.stage=edk2")
     parser.add_argument("--board-name", default="magi-rk3562-efi")
+    parser.add_argument("--kernel-addr", type=lambda s: int(s, 0), default=0x00400000)
+    parser.add_argument("--dtb-addr", type=lambda s: int(s, 0), default=0x08300000)
+    parser.add_argument("--os-version", type=lambda s: int(s, 0), default=0x1C000197)
     parser.add_argument("--no-arm64-wrap", action="store_true", help="Do not prepend AArch64 Image header")
     parser.add_argument("--max-bytes", type=int, default=DEFAULT_BOOT_B_MAX_BYTES)
     args = parser.parse_args(argv)
@@ -235,15 +258,23 @@ def main(argv: list[str] | None = None) -> int:
 
     kernel = raw_payload if args.no_arm64_wrap else wrap_arm64_image_header(raw_payload)
     ramdisk = Path(args.ramdisk).read_bytes() if args.ramdisk else b""
+    if args.rsce_dtb:
+        second = pack_rockchip_rsce(Path(args.rsce_dtb).read_bytes())
+    else:
+        second = Path(args.second).read_bytes() if args.second else b""
     dtb = Path(args.dtb).read_bytes() if args.dtb else b""
 
     if args.header_version == 2:
         image = pack_android_boot_v2(
             kernel=kernel,
             ramdisk=ramdisk,
+            second=second,
             dtb=dtb,
             cmdline=args.cmdline,
             board_name=args.board_name,
+            kernel_addr=args.kernel_addr,
+            dtb_addr=args.dtb_addr,
+            os_version=args.os_version,
         )
     else:
         image = pack_android_boot_v4(kernel=kernel, ramdisk=ramdisk, cmdline=args.cmdline)

@@ -3,4 +3,10 @@
 
 UEFI GOP framebuffer handoff, DWM presentation, rotation, and VOP2 scanout.
 
-*No facts recorded in this area yet.*
+## M21
+
+- **Status:** `CONFIRMED` (2026-12-22)
+- **Claim:** Live U-Boot MIPI-DSI framebuffer (/reserved-memory/drm-logo@0) sits at 0xF9E00000 (size 0x7D0000) in linear 32-bit BGRA8 (800x1280, stride 3200)
+- **Detail:** Direct writes of 0xFF0A192F (navy), 0xFFFFD700 (gold), 0xFF00E5FF (cyan), 0xFF7CFC00 (green), and 0xFFFFFFFF (white) to 0xF9E00000 rendered crisp, unswapped text on the DOOGEE U10 panel in E01b-live, confirming UEFI PixelBlueGreenRedReserved8BitPerColor compatibility for FdtDrmLogoGopDxe and magikmd.sys.
+- **Evidence:** [E01b-live](../../evidence/firmware/2026-12-22-E01b-live-silicon-probe/e01b-live-screen.jpg)
+- **Edges:** uses [M3](hardware.md#m3), uses [M11](firmware.md#m11), uses [M20](firmware.md#m20)
