@@ -37,6 +37,13 @@ writes to OTP, flash, or registers):
   - Identified live SDIO Wi-Fi chip: `Seekwave SKW6621S` (`M13`, not Broadcom AP6255).
   - Confirmed 4x Cortex-A53 (`part 0xd03 rev 4`), 4 KB pages, `3995580 kB` RAM, native `800x1280` @
     `60.00 Hz` (`M14`), and full A/B eMMC slots (`uboot_a/b`, `boot_a/b`, `vbmeta_a/b`, `M15`).
-- **E01b (pending privileged / U-Boot capture):** `uid=2000` shell is blocked by SELinux from
-  reading `rockchip-otp0/nvmem`, `/proc/device-tree/reserved-memory/drm-logo@0/reg`, and early boot
-  `dmesg` (`CurrentEL`). Those three items stay queued for a root/init or U-Boot serial capture.
+- **E01b-fastboot (2026-12-22, stock U-Boot fastboot `VID_18D1&PID_4D00`, zero flash writes):**
+  Completed in [fastboot-getvar.txt](../../evidence/firmware/2026-12-22-E01b-fastboot-getvar/fastboot-getvar.txt).
+  - Live U-Boot `at-vboot-state` confirmed `avb-perm-attr-set=0`, `avb-locked=0`,
+    `avb-unlock-disabled=0`, `bootloader-locked=0`, `avb-min-versions=0:0,4096:0,4097:0`, and
+    `at-attest-dh: dh not set` (`M19`).
+  - Confirmed `variant=userdebug`, `max-download-size=0x04000000` (64 MiB), `boot_b=0x4000000`
+    (64 MiB), `uboot_b=0x400000` (4 MiB), `current-slot=a` (`slot-successful:a=yes`,
+    `slot-successful:b=no`), and clean return to slot `_a` via `fastboot continue`.
+- **E01b-runtime (next step):** Capture `CurrentEL` and live `/reserved-memory/drm-logo@0/reg` via
+  microSD boot or non-destructive RAM/slot-B payload.

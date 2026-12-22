@@ -1,0 +1,114 @@
+DATE=2026-12-22
+UNIT=Unit A (DOOGEE U10, RK3562)
+MODE=Stock U-Boot fastboot (USB\VID_18D1&PID_4D00, read-only getvar probe, zero flash writes)
+NOTE=Device serial number scrubbed per CLAUDE.md rule 8.
+
+=== fastboot getvar all ===
+(bootloader) version:0.4
+(bootloader) version-bootloader:U-Boot 2017.09-gf3a775a0dd-250825-dirty
+(bootloader) version-baseband:N/A
+(bootloader) product:evb_rk3562
+(bootloader) serialno:<REDACTED_SERIAL>
+(bootloader) secure:yes
+(bootloader) max-download-size:0x04000000
+(bootloader) logical-block-size:0x200
+(bootloader) erase-block-size:0x80000
+(bootloader) partition-type:security:U-Boot
+(bootloader) partition-type:uboot_a:U-Boot
+(bootloader) partition-type:uboot_b:U-Boot
+(bootloader) partition-type:trust_a:U-Boot
+(bootloader) partition-type:trust_b:U-Boot
+(bootloader) partition-type:misc:U-Boot
+(bootloader) partition-type:resource_a:U-Boot
+(bootloader) partition-type:resource_b:U-Boot
+(bootloader) partition-type:vendor_boot_a:U-Boot
+(bootloader) partition-type:vendor_boot_b:U-Boot
+(bootloader) partition-type:init_boot_a:U-Boot
+(bootloader) partition-type:init_boot_b:U-Boot
+(bootloader) partition-type:dtbo_a:U-Boot
+(bootloader) partition-type:dtbo_b:U-Boot
+(bootloader) partition-type:vbmeta_a:U-Boot
+(bootloader) partition-type:vbmeta_b:U-Boot
+(bootloader) partition-type:boot_a:U-Boot
+(bootloader) partition-type:boot_b:U-Boot
+(bootloader) partition-type:backup:U-Boot
+(bootloader) partition-type:cache:ext4
+(bootloader) partition-type:metadata:U-Boot
+(bootloader) partition-type:frp:U-Boot
+(bootloader) partition-type:baseparameter:U-Boot
+(bootloader) partition-type:super:U-Boot
+(bootloader) partition-type:userdata:U-Boot
+(bootloader) partition-size:security:0x400000
+(bootloader) partition-size:uboot_a:0x400000
+(bootloader) partition-size:uboot_b:0x400000
+(bootloader) partition-size:trust_a:0x400000
+(bootloader) partition-size:trust_b:0x400000
+(bootloader) partition-size:misc:0x400000
+(bootloader) partition-size:resource_a:0x1000000
+(bootloader) partition-size:resource_b:0x1000000
+(bootloader) partition-size:vendor_boot_a:0x2800000
+(bootloader) partition-size:vendor_boot_b:0x2800000
+(bootloader) partition-size:init_boot_a:0x800000
+(bootloader) partition-size:init_boot_b:0x800000
+(bootloader) partition-size:dtbo_a:0x400000
+(bootloader) partition-size:dtbo_b:0x400000
+(bootloader) partition-size:vbmeta_a:0x100000
+(bootloader) partition-size:vbmeta_b:0x100000
+(bootloader) partition-size:boot_a:0x4000000
+(bootloader) partition-size:boot_b:0x4000000
+(bootloader) partition-size:backup:0x18000000
+(bootloader) partition-size:cache:0x18000000
+(bootloader) partition-size:metadata:0x4000000
+(bootloader) partition-size:frp:0x80000
+(bootloader) partition-size:baseparameter:0x100000
+(bootloader) partition-size:super:0x15e000000
+(bootloader) partition-size:userdata:0x1b7b878000
+(bootloader) unlocked:no
+(bootloader) off-mode-charge:not implemented
+(bootloader) battery-voltage:not implemented
+(bootloader) variant:userdebug
+(bootloader) battery-soc-ok:no
+(bootloader) is-userspace:no
+(bootloader) slot-count:2
+(bootloader) has-slot:security:no
+(bootloader) has-slot:uboot:yes
+(bootloader) has-slot:trust:yes
+(bootloader) has-slot:misc:no
+(bootloader) has-slot:resource:yes
+(bootloader) has-slot:vendor_boot:yes
+(bootloader) has-slot:init_boot:yes
+(bootloader) has-slot:dtbo:yes
+(bootloader) has-slot:vbmeta:yes
+(bootloader) has-slot:boot:yes
+(bootloader) has-slot:backup:no
+(bootloader) has-slot:cache:no
+(bootloader) has-slot:metadata:no
+(bootloader) has-slot:frp:no
+(bootloader) has-slot:baseparameter:no
+(bootloader) has-slot:super:no
+(bootloader) has-slot:userdata:no
+(bootloader) current-slot:a
+(bootloader) slot-suffixes:a,b
+(bootloader) slot-successful:a:yes
+(bootloader) slot-successful:b:no
+(bootloader) slot-unbootable:a:no
+(bootloader) slot-unbootable:b:no
+(bootloader) slot-retry-count:a:7
+(bootloader) slot-retry-count:b:7
+(bootloader) snapshot-update-status:none
+(bootloader) at-attest-dh:dh not set
+(bootloader) at-attest-uuid:dh not set
+
+=== fastboot getvar at-vboot-state ===
+(bootloader) avb-perm-attr-set=0
+(bootloader) avb-locked=0
+(bootloader) avb-unlock-disabled=0
+(bootloader) bootloader-locked=0
+(bootloader) avb-min-versions=0:0,4096:0,4097:0
+(bootloader) bootloader-min-versions=
+
+=== fastboot flashing get_unlock_ability ===
+FAILED (remote: 'not implemented')
+
+=== fastboot continue ===
+Resuming boot                                      OKAY [  0.001s]
