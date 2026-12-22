@@ -14,8 +14,19 @@ typedef enum magi_escape_op {
     MAGI_ESC_OP_SUBMIT_JOB     = 3u,      /* Submit Bifrost JM job chain (JS0/JS1/JS2) */
     MAGI_ESC_OP_WAIT_FENCE     = 4u,      /* Wait/poll completed fence on a JM slot */
     MAGI_ESC_OP_GET_VOP_INFO   = 5u,      /* Query VOP2 scanout/VSync state */
+    MAGI_ESC_OP_GPU_SELFTEST   = 6u,      /* Stage M5: LPAE MMU + Bifrost Write-Value Job hardware selftest */
     MAGI_ESC_OP_LAB_MMIO_READ  = 0x1001u, /* Gated: MAGI_WDDM_LAB_FLAVOUR only */
 } magi_escape_op_t;
+
+typedef struct magi_gpu_selftest_reply {
+    uint64_t expected_magic;
+    uint64_t observed_magic;
+    uint64_t gpu_cycle_counter;
+    uint32_t passed;
+    uint32_t js_status;
+    uint32_t mmu_fault_count;
+    uint32_t elapsed_us;
+} magi_gpu_selftest_reply_t;
 
 typedef struct magi_job_submit_req {
     uint32_t slot;            /* 0=Fragment(JS0), 1=Vertex/Tiler(JS1), 2=Compute(JS2) */

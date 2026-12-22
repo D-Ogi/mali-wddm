@@ -55,7 +55,8 @@ $sources = @(
     "wddm_full.c",
     "mali_gpu_id.c",
     "mali_profile.c",
-    "mali_lpae.c"
+    "mali_lpae.c",
+    "..\mali-import\mali_bifrost_jc.c"
 )
 
 $ccFlags = @(

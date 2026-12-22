@@ -331,6 +331,21 @@ NTSTATUS APIENTRY MagiEscape(
             return STATUS_SUCCESS;
         }
 
+        case MAGI_ESC_OP_GPU_SELFTEST:
+        {
+            magi_gpu_selftest_reply_t rep;
+            NTSTATUS st;
+            if (avail < sizeof(rep)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            st = MagiRunGpuHardwareSelftest(ctx, &rep);
+            RtlCopyMemory(payload, &rep, sizeof(rep));
+            hdr->payload_bytes = (uint32_t)sizeof(rep);
+            hdr->status        = (int32_t)st;
+            return st;
+        }
+
 #ifdef MAGI_WDDM_LAB_FLAVOUR
         case MAGI_ESC_OP_LAB_MMIO_READ:
         {

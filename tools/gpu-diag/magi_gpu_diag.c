@@ -102,6 +102,11 @@ typedef struct _MAGI_ESC_SUBMIT_BUF {
     magi_escape_header_t  hdr;
     magi_job_submit_req_t req;
 } MAGI_ESC_SUBMIT_BUF;
+
+typedef struct _MAGI_ESC_SELFTEST_BUF {
+    magi_escape_header_t      hdr;
+    magi_gpu_selftest_reply_t rep;
+} MAGI_ESC_SELFTEST_BUF;
 #pragma pack(pop)
 
 int main(void)
@@ -203,6 +208,28 @@ int main(void)
                 out_str("  [JM SUBMIT]    FENCE=");
                 out_u32(subBuf.req.out_fence_id);
                 out_str(" STATUS=OK\r\n");
+            }
+
+            {
+                MAGI_ESC_SELFTEST_BUF stBuf;
+                ZeroMemory(&stBuf, sizeof(stBuf));
+                stBuf.hdr.magic         = MAGI_ESCAPE_MAGIC;
+                stBuf.hdr.version       = MAGI_ESCAPE_VERSION;
+                stBuf.hdr.opcode        = MAGI_ESC_OP_GPU_SELFTEST;
+                stBuf.hdr.payload_bytes = sizeof(stBuf.rep);
+                esc.pPrivateDriverData    = &stBuf;
+                esc.PrivateDriverDataSize = sizeof(stBuf);
+                if (pEscape(&esc) >= 0) {
+                    out_str("  [GPU SELFTEST] PASS=");
+                    out_u32(stBuf.rep.passed);
+                    out_str(" MAGIC=");
+                    out_hex64(stBuf.rep.observed_magic);
+                    out_str(" CYCLES=");
+                    out_hex64(stBuf.rep.gpu_cycle_counter);
+                    out_str(" US=");
+                    out_u32(stBuf.rep.elapsed_us);
+                    out_str("\r\n");
+                }
             }
         }
 

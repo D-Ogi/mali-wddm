@@ -11,8 +11,8 @@ $WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
 $BuildDir = Join-Path $WorkspaceRoot "build\host-tests"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
-Write-Host "==> 1. Python unit tests (regcalc, facts, acpi, boot-kit)"
-foreach ($dir in @("tools\regcalc", "tools\facts", "tools\acpi", "tools\boot-kit")) {
+Write-Host "==> 1. Python unit tests (regcalc, facts, acpi, boot-kit, win11-deploy)"
+foreach ($dir in @("tools\regcalc", "tools\facts", "tools\acpi", "tools\boot-kit", "tools\win11-deploy")) {
     & python -m unittest discover -s (Join-Path $RepoRoot $dir)
     if ($LASTEXITCODE -ne 0) { throw "Python unit tests failed in $dir" }
 }
@@ -94,6 +94,20 @@ $tests = @(
         Src  = @(
             "driver\kmd\mali_scmi_proto.c",
             "driver\kmd\test\mali_scmi_test.c"
+        )
+    },
+    @{
+        Name = "mali_bifrost_jc_test"
+        Src  = @(
+            "driver\mali-import\mali_bifrost_jc.c",
+            "driver\mali-import\test\mali_bifrost_jc_test.c"
+        )
+    },
+    @{
+        Name = "pan_kmod_wddm2_test"
+        Src  = @(
+            "driver\icd\pan_kmod_wddm2.c",
+            "driver\icd\test\pan_kmod_wddm2_test.c"
         )
     },
     @{

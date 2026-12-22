@@ -29,6 +29,7 @@ jobs:
           python3 -m unittest discover -s tools/facts -v
           python3 -m unittest discover -s tools/acpi -v
           python3 -m unittest discover -s tools/boot-kit -v
+          python3 -m unittest discover -s tools/win11-deploy -v
 
       - name: Verify generated register header and facts pages
         run: |
@@ -80,6 +81,16 @@ jobs:
             driver/kmd/mali_scmi_proto.c driver/kmd/test/mali_scmi_test.c \
             -o build/host-tests/mali_scmi_test
           ./build/host-tests/mali_scmi_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/mali-import/mali_bifrost_jc.c driver/mali-import/test/mali_bifrost_jc_test.c \
+            -o build/host-tests/mali_bifrost_jc_test
+          ./build/host-tests/mali_bifrost_jc_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/icd/pan_kmod_wddm2.c driver/icd/test/pan_kmod_wddm2_test.c \
+            -o build/host-tests/pan_kmod_wddm2_test
+          ./build/host-tests/pan_kmod_wddm2_test
 
           gcc -std=c11 -Wall -Wextra -Werror -pedantic \
             driver/platform/storage/rk3562emmc/rk3562emmc_scsi.c driver/platform/storage/rk3562emmc/test/rk3562emmc_test.c \

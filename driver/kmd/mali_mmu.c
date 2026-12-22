@@ -98,12 +98,83 @@ VOID MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         MmuWrite32(Ctx, MALI_REG_MMU_IRQ_MASK, 0u);
         MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, 0xFFFFFFFFu);
     }
+    if (Ctx->KernelAsL3Va) {
+        MmFreeContiguousMemory(Ctx->KernelAsL3Va);
+        Ctx->KernelAsL3Va = NULL;
+    }
+    if (Ctx->KernelAsL2Va) {
+        MmFreeContiguousMemory(Ctx->KernelAsL2Va);
+        Ctx->KernelAsL2Va = NULL;
+    }
+    if (Ctx->KernelAsL1Va) {
+        MmFreeContiguousMemory(Ctx->KernelAsL1Va);
+        Ctx->KernelAsL1Va = NULL;
+    }
     if (Ctx->KernelAsRootVa) {
         MmFreeContiguousMemory(Ctx->KernelAsRootVa);
         Ctx->KernelAsRootVa = NULL;
     }
     Ctx->KernelAsRootPa.QuadPart = 0;
     Ctx->MmuReady = FALSE;
+}
+
+NTSTATUS MagiMmuMapSinglePage(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONGLONG PhysPa)
+{
+    PHYSICAL_ADDRESS lowAddr;
+    PHYSICAL_ADDRESS highAddr;
+    PHYSICAL_ADDRESS boundary;
+    ULONGLONG       *l0;
+    ULONGLONG       *l1;
+    ULONGLONG       *l2;
+    ULONGLONG       *l3;
+    ULONG            i0, i1, i2, i3;
+
+    if (!Ctx || !Ctx->KernelAsRootVa || (GpuVa & 0xFFFULL) != 0ULL || (PhysPa & 0xFFFULL) != 0ULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    lowAddr.QuadPart  = 0;
+    highAddr.QuadPart = 0xFFFFFFFFULL;
+    boundary.QuadPart = 0;
+
+    if (!Ctx->KernelAsL1Va) {
+        Ctx->KernelAsL1Va = MmAllocateContiguousMemorySpecifyCache(MALI_LPAE_PAGE_SIZE, lowAddr, highAddr, boundary, MmNonCached);
+        if (!Ctx->KernelAsL1Va) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(Ctx->KernelAsL1Va, MALI_LPAE_PAGE_SIZE);
+    }
+    if (!Ctx->KernelAsL2Va) {
+        Ctx->KernelAsL2Va = MmAllocateContiguousMemorySpecifyCache(MALI_LPAE_PAGE_SIZE, lowAddr, highAddr, boundary, MmNonCached);
+        if (!Ctx->KernelAsL2Va) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(Ctx->KernelAsL2Va, MALI_LPAE_PAGE_SIZE);
+    }
+    if (!Ctx->KernelAsL3Va) {
+        Ctx->KernelAsL3Va = MmAllocateContiguousMemorySpecifyCache(MALI_LPAE_PAGE_SIZE, lowAddr, highAddr, boundary, MmNonCached);
+        if (!Ctx->KernelAsL3Va) return STATUS_INSUFFICIENT_RESOURCES;
+        RtlZeroMemory(Ctx->KernelAsL3Va, MALI_LPAE_PAGE_SIZE);
+    }
+
+    i0 = mali_lpae_level_index(GpuVa, 0u);
+    i1 = mali_lpae_level_index(GpuVa, 1u);
+    i2 = mali_lpae_level_index(GpuVa, 2u);
+    i3 = mali_lpae_level_index(GpuVa, 3u);
+
+    l0 = (ULONGLONG *)Ctx->KernelAsRootVa;
+    l1 = (ULONGLONG *)Ctx->KernelAsL1Va;
+    l2 = (ULONGLONG *)Ctx->KernelAsL2Va;
+    l3 = (ULONGLONG *)Ctx->KernelAsL3Va;
+
+    l0[i0] = mali_lpae_make_table_pte((uint64_t)MmGetPhysicalAddress(Ctx->KernelAsL1Va).QuadPart);
+    l1[i1] = mali_lpae_make_table_pte((uint64_t)MmGetPhysicalAddress(Ctx->KernelAsL2Va).QuadPart);
+    l2[i2] = mali_lpae_make_table_pte((uint64_t)MmGetPhysicalAddress(Ctx->KernelAsL3Va).QuadPart);
+    /* Attr index 1 = Normal Non-Cacheable so GPU writes are immediately visible to CPU without D-cache flush. */
+    l3[i3] = mali_lpae_make_page_pte(PhysPa, MALI_LPAE_PERM_RWX, 1u, FALSE);
+
+    KeMemoryBarrier();
+    MagiMmuFlushAs(Ctx, 0u);
+    return STATUS_SUCCESS;
 }
 
 VOID MagiMmuProgramAs(

@@ -103,6 +103,9 @@ typedef struct _MAGI_ADAPTER_CTX {
 
     PVOID                    KernelAsRootVa;
     PHYSICAL_ADDRESS         KernelAsRootPa;
+    PVOID                    KernelAsL1Va;
+    PVOID                    KernelAsL2Va;
+    PVOID                    KernelAsL3Va;
     ULONGLONG                MmuFaultCount;
     ULONG                    LastMmuFaultStatus;
     ULONGLONG                LastMmuFaultVa;
@@ -184,6 +187,7 @@ NTSTATUS MagiMmuInit(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiMmuProgramAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId, _In_ ULONGLONG RootPageTablePa);
 VOID     MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId);
+NTSTATUS MagiMmuMapSinglePage(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG GpuVa, _In_ ULONGLONG PhysPa);
 BOOLEAN  MagiMmuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 /* mali_jm.c */
@@ -196,6 +200,7 @@ NTSTATUS MagiJmSubmitJobChain(
     _In_ ULONGLONG AffinityMask,
     _In_ ULONG FenceId);
 VOID     MagiJmStopSlot(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Slot, _In_ BOOLEAN HardStop);
+NTSTATUS MagiRunGpuHardwareSelftest(_Inout_ PMAGI_ADAPTER_CTX Ctx, _Out_ magi_gpu_selftest_reply_t * Reply);
 BOOLEAN  MagiJmHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 /* vop_display.c */

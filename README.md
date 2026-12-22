@@ -10,14 +10,21 @@ Not affiliated with or endorsed by Arm, Rockchip, DOOGEE, or Microsoft.
 
 ## Project structure
 
+Workspace separation mirrors Nagi (`BC250_ROOT`): `$env:MAGI_ROOT` (e.g. `P:\Magi\`) holds toolchains, build outputs, and OS images outside the tracked Git repository (`P:\Magi\mali-wddm\`).
+
 | Path | Role |
 |---|---|
-| `driver/kmd/` | `magikmd.sys` + `magikmd.inf`, the Windows 11 ARM64 WDDM Display-Only KMD (Stage M3 UEFI GOP handoff + Stage M4 read-only Mali MMIO positive control, ARM LPAE page tables, and flavour-gated escapes) |
-| `driver/contract/` | Versioned KMD/UMD private ABI (`UMDRIVERPRIVATE` caps blob, allocation, submission, and gated bring-up escapes) |
+| `driver/common/board/` | Nagi ADR-0021 fail-closed board identity and operating envelope (`board_identity.{h,c}`) |
+| `driver/kmd/` | `magikmd.sys` + `magikmd.inf`, ARM64 WDDM 2.0+ KMD (multi-adapter per-PDO registry `adapter_owner`, full 3-engine Bifrost JM + 4-level ARM LPAE MMU + Stage M5 hardware selftest + RK3562 VOP2 60 Hz flip + SCMI 800 MHz DVFS + KMDOD fallback) |
+| `driver/contract/` | Versioned KMD/UMD private ABI (`UMDRIVERPRIVATE` caps blob, job submit, fence wait, VOP2 info, GPU selftest, and gated lab escapes) |
 | `driver/shim/` | Minimal kernel abstraction layer for MIT-licensed hardware headers and state helpers |
-| `driver/mali-import/` | MIT-licensed register definitions and descriptors (Mesa `panfrost` genxml and official Arm Mali specifications only - never GPL-2.0 Linux kernel code; see [ADR 0002](docs/adr/0002-license-clean-room-and-mesa-source-of-truth.md)) |
-| `driver/umd/` | User-mode DDI shells and Mesa `panfrost` / `panvk` WDDM winsys integration |
-| `firmware/rk3562-edk2/` | TianoCore EDK II package (`Rk3562Pkg`), board-parameterized ACPI 6.5 tables (`board_rk3562.json`, `board_rk3566_template.json`, `board_allwinner_a53_g31_template.json`, `Dsdt.asl`), `FdtDrmLogoGopDxe`, `Rk3562AcpiDxe`, `Rk3562DevicesDxe`, `MagiArmv8CompatDxe`, and `MagiChainBootApp` |
+| `driver/mali-import/` | MIT-licensed register definitions and Bifrost v7 job-chain builders (`mali_bifrost_jc.{h,c}` from Mesa `panfrost` genxml - never GPL-2.0 Linux kernel code; see [ADR 0002](docs/adr/0002-license-clean-room-and-mesa-source-of-truth.md)) |
+| `driver/umd/` | ARM64 WDDM D3D10/11 user-mode driver (`magiumd.dll`) |
+| `driver/icd/` | ARM64 Vulkan 1.3 ICD (`magi_vk_icd.dll`) and Mesa PanVK/Panfrost WDDM2 kernel bridge (`pan_kmod_wddm2.{h,c}`) |
+| `driver/platform/` | Non-GPU ARM64 SoC/tablet drivers cleanly separated from the WDDM GPU core ([ADR 0005](docs/adr/0005-multi-gpu-and-platform-layout.md)): `storage/rk3562emmc/`, `input/magitouch/`, `net/magiwifi/`, `bt/magibt/`, `dualboot/` (`MagiBootSwitch.exe`, `android_bcb`) |
+| `firmware/rk3562-edk2/` | TianoCore EDK II package (`Rk3562Pkg`), board-parameterized ACPI 6.5 tables (`board_rk3562.json`, `board_rk3566_template.json`, `board_allwinner_a53_g31_template.json`, `Dsdt.asl`), `FdtDrmLogoGopDxe`, `Rk3562AcpiDxe`, `Rk3562DevicesDxe` (with live silicon probe + graphical Dual-Boot Picker), `MagiArmv8CompatDxe`, and `MagiChainBootApp` |
+| `tools/gpu-diag/` | ARM64 live WDDM & Mali-G52 diagnostics CLI (`magi_gpu_diag.exe`) |
+| `tools/win11-deploy/` | Offline Windows 11 24H2 Pro ARM64 (PL) `Unattend.xml`, `Inf2Cat` + SHA-256 test-signing bundler (`stage_driver_bundle.ps1`), dual-boot GPT splitter (`build_dualboot_gpt.py`), and on-device WinPE installer (`winpe_install_win11.cmd`) |
 | `tools/efi/magi-stage/` | Freestanding ARM64 PE32+ UEFI stage (`magi-stage.efi`) with QEMU AArch64 EDK II harness (`run_qemu.ps1`) |
 | `tools/acpi/` | ACPI 6.5 binary table generator and ACPICA `iasl` round-trip verifier |
 | `tools/boot-kit/` | AArch64 `Image` header wrapper, Android `boot_b` v2/v4 chainload packer (`pack_boot_img.py`), FAT32 ESP packer (`pack_fat32_esp.py`), Android sparse packer (`pack_sparse_img.py`), and zero-photo USB-C `ramoops` runner (`run_u10_ram_test.ps1`) |
