@@ -1,6 +1,6 @@
 ; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 ;
-; Magi ARM64 NDIS 6.80 SDIO Wi-Fi Miniport for SeekWave SKW6621S (DOOGEE U10, ACPI\RKCP6621).
+; Magi ARM64 NDIS 6.80 SDIO Wi-Fi Miniport for SeekWave SKW6621S (MAGISDIO\SKW6621_WIFI).
 
 [Version]
 Signature   = "$Windows NT$"
@@ -8,7 +8,7 @@ Class       = Net
 ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
 Provider    = %MagiMfg%
 CatalogFile = magiwifi.cat
-DriverVer   = 12/22/2026,0.1.0.0
+DriverVer   = 12/23/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -24,7 +24,7 @@ magiwifi.sys = 1
 %MagiMfg% = Standard,NTARM64.10.0...16299
 
 [Standard.NTARM64.10.0...16299]
-%MagiWifi.DeviceDesc% = MagiWifi_Inst, ACPI\RKCP6621
+%MagiWifi.DeviceDesc% = MagiWifi_Inst, MAGISDIO\SKW6621_WIFI
 
 [MagiWifi_Inst.NTARM64]
 Characteristics = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI

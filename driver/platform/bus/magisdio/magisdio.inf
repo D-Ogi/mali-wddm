@@ -1,0 +1,56 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 KMDF 1.33 SDIO Bus Driver for SeekWave SWT6621S (RK3562 DW-MSHC 0xFF890000).
+; Binds ACPI\RKCP6621 and enumerates MAGISDIO\SKW6621_WIFI and MAGISDIO\SKW6621_BT child PDOs.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %MagiMfg%
+CatalogFile = magisdio.cat
+DriverVer   = 12/23/2026,0.2.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magisdio.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%MagiSdio.DeviceDesc% = MagiSdio_Inst, ACPI\RKCP6621
+
+[MagiSdio_Inst.NTARM64]
+CopyFiles = MagiSdio_CopyFiles
+
+[MagiSdio_CopyFiles]
+magisdio.sys
+
+[MagiSdio_Inst.NTARM64.Services]
+AddService = magisdio, 0x00000002, MagiSdio_Service_Inst
+
+[MagiSdio_Service_Inst]
+DisplayName   = %MagiSdio.ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\magisdio.sys
+
+[MagiSdio_Inst.NTARM64.Wdf]
+KmdfService = magisdio, MagiSdio_WdfSect
+
+[MagiSdio_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+MagiMfg              = "Magi (mali-wddm)"
+DiskName             = "Magi ARM64 SDIO Bus Driver Media"
+MagiSdio.DeviceDesc  = "Magi SeekWave SWT6621S Shared SDIO Bus Controller"
+MagiSdio.ServiceDesc = "Magi SeekWave SWT6621S KMDF SDIO Bus Driver"

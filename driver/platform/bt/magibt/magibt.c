@@ -1,22 +1,23 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
  * Clean-room ARM64 KMDF Bluetooth HCI Transport Driver (BTHX, magibt.sys)
- * for SeekWave SKW6621S on Rockchip RK3562 DW-APB-UART1 (0xFF670000, ACPI\RKCP662B).
+ * for SeekWave SWT6621S over shared SDIO bus (MAGISDIO\SKW6621_BT, Ports 2 & 5).
  *
- * Implements standard Microsoft BTHX IOCTLs so inbox bthport.sys provides full
- * Windows 11 Bluetooth 5.x (Settings UI, BLE, HID, A2DP) natively.
+ * Implements standard Microsoft BTHX IOCTLs as a LowerFilters driver beneath inbox
+ * bthport.sys, routing HCI Commands/Events over Port 2 (BTCMD) and ACL over Port 5
+ * (BTDATA) via GUID_MAGI_SDIO_INTERFACE exposed by magisdio.sys.
  */
 
 #define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
 #include <ntddk.h>
 #include <wdf.h>
 #include <bthxddi.h>
+#include <initguid.h>
 
+#include "../../../contract/magi_sdio_iface.h"
 #include "magibt_hci.h"
 
-#define RK_GPIO_SWPORT_DR_H   0x0004u
-#define RK_GPIO_SWPORT_DDR_H  0x000Cu
-#define MAGI_BT_RING_SLOTS    4u
+#define MAGI_BT_RING_SLOTS 8u
 
 typedef struct _MAGI_BT_PENDING {
     UCHAR   Type;
@@ -32,23 +33,23 @@ typedef struct _MAGI_BT_RING {
 } MAGI_BT_RING;
 
 typedef struct _MAGI_BT_CTX {
-    WDFDEVICE        Device;
-    WDFQUEUE         EventReadQueue;
-    WDFQUEUE         AclReadQueue;
-    WDFTIMER         RxTimer;
-    WDFSPINLOCK      RxLock;
-    WDFWAITLOCK      TxLock;
-    volatile UCHAR * UartBase;
-    SIZE_T           UartLen;
-    volatile UCHAR * Gpio0Base;
-    SIZE_T           Gpio0Len;
-    BTHX_VERSION     NegotiatedVersion;
-    magi_h4_framer_t Framer;
-    MAGI_BT_RING     EventRing;
-    MAGI_BT_RING     AclRing;
-    ULONG            RxOverflowDrops;
-    BOOLEAN          IsRk3562Hw;
-    BOOLEAN          UartReady;
+    WDFDEVICE              Device;
+    WDFQUEUE               EventReadQueue;
+    WDFQUEUE               AclReadQueue;
+    WDFSPINLOCK            RxLock;
+    WDFWAITLOCK            TxLock;
+    MAGI_SDIO_INTERFACE_V1 SdioIface;
+    BOOLEAN                SdioBound;
+    BOOLEAN                CmdPortReg;
+    BOOLEAN                DataPortReg;
+    BOOLEAN                ServiceEnabled;
+    BOOLEAN                TransportReady;
+    BOOLEAN                RxActive;
+    BTHX_VERSION           NegotiatedVersion;
+    MAGI_BT_RING           EventRing;
+    MAGI_BT_RING           AclRing;
+    UCHAR                  TxBuf[MAGI_BT_MAX_PKT];
+    ULONG                  RxOverflowDrops;
 } MAGI_BT_CTX, *PMAGI_BT_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_BT_CTX, MagiBtGetCtx)
@@ -56,11 +57,6 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_BT_CTX, MagiBtGetCtx)
 static __inline BOOLEAN BtRingIsEmpty(_In_ const MAGI_BT_RING * Ring)
 {
     return (Ring->Count == 0u) ? TRUE : FALSE;
-}
-
-static __inline BOOLEAN BtRingIsFull(_In_ const MAGI_BT_RING * Ring)
-{
-    return (Ring->Count >= MAGI_BT_RING_SLOTS) ? TRUE : FALSE;
 }
 
 static __inline const MAGI_BT_PENDING * BtRingPeek(_In_ const MAGI_BT_RING * Ring)
@@ -101,99 +97,7 @@ static __inline BOOLEAN BtRingPush(
     return TRUE;
 }
 
-static BOOLEAN BtIsAdmittedRk3562UartPhys(_In_ ULONGLONG Phys)
-{
-    /* Positively admit RK3562 DW-APB-UART MMIO windows (UART0 0xFF210000 or UART2..9 0xFF680000..0xFF6F0000).
-     * UART1 (0xFF670000) is disabled on DOOGEE U10 (BT rides over SWT6621S SDIO 0xFF890000). */
-    if (Phys == 0xFF210000ULL) {
-        return TRUE;
-    }
-    if (Phys >= 0xFF680000ULL && Phys <= 0xFF6F0000ULL && (Phys & 0xFFFFULL) == 0ULL) {
-        return TRUE;
-    }
-    return FALSE;
-}
-
-static VOID BtUartInit(_Inout_ PMAGI_BT_CTX Ctx)
-{
-    ULONG bit  = 1u << (SKW_BT_WAKE_PIN & 15u);
-    ULONG mask = bit << 16;
-
-    if (Ctx->IsRk3562Hw && Ctx->Gpio0Base) {
-        /* Assert BT_WAKE (GPIO0_C7) high to wake SKW6621S radio. */
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Gpio0Base + RK_GPIO_SWPORT_DDR_H), mask | bit);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Gpio0Base + RK_GPIO_SWPORT_DR_H), mask | bit);
-    }
-
-    if (!Ctx->UartBase) {
-        return;
-    }
-
-    /* Configure DW-APB-UART1: 115200 baud (24 MHz / (16 * 13)), 8N1, FIFO enabled, RTS/CTS. */
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_IER_DLH), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_LCR), UART_LCR_DLAB | UART_LCR_8N1);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_RBR_THR_DLL), 13u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_IER_DLH), 0u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_LCR), UART_LCR_8N1);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_IIR_FCR), 0x07u);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_MCR), UART_MCR_RTS_AFCE);
-    Ctx->UartReady = TRUE;
-}
-
-static NTSTATUS BtUartWriteBytes(
-    _In_ PMAGI_BT_CTX Ctx,
-    _In_reads_(Len) const UCHAR * Data,
-    _In_ ULONG Len,
-    _Out_opt_ ULONG * OutWritten)
-{
-    ULONG i;
-    ULONG wait;
-
-    if (OutWritten) {
-        *OutWritten = 0u;
-    }
-    if (!Ctx->UartBase || !Ctx->UartReady) {
-        return STATUS_DEVICE_NOT_READY;
-    }
-
-    for (i = 0u; i < Len; i++) {
-        BOOLEAN ready = FALSE;
-        for (wait = 0u; wait < 50u; wait++) {
-            if ((READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_LSR)) & UART_LSR_THRE) != 0u) {
-                ready = TRUE;
-                break;
-            }
-            KeStallExecutionProcessor(1u);
-        }
-        if (!ready) {
-            LARGE_INTEGER delay;
-            delay.QuadPart = -10000LL; /* 1 ms PASSIVE_LEVEL yield */
-            for (wait = 0u; wait < 10u; wait++) {
-                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-                if ((READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_LSR)) & UART_LSR_THRE) != 0u) {
-                    ready = TRUE;
-                    break;
-                }
-            }
-        }
-        if (!ready) {
-            if (OutWritten) {
-                *OutWritten = i;
-            }
-            return STATUS_IO_TIMEOUT;
-        }
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->UartBase + UART_RBR_THR_DLL), Data[i]);
-    }
-    if (OutWritten) {
-        *OutWritten = Len;
-    }
-    return STATUS_SUCCESS;
-}
-
-/* RK3562 UART1 (0xFF670000) is disabled in DOOGEE U10 DTB (BT rides over SWT6621S SDIO 0xFF890000). */
-#define RK3562_DISABLED_UART1_PHYS 0xFF670000ULL
-
-/* Extract kernel-mode METHOD_NEITHER / buffered IOCTL buffers passed by bthmini.sys. */
+/* Extract kernel-mode METHOD_NEITHER (primary) or buffered IOCTL buffers passed by bthmini.sys. */
 static PVOID BtGetInputBuffer(_In_ WDFREQUEST Request, _Out_opt_ SIZE_T * OutLen)
 {
     PIRP irp = WdfRequestWdmGetIrp(Request);
@@ -201,11 +105,14 @@ static PVOID BtGetInputBuffer(_In_ WDFREQUEST Request, _Out_opt_ SIZE_T * OutLen
     if (OutLen) {
         *OutLen = (SIZE_T)sp->Parameters.DeviceIoControl.InputBufferLength;
     }
+    if (irp->RequestorMode != KernelMode) {
+        return NULL;
+    }
+    if (sp->Parameters.DeviceIoControl.Type3InputBuffer) {
+        return sp->Parameters.DeviceIoControl.Type3InputBuffer;
+    }
     if (irp->AssociatedIrp.SystemBuffer) {
         return irp->AssociatedIrp.SystemBuffer;
-    }
-    if (irp->RequestorMode == KernelMode && sp->Parameters.DeviceIoControl.Type3InputBuffer) {
-        return sp->Parameters.DeviceIoControl.Type3InputBuffer;
     }
     return NULL;
 }
@@ -217,11 +124,14 @@ static PVOID BtGetOutputBuffer(_In_ WDFREQUEST Request, _Out_opt_ SIZE_T * OutLe
     if (OutLen) {
         *OutLen = (SIZE_T)sp->Parameters.DeviceIoControl.OutputBufferLength;
     }
+    if (irp->RequestorMode != KernelMode) {
+        return NULL;
+    }
+    if (irp->UserBuffer) {
+        return irp->UserBuffer;
+    }
     if (irp->AssociatedIrp.SystemBuffer) {
         return irp->AssociatedIrp.SystemBuffer;
-    }
-    if (irp->RequestorMode == KernelMode && irp->UserBuffer) {
-        return irp->UserBuffer;
     }
     return NULL;
 }
@@ -249,103 +159,116 @@ static NTSTATUS BtFillReadRequest(
     return STATUS_BUFFER_TOO_SMALL;
 }
 
-/* Zero-large-stack DPC timer: fills at most 1 request per lock acquisition and completes strictly OUTSIDE RxLock. */
-static VOID MagiBtRxPollTimer(_In_ WDFTIMER Timer)
+/* RX callback invoked by magisdio.sys at PASSIVE_LEVEL under EX_RUNDOWN_REF. */
+static VOID MagiBtSdioRxCallback(
+    _In_opt_ PVOID ClientContext,
+    _In_ UCHAR Port,
+    _In_reads_bytes_(Length) const UCHAR * Data,
+    _In_ ULONG Length)
 {
-    WDFDEVICE    dev = (WDFDEVICE)WdfTimerGetParentObject(Timer);
-    PMAGI_BT_CTX ctx = MagiBtGetCtx(dev);
-    ULONG        budget = 256u;
-    ULONG        rounds;
+    PMAGI_BT_CTX  ctx = (PMAGI_BT_CTX)ClientContext;
+    UCHAR         pktType;
+    WDFQUEUE      targetQ;
+    MAGI_BT_RING * ring;
+    ULONG         minPayload;
+    ULONG         maxPayload;
+    const UCHAR * payload = Data;
+    ULONG         payloadLen = Length;
+    WDFREQUEST    compReq = NULL;
+    NTSTATUS      compSt = STATUS_SUCCESS;
+    SIZE_T        compInfo = 0u;
 
-    if (!ctx || !ctx->UartBase || !ctx->UartReady) {
+    if (!ctx || !Data || Length == 0u) {
         return;
     }
 
-    for (rounds = 0u; rounds < 8u; rounds++) {
-        WDFREQUEST compReq  = NULL;
-        NTSTATUS   compSt   = STATUS_SUCCESS;
-        SIZE_T     compInfo = 0u;
-
-        WdfSpinLockAcquire(ctx->RxLock);
-
-        /* Drain pending Event ring independently; pop ONLY on NT_SUCCESS(compSt). */
-        if (!BtRingIsEmpty(&ctx->EventRing)) {
-            if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->EventReadQueue, &compReq))) {
-                compSt = BtFillReadRequest(compReq, BtRingPeek(&ctx->EventRing), &compInfo);
-                if (NT_SUCCESS(compSt)) {
-                    BtRingPop(&ctx->EventRing);
-                }
-                WdfSpinLockRelease(ctx->RxLock);
-                WdfRequestCompleteWithInformation(compReq, compSt, compInfo);
-                continue;
-            }
+    if (Port == MAGI_SDIO_PORT_BT_CMD) {
+        pktType    = HciPacketEvent;
+        targetQ    = ctx->EventReadQueue;
+        ring       = &ctx->EventRing;
+        minPayload = 2u;
+        maxPayload = 257u;
+        if (payloadLen > 1u && payload[0] == H4_TYPE_EVENT &&
+            magi_h4_expected_length(payload, (uint32_t)payloadLen) == (uint32_t)payloadLen) {
+            payload++;
+            payloadLen--;
         }
-
-        /* Drain pending ACL ring independently; pop ONLY on NT_SUCCESS(compSt). */
-        if (!BtRingIsEmpty(&ctx->AclRing)) {
-            if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(ctx->AclReadQueue, &compReq))) {
-                compSt = BtFillReadRequest(compReq, BtRingPeek(&ctx->AclRing), &compInfo);
-                if (NT_SUCCESS(compSt)) {
-                    BtRingPop(&ctx->AclRing);
-                }
-                WdfSpinLockRelease(ctx->RxLock);
-                WdfRequestCompleteWithInformation(compReq, compSt, compInfo);
-                continue;
-            }
+    } else if (Port == MAGI_SDIO_PORT_BT_DATA) {
+        pktType    = HciPacketAclData;
+        targetQ    = ctx->AclReadQueue;
+        ring       = &ctx->AclRing;
+        minPayload = 4u;
+        maxPayload = MAGI_BT_MAX_PKT - 1u;
+        if (payloadLen > 1u && payload[0] == H4_TYPE_ACL_DATA &&
+            magi_h4_expected_length(payload, (uint32_t)payloadLen) == (uint32_t)payloadLen) {
+            payload++;
+            payloadLen--;
         }
+    } else {
+        return;
+    }
 
-        /* Continuously read UART RX while at least one channel ring can accept frames
-         * (independent per-channel buffering prevents one channel from stalling the other). */
-        while (budget > 0u && (!BtRingIsFull(&ctx->EventRing) || !BtRingIsFull(&ctx->AclRing))) {
-            ULONG lsr = READ_REGISTER_ULONG((volatile ULONG *)(ctx->UartBase + UART_LSR));
-            UCHAR b;
-            budget--;
-            if ((lsr & UART_LSR_DR) == 0u) {
-                break;
-            }
-            b = (UCHAR)(READ_REGISTER_ULONG((volatile ULONG *)(ctx->UartBase + UART_RBR_THR_DLL)) & 0xFFu);
-            if (magi_h4_framer_push(&ctx->Framer, b)) {
-                UCHAR          pktType    = ctx->Framer.buf[0];
-                ULONG          payloadLen = (ctx->Framer.len > 1u) ? (ctx->Framer.len - 1u) : 0u;
-                WDFQUEUE       targetQ    = NULL;
-                MAGI_BT_RING * ring       = NULL;
-
-                if (pktType == HciPacketEvent) {
-                    targetQ = ctx->EventReadQueue;
-                    ring    = &ctx->EventRing;
-                } else if (pktType == HciPacketAclData) {
-                    targetQ = ctx->AclReadQueue;
-                    ring    = &ctx->AclRing;
-                }
-
-                if (ring) {
-                    ULONG maxPayload = (pktType == HciPacketEvent) ? 257u : (MAGI_BT_MAX_PKT - 1u);
-                    if (payloadLen > maxPayload ||
-                        !BtRingPush(ring, pktType, &ctx->Framer.buf[1], payloadLen)) {
-                        ctx->RxOverflowDrops++;
-                    }
-                    magi_h4_framer_reset(&ctx->Framer);
-                    if (targetQ && !BtRingIsEmpty(ring) &&
-                        NT_SUCCESS(WdfIoQueueRetrieveNextRequest(targetQ, &compReq))) {
-                        compSt = BtFillReadRequest(compReq, BtRingPeek(ring), &compInfo);
-                        if (NT_SUCCESS(compSt)) {
-                            BtRingPop(ring);
-                        }
-                        break;
-                    }
-                } else {
-                    magi_h4_framer_reset(&ctx->Framer);
-                }
-            }
-        }
-        WdfSpinLockRelease(ctx->RxLock);
-
-        if (compReq) {
-            WdfRequestCompleteWithInformation(compReq, compSt, compInfo);
-        } else {
-            break;
+    WdfSpinLockAcquire(ctx->RxLock);
+    if (!ctx->RxActive) {
+        /* Transport deactivated; drop late packet safely. */
+    } else if (payloadLen < minPayload || payloadLen > maxPayload ||
+        !BtRingPush(ring, pktType, payload, payloadLen)) {
+        ctx->RxOverflowDrops++;
+    } else if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(targetQ, &compReq))) {
+        compSt = BtFillReadRequest(compReq, BtRingPeek(ring), &compInfo);
+        if (NT_SUCCESS(compSt)) {
+            BtRingPop(ring);
         }
     }
+    WdfSpinLockRelease(ctx->RxLock);
+
+    if (compReq) {
+        WdfRequestCompleteWithInformation(compReq, compSt, compInfo);
+    }
+}
+
+static VOID MagiBtDeactivateSdio(_Inout_ PMAGI_BT_CTX Ctx)
+{
+    if (!Ctx) {
+        return;
+    }
+
+    WdfSpinLockAcquire(Ctx->RxLock);
+    Ctx->RxActive = FALSE;
+    WdfSpinLockRelease(Ctx->RxLock);
+
+    if (Ctx->EventReadQueue) {
+        WdfIoQueueStopAndPurgeSynchronously(Ctx->EventReadQueue);
+    }
+    if (Ctx->AclReadQueue) {
+        WdfIoQueueStopAndPurgeSynchronously(Ctx->AclReadQueue);
+    }
+
+    WdfWaitLockAcquire(Ctx->TxLock, NULL);
+    Ctx->TransportReady = FALSE;
+    WdfWaitLockRelease(Ctx->TxLock);
+
+    if (Ctx->SdioBound) {
+        /* Unregister ports outside TxLock so EX_RUNDOWN_REF drains all in-flight RX callbacks cleanly. */
+        if (Ctx->CmdPortReg) {
+            Ctx->SdioIface.UnregisterPort(Ctx->SdioIface.Header.Context, MAGI_SDIO_PORT_BT_CMD);
+            Ctx->CmdPortReg = FALSE;
+        }
+        if (Ctx->DataPortReg) {
+            Ctx->SdioIface.UnregisterPort(Ctx->SdioIface.Header.Context, MAGI_SDIO_PORT_BT_DATA);
+            Ctx->DataPortReg = FALSE;
+        }
+        if (Ctx->ServiceEnabled) {
+            (VOID)Ctx->SdioIface.SetServiceState(
+                Ctx->SdioIface.Header.Context, MagiSdioServiceBt, FALSE);
+            Ctx->ServiceEnabled = FALSE;
+        }
+    }
+
+    WdfSpinLockAcquire(Ctx->RxLock);
+    RtlZeroMemory(&Ctx->EventRing, sizeof(Ctx->EventRing));
+    RtlZeroMemory(&Ctx->AclRing, sizeof(Ctx->AclRing));
+    WdfSpinLockRelease(Ctx->RxLock);
 }
 
 static VOID MagiBtIoDeviceControl(
@@ -362,6 +285,17 @@ static VOID MagiBtIoDeviceControl(
 
     UNREFERENCED_PARAMETER(OutputBufferLength);
     UNREFERENCED_PARAMETER(InputBufferLength);
+
+    if (IoControlCode == IOCTL_BTHX_GET_VERSION ||
+        IoControlCode == IOCTL_BTHX_SET_VERSION ||
+        IoControlCode == IOCTL_BTHX_QUERY_CAPABILITIES ||
+        IoControlCode == IOCTL_BTHX_WRITE_HCI ||
+        IoControlCode == IOCTL_BTHX_READ_HCI) {
+        if (WdfRequestWdmGetIrp(Request)->RequestorMode != KernelMode) {
+            WdfRequestCompleteWithInformation(Request, STATUS_ACCESS_DENIED, 0u);
+            return;
+        }
+    }
 
     switch (IoControlCode) {
         case IOCTL_BTHX_GET_VERSION:
@@ -418,31 +352,38 @@ static VOID MagiBtIoDeviceControl(
             SIZE_T outLen = 0u;
             PBTHX_HCI_READ_WRITE_CONTEXT wr = (PBTHX_HCI_READ_WRITE_CONTEXT)BtGetInputBuffer(Request, &inLen);
             PULONG outWritten = (PULONG)BtGetOutputBuffer(Request, &outLen);
-            if (!ctx->UartReady) {
-                status = STATUS_DEVICE_NOT_READY;
-                break;
-            }
             if (wr && outWritten && outLen >= sizeof(ULONG) &&
                 inLen >= FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) &&
                 (wr->Type == HciPacketCommand || wr->Type == HciPacketAclData) &&
+                wr->DataLen > 0u &&
                 wr->DataLen <= MAGI_BT_MAX_PKT - 1u &&
                 inLen >= FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + wr->DataLen) {
-                UCHAR    h4Type  = (UCHAR)wr->Type;
-                ULONG    written = 0u;
-                NTSTATUS txSt;
-                /* Default queue runs at WdfExecutionLevelPassive; TxLock is a PASSIVE_LEVEL WDFWAITLOCK. */
+                UCHAR    pktType  = (UCHAR)wr->Type;
+                ULONG    dataLen  = wr->DataLen;
+                UCHAR    sdioPort = (pktType == (UCHAR)HciPacketCommand)
+                                        ? MAGI_SDIO_PORT_BT_CMD
+                                        : MAGI_SDIO_PORT_BT_DATA;
+                NTSTATUS txSt = STATUS_DEVICE_NOT_READY;
+
+                /* Default queue runs at WdfExecutionLevelPassive; TxLock serializes TxBuf + SDIO TX. */
                 WdfWaitLockAcquire(ctx->TxLock, NULL);
-                txSt = BtUartWriteBytes(ctx, &h4Type, 1u, NULL);
-                if (NT_SUCCESS(txSt) && wr->DataLen > 0u) {
-                    txSt = BtUartWriteBytes(ctx, wr->Data, wr->DataLen, &written);
+                if (ctx->SdioBound && ctx->TransportReady) {
+                    ctx->TxBuf[0] = pktType;
+                    RtlCopyMemory(&ctx->TxBuf[1], wr->Data, dataLen);
+                    txSt = ctx->SdioIface.SendPortPacket(
+                        ctx->SdioIface.Header.Context,
+                        sdioPort,
+                        ctx->TxBuf,
+                        1u + dataLen);
                 }
                 WdfWaitLockRelease(ctx->TxLock);
+
                 if (NT_SUCCESS(txSt)) {
-                    *outWritten = written;
+                    *outWritten = dataLen;
                     info        = sizeof(ULONG);
                     status      = STATUS_SUCCESS;
                 } else {
-                    *outWritten = written;
+                    *outWritten = 0u;
                     info        = 0u;
                     status      = txSt;
                 }
@@ -456,20 +397,21 @@ static VOID MagiBtIoDeviceControl(
         {
             SIZE_T inLen = 0u;
             const VOID * pktTypePtr = BtGetInputBuffer(Request, &inLen);
-            BTHX_HCI_PACKET_TYPE pktType = HciPacketCommand;
+            UCHAR pktType = 0u;
             WDFQUEUE targetQ = NULL;
             MAGI_BT_RING * ring = NULL;
             BOOLEAN haveData = FALSE;
 
-            if (!pktTypePtr || inLen < sizeof(BTHX_HCI_PACKET_TYPE)) {
+            /* bthmini.sys passes a 1-byte UCHAR packet-type selector (HciPacketEvent / HciPacketAclData). */
+            if (!pktTypePtr || inLen < sizeof(UCHAR)) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            RtlCopyMemory(&pktType, pktTypePtr, sizeof(pktType));
-            if (pktType == HciPacketEvent) {
+            pktType = *(const UCHAR *)pktTypePtr;
+            if (pktType == (UCHAR)HciPacketEvent) {
                 targetQ = ctx->EventReadQueue;
                 ring    = &ctx->EventRing;
-            } else if (pktType == HciPacketAclData) {
+            } else if (pktType == (UCHAR)HciPacketAclData) {
                 targetQ = ctx->AclReadQueue;
                 ring    = &ctx->AclRing;
             } else {
@@ -478,8 +420,10 @@ static VOID MagiBtIoDeviceControl(
             }
 
             WdfSpinLockAcquire(ctx->RxLock);
-            if (!BtRingIsEmpty(ring)) {
-                /* Copy directly into output buffer under RxLock; pop ONLY on NT_SUCCESS; complete OUTSIDE RxLock. */
+            if (!ctx->RxActive) {
+                status   = STATUS_DEVICE_NOT_READY;
+                haveData = TRUE;
+            } else if (!BtRingIsEmpty(ring)) {
                 status = BtFillReadRequest(Request, BtRingPeek(ring), &info);
                 if (NT_SUCCESS(status)) {
                     BtRingPop(ring);
@@ -494,14 +438,13 @@ static VOID MagiBtIoDeviceControl(
                 break;
             }
             if (NT_SUCCESS(status)) {
-                return; /* Completed asynchronously when matching H4 packet arrives */
+                return;
             }
             break;
         }
 
         default:
         {
-            /* Lower filter: forward any non-BTHX internal IOCTLs down the stack. */
             WDF_REQUEST_SEND_OPTIONS opts;
             WDF_REQUEST_SEND_OPTIONS_INIT(&opts, WDF_REQUEST_SEND_OPTION_SEND_AND_FORGET);
             WdfRequestFormatRequestUsingCurrentType(Request);
@@ -521,76 +464,50 @@ static NTSTATUS MagiBtPrepareHardware(
     _In_ WDFCMRESLIST ResourcesRaw,
     _In_ WDFCMRESLIST ResourcesTranslated)
 {
-    PMAGI_BT_CTX     ctx = MagiBtGetCtx(Device);
-    ULONG            count = WdfCmResourceListGetCount(ResourcesTranslated);
-    ULONG            i;
-    PHYSICAL_ADDRESS gpioPhys;
+    PMAGI_BT_CTX ctx = MagiBtGetCtx(Device);
+    NTSTATUS     st;
 
     UNREFERENCED_PARAMETER(ResourcesRaw);
-
-    for (i = 0u; i < count; i++) {
-        PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc && desc->Type == CmResourceTypeMemory && !ctx->UartBase &&
-            desc->u.Memory.Length >= 0x20u &&
-            BtIsAdmittedRk3562UartPhys((ULONGLONG)desc->u.Memory.Start.QuadPart)) {
-            ctx->UartBase = (volatile UCHAR *)MmMapIoSpaceEx(
-                desc->u.Memory.Start,
-                desc->u.Memory.Length,
-                PAGE_READWRITE | PAGE_NOCACHE);
-            ctx->UartLen    = desc->u.Memory.Length;
-            ctx->IsRk3562Hw = (ctx->UartBase != NULL) ? TRUE : FALSE;
-        }
-    }
-
-    magi_h4_framer_reset(&ctx->Framer);
-    RtlZeroMemory(&ctx->EventRing, sizeof(ctx->EventRing));
-    RtlZeroMemory(&ctx->AclRing, sizeof(ctx->AclRing));
-
-    /* Gate RK3562 GPIO0 mapping strictly on a positively admitted RK3562 UART MMIO base.
-     * RxTimer is started in EvtDeviceD0Entry and stopped in EvtDeviceD0Exit. */
-    if (ctx->IsRk3562Hw && ctx->UartBase) {
-        gpioPhys.QuadPart = (LONGLONG)RK_GPIO0_BASE;
-        ctx->Gpio0Base = (volatile UCHAR *)MmMapIoSpaceEx(gpioPhys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-        ctx->Gpio0Len  = ctx->Gpio0Base ? 0x1000u : 0u;
-        BtUartInit(ctx);
-    }
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS MagiBtReleaseHardware(
-    _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated)
-{
-    PMAGI_BT_CTX     ctx = MagiBtGetCtx(Device);
-    volatile UCHAR * uartBase = NULL;
-    SIZE_T           uartLen  = 0u;
-    volatile UCHAR * gpioBase = NULL;
-    SIZE_T           gpioLen  = 0u;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    if (ctx->RxTimer) {
-        WdfTimerStop(ctx->RxTimer, TRUE);
+    WdfSpinLockAcquire(ctx->RxLock);
+    RtlZeroMemory(&ctx->EventRing, sizeof(ctx->EventRing));
+    RtlZeroMemory(&ctx->AclRing, sizeof(ctx->AclRing));
+    WdfSpinLockRelease(ctx->RxLock);
+
+    if (ctx->SdioBound) {
+        return STATUS_SUCCESS;
     }
 
-    WdfWaitLockAcquire(ctx->TxLock, NULL);
-    ctx->UartReady  = FALSE;
-    ctx->IsRk3562Hw = FALSE;
-    uartBase        = ctx->UartBase;
-    uartLen         = ctx->UartLen;
-    gpioBase        = ctx->Gpio0Base;
-    gpioLen         = ctx->Gpio0Len;
-    ctx->UartBase   = NULL;
-    ctx->UartLen    = 0u;
-    ctx->Gpio0Base  = NULL;
-    ctx->Gpio0Len   = 0u;
-    WdfWaitLockRelease(ctx->TxLock);
+    RtlZeroMemory(&ctx->SdioIface, sizeof(ctx->SdioIface));
+    st = WdfFdoQueryForInterface(
+        Device,
+        &GUID_MAGI_SDIO_INTERFACE,
+        (PINTERFACE)&ctx->SdioIface,
+        sizeof(ctx->SdioIface),
+        MAGI_SDIO_IFACE_VERSION_1,
+        NULL);
+    if (!NT_SUCCESS(st)) {
+        RtlZeroMemory(&ctx->SdioIface, sizeof(ctx->SdioIface));
+        return st;
+    }
 
-    if (uartBase && uartLen > 0u) {
-        MmUnmapIoSpace((PVOID)uartBase, uartLen);
+    if (ctx->SdioIface.Header.Size < sizeof(MAGI_SDIO_INTERFACE_V1) ||
+        ctx->SdioIface.Header.Version != MAGI_SDIO_IFACE_VERSION_1 ||
+        !ctx->SdioIface.Header.InterfaceDereference ||
+        !ctx->SdioIface.RegisterPort ||
+        !ctx->SdioIface.UnregisterPort ||
+        !ctx->SdioIface.SetServiceState ||
+        !ctx->SdioIface.SendPortPacket ||
+        !ctx->SdioIface.QueryBusInfo) {
+        if (ctx->SdioIface.Header.InterfaceDereference) {
+            ctx->SdioIface.Header.InterfaceDereference(ctx->SdioIface.Header.Context);
+        }
+        RtlZeroMemory(&ctx->SdioIface, sizeof(ctx->SdioIface));
+        return STATUS_REVISION_MISMATCH;
     }
-    if (gpioBase && gpioLen > 0u) {
-        MmUnmapIoSpace((PVOID)gpioBase, gpioLen);
-    }
+
+    ctx->SdioBound = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -599,17 +516,53 @@ static NTSTATUS MagiBtD0Entry(
     _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PMAGI_BT_CTX ctx = MagiBtGetCtx(Device);
+    NTSTATUS     st;
+
     UNREFERENCED_PARAMETER(PreviousState);
-    if (ctx && ctx->IsRk3562Hw && ctx->UartBase) {
-        WdfWaitLockAcquire(ctx->TxLock, NULL);
-        if (!ctx->UartReady) {
-            BtUartInit(ctx);
+
+    if (!ctx || !ctx->SdioBound) {
+        return STATUS_SUCCESS;
+    }
+
+    if (ctx->EventReadQueue) {
+        WdfIoQueueStart(ctx->EventReadQueue);
+    }
+    if (ctx->AclReadQueue) {
+        WdfIoQueueStart(ctx->AclReadQueue);
+    }
+    WdfSpinLockAcquire(ctx->RxLock);
+    ctx->RxActive = TRUE;
+    WdfSpinLockRelease(ctx->RxLock);
+
+    if (!ctx->CmdPortReg) {
+        st = ctx->SdioIface.RegisterPort(
+            ctx->SdioIface.Header.Context, MAGI_SDIO_PORT_BT_CMD, MagiBtSdioRxCallback, ctx);
+        if (!NT_SUCCESS(st)) {
+            MagiBtDeactivateSdio(ctx);
+            return st;
         }
-        WdfWaitLockRelease(ctx->TxLock);
+        ctx->CmdPortReg = TRUE;
     }
-    if (ctx && ctx->RxTimer && ctx->UartBase && ctx->UartReady) {
-        WdfTimerStart(ctx->RxTimer, WDF_REL_TIMEOUT_IN_MS(5));
+    if (!ctx->DataPortReg) {
+        st = ctx->SdioIface.RegisterPort(
+            ctx->SdioIface.Header.Context, MAGI_SDIO_PORT_BT_DATA, MagiBtSdioRxCallback, ctx);
+        if (!NT_SUCCESS(st)) {
+            MagiBtDeactivateSdio(ctx);
+            return st;
+        }
+        ctx->DataPortReg = TRUE;
     }
+    if (!ctx->ServiceEnabled) {
+        st = ctx->SdioIface.SetServiceState(
+            ctx->SdioIface.Header.Context, MagiSdioServiceBt, TRUE);
+        if (NT_SUCCESS(st)) {
+            ctx->ServiceEnabled = TRUE;
+        }
+    }
+
+    WdfWaitLockAcquire(ctx->TxLock, NULL);
+    ctx->TransportReady = TRUE;
+    WdfWaitLockRelease(ctx->TxLock);
     return STATUS_SUCCESS;
 }
 
@@ -619,13 +572,34 @@ static NTSTATUS MagiBtD0Exit(
 {
     PMAGI_BT_CTX ctx = MagiBtGetCtx(Device);
     UNREFERENCED_PARAMETER(TargetState);
-    if (ctx && ctx->RxTimer) {
-        WdfTimerStop(ctx->RxTimer, TRUE);
-    }
-    if (ctx && ctx->TxLock) {
+    MagiBtDeactivateSdio(ctx);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MagiBtReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated)
+{
+    PMAGI_BT_CTX           ctx = MagiBtGetCtx(Device);
+    MAGI_SDIO_INTERFACE_V1 localIface;
+    BOOLEAN                needDeref = FALSE;
+
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    MagiBtDeactivateSdio(ctx);
+    if (ctx) {
+        RtlZeroMemory(&localIface, sizeof(localIface));
         WdfWaitLockAcquire(ctx->TxLock, NULL);
-        ctx->UartReady = FALSE;
+        if (ctx->SdioBound) {
+            localIface     = ctx->SdioIface;
+            needDeref      = TRUE;
+            ctx->SdioBound = FALSE;
+            RtlZeroMemory(&ctx->SdioIface, sizeof(ctx->SdioIface));
+        }
         WdfWaitLockRelease(ctx->TxLock);
+        if (needDeref && localIface.Header.InterfaceDereference) {
+            localIface.Header.InterfaceDereference(localIface.Header.Context);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -635,7 +609,6 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
     WDF_OBJECT_ATTRIBUTES        attrs;
     WDF_IO_QUEUE_CONFIG          qcfg;
-    WDF_TIMER_CONFIG             tcfg;
     WDFDEVICE                    device;
     PMAGI_BT_CTX                 ctx;
     NTSTATUS                     status;
@@ -693,15 +666,7 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
     }
 
     WDF_IO_QUEUE_CONFIG_INIT(&qcfg, WdfIoQueueDispatchManual);
-    status = WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->AclReadQueue);
-    if (!NT_SUCCESS(status)) {
-        return status;
-    }
-
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tcfg, MagiBtRxPollTimer, 5u);
-    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-    attrs.ParentObject = device;
-    return WdfTimerCreate(&tcfg, &attrs, &ctx->RxTimer);
+    return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->AclReadQueue);
 }
 
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)

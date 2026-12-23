@@ -132,6 +132,13 @@ $tests = @(
         )
     },
     @{
+        Name = "magisdio_test"
+        Src  = @(
+            "driver\platform\bus\magisdio\magisdio_proto.c",
+            "driver\platform\bus\magisdio\test\magisdio_test.c"
+        )
+    },
+    @{
         Name = "magiwifi_test"
         Src  = @(
             "driver\platform\net\magiwifi\magiwifi_sdio.c",
@@ -181,6 +188,8 @@ if ((Test-Path $clangCl) -and (Test-Path $wdkHdr)) {
     if ($LASTEXITCODE -ne 0) { throw "rk3562emmc.sys build failed" }
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\input\magitouch\build.ps1") -LlvmBin $LlvmBin
     if ($LASTEXITCODE -ne 0) { throw "magitouch.sys build failed" }
+    & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\bus\magisdio\build_magisdio.ps1") -LlvmBin $LlvmBin
+    if ($LASTEXITCODE -ne 0) { throw "magisdio.sys build failed" }
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\bt\magibt\build.ps1") -LlvmBin $LlvmBin
     if ($LASTEXITCODE -ne 0) { throw "magibt.sys build failed" }
     & pwsh -NoProfile -File (Join-Path $RepoRoot "driver\platform\net\magiwifi\build.ps1") -LlvmBin $LlvmBin

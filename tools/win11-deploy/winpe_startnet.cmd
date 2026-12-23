@@ -95,7 +95,7 @@ if "%MAGI_WIN11_PART%"=="" if exist "X:\magi\dualboot-gpt\dualboot_gpt_primary.i
     exit /b 0
 )
 
-echo [4] Loading magitouch, magiwifi, magibt...
+echo [4] Loading magitouch, magisdio, magiwifi, magibt...
 reg query HKLM\SYSTEM\CurrentControlSet\Services\vhf >nul 2>&1 || (
     reg add HKLM\SYSTEM\CurrentControlSet\Services\vhf /v Type /t REG_DWORD /d 1 /f >> "%LOG%" 2>&1
     reg add HKLM\SYSTEM\CurrentControlSet\Services\vhf /v Start /t REG_DWORD /d 3 /f >> "%LOG%" 2>&1
@@ -104,6 +104,9 @@ reg query HKLM\SYSTEM\CurrentControlSet\Services\vhf >nul 2>&1 || (
 )
 echo --- drvload magitouch.inf --- >> "%LOG%"
 drvload "X:\magi\drivers\magitouch\magitouch.inf" >> "%LOG%" 2>&1
+echo --- drvload magisdio.inf --- >> "%LOG%"
+drvload "X:\magi\drivers\magisdio\magisdio.inf" >> "%LOG%" 2>&1
+ping -n 2 127.0.0.1 >nul
 echo --- drvload magiwifi.inf --- >> "%LOG%"
 drvload "X:\magi\drivers\magiwifi\magiwifi.inf" >> "%LOG%" 2>&1
 echo --- drvload magibt.inf --- >> "%LOG%"
