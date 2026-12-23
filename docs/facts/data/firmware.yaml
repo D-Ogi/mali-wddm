@@ -145,3 +145,38 @@ facts:
       - {"type": "uses", "to": "M21"}
       - {"type": "uses", "to": "M25"}
       - {"type": "uses", "to": "M26"}
+  - id: M28
+    status: CONFIRMED
+    date: "2026-12-23"
+    claim: "On-device WinPE 24H2 ARM64 installer deployed full Windows 11 24H2 Pro ARM64 (pl-PL) onto DOOGEE U10 internal eMMC win11 partition in 11m14s"
+    detail: "Using rk3562emmc.sys (32-bit hardware ADMA2 + GSIV 95 IRQ), winpe_install_win11.cmd resolved verified GPT partitions via magi_gpu_diag.exe --gpt-env, formatted win11 (Partition 26, 53.93 GiB) as NTFS C:, applied Windows 11 24H2 Pro ARM64 (pl-PL) with dism /Apply-Image, injected all 5 signed ARM64 drivers, staged system32/MagiFw/Unattend.xml, wrote native UEFI BCD to cache ESP via bcdboot, and completed wpeutil reboot (04:37:11 to 04:48:25)."
+    evidence: "[E07](../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)"
+    measurements:
+      - {"subject": "doogee-u10-win11-install", "metric": "install_duration_sec", "value": 674, "unit": "s", "relation": "eq"}
+      - {"subject": "doogee-u10-win11-install", "metric": "win11_partition_bytes", "value": 57906561024, "unit": "B", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M26"}
+      - {"type": "uses", "to": "M27"}
+  - id: M30
+    status: CONFIRMED
+    date: "2026-12-23"
+    claim: "RK3562 EDK II firmware (3760 B FEAT_PAN/EL2-safe MagiLseStub.S) and all 21 bring-up tooling files achieved blind adversarial audit 0/0/0/0 APPROVE (R12)"
+    detail: "MagiArmv8CompatDxe.c + MagiLseStub.S (3760 B, AT S1E1W/S1E2W probe, PoC D-cache clean, FEAT_PAN save/clear/mirror/restore + AT S1E0R PAN check, 16-byte EL1h TOCTOU fixup, dmb sy on RCPC), Rk3562FbDebugLib, Rk3562HighMemDxe, FdtDrmLogoGopDxe, USB-C GenericUsbFn/WinUSB bridge, MagiBootSwitch, magi_gpu_diag, and Win11 deploy tooling converged across 12 independent blind adversarial rounds to 0 Critical / 0 High / 0 Medium / 0 Low."
+    evidence: "[E07](../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)"
+    measurements:
+      - {"subject": "magi-armv8-compat", "metric": "stub_size_bytes_r12", "value": 3760, "unit": "B", "relation": "eq"}
+      - {"subject": "magi-uefi-tooling-audit", "metric": "findings_r12", "value": 0, "unit": "count", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M24"}
+      - {"type": "uses", "to": "M25"}
+  - id: M31
+    status: MEASURED
+    date: "2026-12-23"
+    claim: "Stock DOOGEE U10 U-Boot requires a second fastboot reboot after adb reboot bootloader + fastboot set_active b before booting boot_b"
+    detail: "On U-Boot 2017.09-gf3a775a0dd-250825-dirty, fastboot set_active b sets slot-retry-count:b to 7; the first fastboot reboot returns to fastboot in ~4 s with slot-retry-count:b decremented to 6 without running UEFI, and the second fastboot reboot boots boot_b cleanly."
+    evidence: "[E07](../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)"
+    measurements:
+      - {"subject": "doogee-u10-uboot-slot-b", "metric": "first_reboot_fastboot_return_sec", "value": 4, "unit": "s", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M19"}
+      - {"type": "uses", "to": "M23"}

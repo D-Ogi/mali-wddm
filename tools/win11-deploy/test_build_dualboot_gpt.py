@@ -7,6 +7,7 @@ import uuid
 import zlib
 
 from build_dualboot_gpt import (
+    EFI_SYSTEM_PART_GUID,
     MS_BASIC_DATA_GUID,
     SECTOR_SIZE,
     split_userdata_for_dualboot,
@@ -57,6 +58,11 @@ def make_synthetic_u10_gpt() -> bytes:
     struct.pack_into("<I", hdr, 16, zlib.crc32(hdr) & 0xFFFFFFFF)
 
     img = bytearray(34 * SECTOR_SIZE)
+    # Protective MBR (UEFI 2.7 §5.2.3): 0xEE entry at LBA 1 + 0x55 0xAA signature
+    img[446 + 4] = 0xEE
+    struct.pack_into("<II", img, 446 + 8, 1, 244318207)
+    img[510] = 0x55
+    img[511] = 0xAA
     img[SECTOR_SIZE : SECTOR_SIZE + 92] = hdr
     img[2 * SECTOR_SIZE : 2 * SECTOR_SIZE + len(entries)] = entries
     return bytes(img)
@@ -70,16 +76,21 @@ class DualBootGptTest(unittest.TestCase):
         self.assertEqual(len(pri), 34 * SECTOR_SIZE)
         self.assertEqual(len(bak), 33 * SECTOR_SIZE)
 
-        # Partitions [0..3] must be byte-for-byte identical
-        self.assertEqual(
-            pri[2 * SECTOR_SIZE : 2 * SECTOR_SIZE + 4 * 128],
-            orig[2 * SECTOR_SIZE : 2 * SECTOR_SIZE + 4 * 128],
-        )
+        # Non-cache Android partitions [0, 1, 3] (boot_a, boot_b, super) must be byte-for-byte identical
+        for idx in (0, 1, 3):
+            off = 2 * SECTOR_SIZE + idx * 128
+            self.assertEqual(pri[off : off + 128], orig[off : off + 128])
 
         parsed = verify_gpt_image(pri)
         names = {p[1]: p for p in parsed["parts"]}
+        self.assertIn("cache", names)
         self.assertIn("userdata", names)
         self.assertIn("win11", names)
+
+        # cache keeps its exact LBAs/unique GUID/name, with Type GUID upgraded to EFI System Partition
+        self.assertEqual(names["cache"][5][:16], EFI_SYSTEM_PART_GUID)
+        self.assertEqual(names["cache"][2], 1388544)
+        self.assertEqual(names["cache"][3], 2174975)
 
         ud_flba, ud_llba = names["userdata"][2], names["userdata"][3]
         w_flba, w_llba = names["win11"][2], names["win11"][3]
@@ -89,6 +100,17 @@ class DualBootGptTest(unittest.TestCase):
         self.assertEqual(w_llba, 244318143)
         self.assertEqual(names["win11"][5][:16], MS_BASIC_DATA_GUID)
         self.assertGreater(summ["win11_gib"], 59.0)
+
+    def test_rejects_corrupted_protective_mbr(self) -> None:
+        bad = bytearray(make_synthetic_u10_gpt())
+        bad[510] = 0x00
+        with self.assertRaises(ValueError):
+            verify_gpt_image(bytes(bad))
+
+        bad2 = bytearray(make_synthetic_u10_gpt())
+        bad2[446 + 4] = 0x00
+        with self.assertRaises(ValueError):
+            verify_gpt_image(bytes(bad2))
 
 
 if __name__ == "__main__":

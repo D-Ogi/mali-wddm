@@ -22,8 +22,23 @@
         </RunSynchronousCommand>
         <RunSynchronousCommand wcm:action="add">
           <Order>4</Order>
+          <Description>Register Mesa PanVK Bifrost v7 Vulkan 1.3 ICD</Description>
+          <Path>cmd /c if exist C:\Windows\System32\panfrost_icd.aarch64.json (reg add HKLM\SOFTWARE\Khronos\Vulkan\Drivers /v C:\Windows\System32\panfrost_icd.aarch64.json /t REG_DWORD /d 0 /f)</Path>
+        </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>5</Order>
           <Description>Install Magi test-signing certificate into Root and TrustedPublisher</Description>
           <Path>cmd /c if exist C:\Windows\System32\MagiTestSign.cer (certutil -addstore -f Root C:\Windows\System32\MagiTestSign.cer &amp; certutil -addstore -f TrustedPublisher C:\Windows\System32\MagiTestSign.cer)</Path>
+        </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>6</Order>
+          <Description>Configure Synopsys DWC3 USBFn WinUSB bridge registry</Description>
+          <Path>cmd /c if exist C:\Windows\System32\magi_usbfn.reg (reg import C:\Windows\System32\magi_usbfn.reg)</Path>
+        </RunSynchronousCommand>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>7</Order>
+          <Description>Register Magi USB-C remote telemetry bridge Windows service</Description>
+          <Path>cmd /c sc create MagiUsbBridge binPath= "C:\Windows\System32\magi_usb_bridge.exe --service" start= auto DisplayName= "Magi USB-C Bridge"</Path>
         </RunSynchronousCommand>
       </RunSynchronous>
     </component>
@@ -43,7 +58,6 @@
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="arm64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
       <OOBE>
         <HideEULAPage>true</HideEULAPage>
-        <HideLocalAccountScreen>true</HideLocalAccountScreen>
         <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
         <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
         <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
@@ -56,7 +70,7 @@
             <DisplayName>Magi U10</DisplayName>
             <Group>Administrators</Group>
             <Password>
-              <Value></Value>
+              <Value>magi</Value>
               <PlainText>true</PlainText>
             </Password>
           </LocalAccount>
@@ -64,22 +78,33 @@
       </UserAccounts>
       <AutoLogon>
         <Enabled>true</Enabled>
+        <LogonCount>1</LogonCount>
         <Username>Magi</Username>
         <Password>
-          <Value></Value>
+          <Value>magi</Value>
           <PlainText>true</PlainText>
         </Password>
       </AutoLogon>
       <FirstLogonCommands>
         <SynchronousCommand wcm:action="add">
           <Order>1</Order>
-          <Description>Create Desktop shortcut to switch back to Android 13</Description>
-          <CommandLine>cmd /c echo @echo off &gt; "C:\Users\Public\Desktop\Przelacz na Androida.cmd" &amp; echo C:\Windows\System32\MagiBootSwitch.exe &gt;&gt; "C:\Users\Public\Desktop\Przelacz na Androida.cmd"</CommandLine>
+          <Description>Create Desktop shortcut to switch back to Android 13 (UAC-elevated interactive confirmation)</Description>
+          <CommandLine>powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('C:\Users\Public\Desktop\Przelacz na Androida.lnk');$s.TargetPath='C:\Windows\System32\MagiBootSwitch.exe';$s.Save()"</CommandLine>
         </SynchronousCommand>
         <SynchronousCommand wcm:action="add">
           <Order>2</Order>
           <Description>Keep tablet screen awake on AC power</Description>
           <CommandLine>powercfg /change monitor-timeout-ac 0</CommandLine>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>3</Order>
+          <Description>Extend C: NTFS volume to full win11 GPT partition size</Description>
+          <CommandLine>cmd /c (echo select volume C &amp; echo extend) &gt; C:\Windows\Temp\magi_ext.txt &amp; diskpart /s C:\Windows\Temp\magi_ext.txt &gt; C:\Windows\Temp\magi_ext.log 2&gt;&amp;1</CommandLine>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>4</Order>
+          <Description>Capture live Windows 11 desktop GPU, PanVK, and PnP telemetry to C:\magi_win11_boot.log and ramoops</Description>
+          <CommandLine>cmd /c (echo === MAGI FULL WIN11 24H2 PRO ARM64 DESKTOP === &amp; ver &amp; C:\Windows\System32\magi_gpu_diag.exe &amp; C:\Windows\System32\magi_vk_smoke.exe &amp; pnputil /enum-devices /problem) &gt; C:\magi_win11_boot.log 2&gt;&amp;1 &amp; C:\Windows\System32\magi_gpu_diag.exe --ramoops-file C:\magi_win11_boot.log</CommandLine>
         </SynchronousCommand>
       </FirstLogonCommands>
     </component>

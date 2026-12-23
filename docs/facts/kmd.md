@@ -10,3 +10,11 @@ PnP start/stop, MMIO positive control, ARM LPAE GPU paging, Job Manager submissi
 - **Detail:** Built with LLVM 23.1.4 clang-cl/lld-link and Microsoft WDK 10.0.26100.6584 ARM64. Both release (17920 B) and lab (18432 B) binaries verify as 0xAA64 PE32+ IMAGE_SUBSYSTEM_NATIVE with 0x1000 section alignment, zero RWX sections, NX_COMPAT, DYNAMIC_BASE, displib.lib DxgKrnl bridge, and byte-verified lab escape isolation.
 - **Evidence:** [E03](../../evidence/windows/2026-12-22-E03-arm64-kmd-build/build-verify.txt)
 - **Edges:** uses [M12](hardware.md#m12)
+
+## M29
+
+- **Status:** `CONFIRMED` (2026-12-23)
+- **Claim:** Complete 5-driver Windows 11 24H2 ARM64 stack (magikmd, rk3562emmc, magitouch, magiwifi, magibt) + Dsdt.asl achieved blind adversarial audit 0/0/0/0 APPROVE (R18)
+- **Detail:** All 5 ARM64 kernel drivers (magikmd.sys 61440 B release / 61952 B lab, rk3562emmc.sys 27536 B, magitouch.sys 26512 B, magiwifi.sys 20848 B, magibt.sys 18248 B), Dsdt.asl, and Authenticode SHA-256 / Inf2Cat signed packages (0 errors, 0 warnings) passed blind adversarial audit R18 (0/0/0/0) and all 14 pure-C11 host unit tests + PE/HVCI/W^X gates in tools/quality/quick.ps1.
+- **Evidence:** [E07](../../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)
+- **Edges:** uses [M16](firmware.md#m16), uses [M18](kmd.md#m18)

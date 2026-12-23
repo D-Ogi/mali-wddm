@@ -31,6 +31,30 @@ $ccFlags = @(
     "/I$PSScriptRoot"
 )
 
+$exeOut = Join-Path $OutDir "MagiBootSwitch.exe"
+$rcSrc  = Join-Path $PSScriptRoot "MagiBootSwitch.rc"
+$mingwBin = "P:\BC-250\toolchain\llvm-mingw-20261020-ucrt-x86_64\bin"
+$mingwGcc = Join-Path $mingwBin "aarch64-w64-mingw32-gcc.exe"
+$mingwWindres = Join-Path $mingwBin "aarch64-w64-mingw32-windres.exe"
+if (Test-Path $mingwGcc) {
+    $resObj = Join-Path $OutDir "MagiBootSwitch_res.o"
+    Write-Host "==> Compiling MagiBootSwitch.rc (UAC requireAdministrator manifest)"
+    & $mingwWindres "-I$PSScriptRoot" -i $rcSrc -O coff -o $resObj
+    if ($LASTEXITCODE -ne 0) { throw "windres failed: MagiBootSwitch.rc" }
+
+    Write-Host "==> Compiling & linking MagiBootSwitch.exe (ARM64 llvm-mingw UCRT)"
+    & $mingwGcc -O2 -Wall -Wextra -Werror `
+        "-I$PSScriptRoot" `
+        (Join-Path $PSScriptRoot "MagiBootSwitch.c") `
+        (Join-Path $PSScriptRoot "android_bcb.c") `
+        $resObj `
+        -o $exeOut -lkernel32 -luser32 -ladvapi32
+    if ($LASTEXITCODE -ne 0) { throw "llvm-mingw build failed: MagiBootSwitch.exe" }
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $exeOut).Hash
+    Write-Host "OK: $exeOut (SHA256=$hash)"
+    exit 0
+}
+
 $objs = @()
 Write-Host "==> Compiling MagiBootSwitch.exe (ARM64 Windows Dual-Boot Switcher)"
 foreach ($src in @("MagiBootSwitch.c", "android_bcb.c")) {
@@ -66,7 +90,11 @@ void *memcpy(void *dst, const void *src, size_t n) {
     return dst;
 }
 
+void mainCRTStartup(void);
+static void (*volatile g_magi_reloc_anchor)(void) = mainCRTStartup;
+
 void mainCRTStartup(void) {
+    if (!g_magi_reloc_anchor) ExitProcess(1u);
     LPSTR cmd = GetCommandLineA();
     char *argv[16];
     int argc = 0;
@@ -97,6 +125,13 @@ $crtObj = Join-Path $OutDir "crt_min.obj"
 & $clangCl @ccFlags "/Fo$crtObj" $crtSrc
 if ($LASTEXITCODE -ne 0) { throw "Compile failed: crt_min.c" }
 $objs += $crtObj
+
+$llvmRc = Join-Path $LlvmBin "llvm-rc.exe"
+if (-not (Test-Path $llvmRc)) { throw "Required resource compiler not found: $llvmRc" }
+$resOut = Join-Path $OutDir "MagiBootSwitch.res"
+& $llvmRc "/I$PSScriptRoot" "/FO$resOut" $rcSrc
+if ($LASTEXITCODE -ne 0) { throw "llvm-rc failed: MagiBootSwitch.rc" }
+$objs += $resOut
 
 Write-Host "==> Linking $exeOut"
 & $lldLink `

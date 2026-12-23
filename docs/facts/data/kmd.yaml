@@ -11,3 +11,15 @@ facts:
     evidence: "[E03](../evidence/windows/2026-12-22-E03-arm64-kmd-build/build-verify.txt)"
     edges:
       - {"type": "uses", "to": "M12"}
+  - id: M29
+    status: CONFIRMED
+    date: "2026-12-23"
+    claim: "Complete 5-driver Windows 11 24H2 ARM64 stack (magikmd, rk3562emmc, magitouch, magiwifi, magibt) + Dsdt.asl achieved blind adversarial audit 0/0/0/0 APPROVE (R18)"
+    detail: "All 5 ARM64 kernel drivers (magikmd.sys 61440 B release / 61952 B lab, rk3562emmc.sys 27536 B, magitouch.sys 26512 B, magiwifi.sys 20848 B, magibt.sys 18248 B), Dsdt.asl, and Authenticode SHA-256 / Inf2Cat signed packages (0 errors, 0 warnings) passed blind adversarial audit R18 (0/0/0/0) and all 14 pure-C11 host unit tests + PE/HVCI/W^X gates in tools/quality/quick.ps1."
+    evidence: "[E07](../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)"
+    measurements:
+      - {"subject": "magi-5driver-audit", "metric": "findings_r18", "value": 0, "unit": "count", "relation": "eq"}
+      - {"subject": "magi-kmd-arm64-release", "metric": "binary_size_bytes", "value": 61440, "unit": "B", "relation": "eq"}
+    edges:
+      - {"type": "uses", "to": "M16"}
+      - {"type": "uses", "to": "M18"}

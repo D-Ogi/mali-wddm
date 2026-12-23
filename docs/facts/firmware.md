@@ -111,3 +111,27 @@ Boot chain, FIT signatures, U-Boot capabilities, EDK II chainload, and ACPI tabl
 - **Detail:** Flashed the 368 MiB FAT32 Windows 11 24H2 ARM64 ESP (containing magikmd.sys, magikmd.inf, 6 RK3562 ACPI tables, and MagiArmv8CompatDxe) to DOOGEE U10 cache (384 MiB) as a 6-transfer Android sparse image in 12.926 s; RAM-booted Rk3562Pkg via fastboot boot, which mounted cache, silenced the bring-up overlay, auto-launched bootmgfw.efi, patched winload.efi/ntoskrnl.exe, and booted all the way through wpeinit completion to a live interactive cmd.exe window with blinking prompt on Unit A's 800x1280 MIPI-DSI panel.
 - **Evidence:** [E06](../../evidence/windows/2026-12-22-E06-live-doogee-u10-win11-24h2-boot/README.md)
 - **Edges:** uses [M21](display.md#m21), uses [M25](firmware.md#m25), uses [M26](firmware.md#m26)
+
+## M28
+
+- **Status:** `CONFIRMED` (2026-12-23)
+- **Claim:** On-device WinPE 24H2 ARM64 installer deployed full Windows 11 24H2 Pro ARM64 (pl-PL) onto DOOGEE U10 internal eMMC win11 partition in 11m14s
+- **Detail:** Using rk3562emmc.sys (32-bit hardware ADMA2 + GSIV 95 IRQ), winpe_install_win11.cmd resolved verified GPT partitions via magi_gpu_diag.exe --gpt-env, formatted win11 (Partition 26, 53.93 GiB) as NTFS C:, applied Windows 11 24H2 Pro ARM64 (pl-PL) with dism /Apply-Image, injected all 5 signed ARM64 drivers, staged system32/MagiFw/Unattend.xml, wrote native UEFI BCD to cache ESP via bcdboot, and completed wpeutil reboot (04:37:11 to 04:48:25).
+- **Evidence:** [E07](../../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)
+- **Edges:** uses [M26](firmware.md#m26), uses [M27](firmware.md#m27)
+
+## M30
+
+- **Status:** `CONFIRMED` (2026-12-23)
+- **Claim:** RK3562 EDK II firmware (3760 B FEAT_PAN/EL2-safe MagiLseStub.S) and all 21 bring-up tooling files achieved blind adversarial audit 0/0/0/0 APPROVE (R12)
+- **Detail:** MagiArmv8CompatDxe.c + MagiLseStub.S (3760 B, AT S1E1W/S1E2W probe, PoC D-cache clean, FEAT_PAN save/clear/mirror/restore + AT S1E0R PAN check, 16-byte EL1h TOCTOU fixup, dmb sy on RCPC), Rk3562FbDebugLib, Rk3562HighMemDxe, FdtDrmLogoGopDxe, USB-C GenericUsbFn/WinUSB bridge, MagiBootSwitch, magi_gpu_diag, and Win11 deploy tooling converged across 12 independent blind adversarial rounds to 0 Critical / 0 High / 0 Medium / 0 Low.
+- **Evidence:** [E07](../../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)
+- **Edges:** uses [M24](firmware.md#m24), uses [M25](firmware.md#m25)
+
+## M31
+
+- **Status:** `MEASURED` (2026-12-23)
+- **Claim:** Stock DOOGEE U10 U-Boot requires a second fastboot reboot after adb reboot bootloader + fastboot set_active b before booting boot_b
+- **Detail:** On U-Boot 2017.09-gf3a775a0dd-250825-dirty, fastboot set_active b sets slot-retry-count:b to 7; the first fastboot reboot returns to fastboot in ~4 s with slot-retry-count:b decremented to 6 without running UEFI, and the second fastboot reboot boots boot_b cleanly.
+- **Evidence:** [E07](../../evidence/windows/2026-12-23-E07-win11-24h2-install-and-zero-audit/README.md)
+- **Edges:** uses [M19](firmware.md#m19), uses [M23](firmware.md#m23)

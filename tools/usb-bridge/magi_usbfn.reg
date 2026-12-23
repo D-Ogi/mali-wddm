@@ -1,0 +1,46 @@
+Windows Registry Editor Version 5.00
+
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; USBFn configuration for DOOGEE U10 (RK3562 Synopsys DWC3 + inbox ufxsynopsys.sys + genericusbfn.sys).
+; Enumerates a single WinUSB-compatible vendor bulk interface (VID 0x1209 / PID 0x5236) with
+; MS OS 1.0 Extended Compat ID ("WINUSB") and DeviceInterfaceGUIDs {7B61D6E0-4D62-4F6B-9E93-8A74C5205236}
+; so Windows 11 host PCs auto-bind WinUSB.sys with zero INF needed.
+;
+; For offline WinPE/Win11 SYSTEM hive injection:
+;   reg load HKLM\OFFLINE_SYS X:\Windows\System32\config\SYSTEM
+;   replace "SYSTEM\CurrentControlSet" with "OFFLINE_SYS\ControlSet001" and import.
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\USBFN]
+"CurrentConfiguration"="Default"
+"IncludeDefaultCfg"=dword:00000001
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\USBFN\Default]
+"idVendor"=dword:00001209
+"idProduct"=dword:00005236
+"bcdDevice"=dword:00000100
+"bDeviceClass"=dword:00000000
+"bDeviceSubclass"=dword:00000000
+"bDeviceProtocol"=dword:00000000
+"ManufacturerString"="Magi Project"
+"ProductString"="DOOGEE U10 Magi USB Bridge"
+"SerialNumberString"="MAGI-U10-0001"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\USBFN\Configurations\Default]
+"InterfaceList"=hex(7):47,00,65,00,6e,00,65,00,72,00,69,00,63,00,55,00,73,00,\
+  62,00,46,00,6e,00,00,00,00,00
+"MSOSCompatIdDescriptor"=hex:28,00,00,00,00,01,04,00,01,00,00,00,00,00,00,00,\
+  00,01,57,49,4e,55,53,42,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00,00
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\USBFN\Interfaces\GenericUsbFn]
+"InterfaceNumber"=dword:00000000
+"InterfaceGuid"="{7B61D6E0-4D62-4F6B-9E93-8A74C5205236}"
+"InterfaceDescriptor"=hex:09,04,00,00,02,ff,4d,47,00,07,05,81,02,00,02,00,07,\
+  05,01,02,00,02,00
+"MSOSExtendedPropertyDescriptor"=hex:92,00,00,00,00,01,05,00,01,00,88,00,00,00,\
+  07,00,00,00,2a,00,44,00,65,00,76,00,69,00,63,00,65,00,49,00,6e,00,74,00,65,\
+  00,72,00,66,00,61,00,63,00,65,00,47,00,55,00,49,00,44,00,73,00,00,00,50,00,\
+  00,00,7b,00,37,00,42,00,36,00,31,00,44,00,36,00,45,00,30,00,2d,00,34,00,44,\
+  00,36,00,32,00,2d,00,34,00,46,00,36,00,42,00,2d,00,39,00,45,00,39,00,33,00,\
+  2d,00,38,00,41,00,37,00,34,00,43,00,35,00,32,00,30,00,35,00,32,00,33,00,36,\
+  00,7d,00,00,00,00,00

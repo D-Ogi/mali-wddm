@@ -89,10 +89,15 @@ def _make_short_name(name: str, used: set[bytes]) -> Tuple[bytes, bool]:
 
 def _encode_lfn_entries(name: str, short_name_11: bytes) -> bytes:
     cksum = _lfn_checksum(short_name_11)
-    u16 = [ord(ch) for ch in name]
-    u16.append(0x0000)
-    while len(u16) % 13 != 0:
-        u16.append(0xFFFF)
+    raw_u16 = name.encode("utf-16le")
+    u16 = list(struct.unpack(f"<{len(raw_u16) // 2}H", raw_u16))
+    if len(u16) == 0 or len(u16) > 255:
+        raise ValueError(f"FAT32 LFN length must be 1..255 UTF-16 code units, got {len(u16)}: {name!r}")
+    # Microsoft fatgen103: only emit 0x0000 NUL terminator + 0xFFFF pad when len % 13 != 0.
+    if len(u16) % 13 != 0:
+        u16.append(0x0000)
+        while len(u16) % 13 != 0:
+            u16.append(0xFFFF)
     chunks = [u16[i : i + 13] for i in range(0, len(u16), 13)]
     out = bytearray()
     total = len(chunks)

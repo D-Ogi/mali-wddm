@@ -17,6 +17,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "android_bcb.h"
 
@@ -78,15 +79,28 @@ static bool streq(const char *a, const char *b)
     return *a == '\0' && *b == '\0';
 }
 
+static bool is_nonzero_guid(const uint8_t guid[16])
+{
+    uint32_t i;
+    for (i = 0u; i < 16u; ++i) {
+        if (guid[i] != 0u) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool find_misc_partition_lba(HANDLE disk, uint64_t *out_start_lba)
 {
-    static uint8_t hdr_sec[512];
-    static uint8_t entries_buf[512 * 32];
+    static _Alignas(4096) uint8_t hdr_sec[512];
+    static _Alignas(4096) uint8_t entries_buf[512 * 32];
+    uint8_t hdr_copy[92];
     DWORD bytes = 0u;
     LARGE_INTEGER pos;
     const gpt_header_t *hdr;
     uint32_t i;
     uint32_t count;
+    uint32_t max_entries_read;
 
     pos.QuadPart = 512;
     if (!SetFilePointerEx(disk, pos, NULL, FILE_BEGIN)) {
@@ -103,7 +117,22 @@ static bool find_misc_partition_lba(HANDLE disk, uint64_t *out_start_lba)
         return false;
     }
 
-    if (hdr->size_of_partition_entry != 128u || hdr->num_partition_entries == 0u) {
+    if (hdr->header_size != 92u || hdr->size_of_partition_entry != 128u ||
+        hdr->my_lba != 1ULL ||
+        hdr->num_partition_entries == 0u ||
+        hdr->num_partition_entries > (sizeof(entries_buf) / 128u) ||
+        hdr->partition_entry_lba < 2ULL ||
+        hdr->partition_entry_lba > ((uint64_t)INT64_MAX / 512ULL) ||
+        hdr->last_usable_lba < hdr->first_usable_lba) {
+        return false;
+    }
+
+    memcpy(hdr_copy, hdr_sec, sizeof(hdr_copy));
+    hdr_copy[16] = 0u;
+    hdr_copy[17] = 0u;
+    hdr_copy[18] = 0u;
+    hdr_copy[19] = 0u;
+    if (magi_bcb_crc32(hdr_copy, sizeof(hdr_copy)) != hdr->header_crc32) {
         return false;
     }
 
@@ -115,15 +144,27 @@ static bool find_misc_partition_lba(HANDLE disk, uint64_t *out_start_lba)
         return false;
     }
 
+    max_entries_read = bytes / 128u;
     count = hdr->num_partition_entries;
-    if (count > sizeof(entries_buf) / 128u) {
-        count = (uint32_t)(sizeof(entries_buf) / 128u);
+    if (count > max_entries_read) {
+        return false;
+    }
+    if (magi_bcb_crc32(entries_buf, (size_t)count * 128u) != hdr->partition_array_crc32) {
+        return false;
     }
 
     for (i = 0u; i < count; ++i) {
         const gpt_entry_t *e = (const gpt_entry_t *)(entries_buf + (size_t)i * 128u);
+        if (!is_nonzero_guid(e->type_guid)) {
+            continue;
+        }
         if (e->name[0] == L'm' && e->name[1] == L'i' && e->name[2] == L's' &&
             e->name[3] == L'c' && e->name[4] == L'\0') {
+            if (e->starting_lba < hdr->first_usable_lba ||
+                e->ending_lba > hdr->last_usable_lba ||
+                e->ending_lba < e->starting_lba + 4ULL) {
+                return false;
+            }
             *out_start_lba = e->starting_lba;
             return true;
         }
@@ -136,14 +177,22 @@ static bool trigger_reboot(void)
 {
     HANDLE token = NULL;
     TOKEN_PRIVILEGES tp;
+    bool priv_ok = false;
 
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
         if (LookupPrivilegeValueW(NULL, L"SeShutdownPrivilege", &tp.Privileges[0].Luid)) {
             tp.PrivilegeCount = 1u;
             tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-            AdjustTokenPrivileges(token, FALSE, &tp, 0u, NULL, NULL);
+            if (AdjustTokenPrivileges(token, FALSE, &tp, 0u, NULL, NULL) &&
+                GetLastError() == ERROR_SUCCESS) {
+                priv_ok = true;
+            }
         }
         CloseHandle(token);
+    }
+
+    if (!priv_ok) {
+        return false;
     }
 
     return ExitWindowsEx(EWX_REBOOT | EWX_FORCEIFHUNG, SHTDN_REASON_MAJOR_OTHER) != 0;
@@ -151,13 +200,14 @@ static bool trigger_reboot(void)
 
 int main(int argc, char **argv)
 {
-    bool do_status  = false;
-    bool do_reboot  = false;
-    int  target     = -1;
+    bool do_status   = false;
+    bool do_reboot   = false;
+    bool interactive = false;
+    int  target      = -1;
     int  i;
     HANDLE disk;
     uint64_t misc_lba = 0u;
-    uint8_t sec[512];
+    static _Alignas(4096) uint8_t sec[512];
     DWORD bytes = 0u;
     LARGE_INTEGER pos;
     magi_bcb_v1_t bcb;
@@ -171,10 +221,13 @@ int main(int argc, char **argv)
             target = (int)MAGI_BCB_SLOT_B;
         } else if (streq(argv[i], "--reboot")) {
             do_reboot = true;
+        } else {
+            write_str("Usage: MagiBootSwitch.exe [--status | --android | --windows] [--reboot]\r\n");
+            return 2;
         }
     }
 
-    if (!do_status && target < 0) {
+    if (argc == 1) {
         /* Default interactive double-click action on Desktop: switch to Android + reboot. */
         int ans = MessageBoxW(
             NULL,
@@ -186,26 +239,121 @@ int main(int argc, char **argv)
         if (ans != IDYES) {
             return 0;
         }
-        target    = (int)MAGI_BCB_SLOT_A;
-        do_reboot = true;
+        interactive = true;
+        target      = (int)MAGI_BCB_SLOT_A;
+        do_reboot   = true;
+    } else if ((do_status && (target >= 0 || do_reboot)) || (!do_status && target < 0)) {
+        write_str("Usage: MagiBootSwitch.exe [--status | --android | --windows] [--reboot]\r\n");
+        return 2;
     }
 
-    disk = CreateFileW(
-        L"\\\\.\\PhysicalDrive0",
-        GENERIC_READ | ((target >= 0) ? GENERIC_WRITE : 0u),
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
-        NULL
-    );
-    if (disk == INVALID_HANDLE_VALUE) {
-        write_str("MagiBootSwitch: failed to open \\\\.\\PhysicalDrive0 (run as Administrator).\r\n");
-        return 1;
+    disk = INVALID_HANDLE_VALUE;
+    {
+        wchar_t drive_path[32];
+        wchar_t found_path[32];
+        uint32_t drive_idx;
+        bool any_opened = false;
+        bool any_access_denied = false;
+        bool found_misc = false;
+
+        memcpy(drive_path, L"\\\\.\\PhysicalDrive0", sizeof(L"\\\\.\\PhysicalDrive0"));
+        found_path[0] = L'\0';
+
+        for (drive_idx = 0u; drive_idx < 8u; ++drive_idx) {
+            HANDLE probe;
+            drive_path[17] = (wchar_t)(L'0' + drive_idx);
+            probe = CreateFileW(
+                drive_path,
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                NULL,
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                NULL
+            );
+            if (probe == INVALID_HANDLE_VALUE) {
+                if (GetLastError() == ERROR_ACCESS_DENIED) {
+                    any_access_denied = true;
+                }
+                continue;
+            }
+            any_opened = true;
+            if (find_misc_partition_lba(probe, &misc_lba)) {
+                memcpy(found_path, drive_path, sizeof(L"\\\\.\\PhysicalDrive0"));
+                found_misc = true;
+                if (target < 0) {
+                    disk = probe;
+                } else {
+                    CloseHandle(probe);
+                }
+                break;
+            }
+            CloseHandle(probe);
+        }
+
+        if (!found_misc) {
+            if (!any_opened) {
+                write_str("MagiBootSwitch: failed to open \\\\.\\PhysicalDrive0..7 (run as Administrator).\r\n");
+                if (interactive) {
+                    MessageBoxW(
+                        NULL,
+                        any_access_denied
+                            ? L"Brak uprawnien administratora do otwarcia dysku fizycznego.\n\n"
+                              L"Uruchom MagiBootSwitch.exe jako Administrator."
+                            : L"Nie mozna otworzyc zadnego dysku fizycznego (PhysicalDrive0..7).",
+                        L"Magi Dual-Boot Switcher",
+                        MB_OK | MB_ICONERROR
+                    );
+                }
+                return 1;
+            }
+            write_str("MagiBootSwitch: GPT partition 'misc' not found on PhysicalDrive0..7.\r\n");
+            if (interactive) {
+                MessageBoxW(
+                    NULL,
+                    L"Nie znaleziono partycji GPT 'misc' na dyskach fizycznych (PhysicalDrive0..7).",
+                    L"Magi Dual-Boot Switcher",
+                    MB_OK | MB_ICONERROR
+                );
+            }
+            return 2;
+        }
+
+        if (target >= 0) {
+            disk = CreateFileW(
+                found_path,
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                NULL,
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                NULL
+            );
+            if (disk == INVALID_HANDLE_VALUE) {
+                DWORD open_err = GetLastError();
+                write_str("MagiBootSwitch: failed to open target disk for write (run as Administrator).\r\n");
+                if (interactive) {
+                    MessageBoxW(
+                        NULL,
+                        (open_err == ERROR_ACCESS_DENIED)
+                            ? L"Brak uprawnien administratora do zapisu partycji 'misc'.\n\n"
+                              L"Uruchom MagiBootSwitch.exe jako Administrator."
+                            : L"Nie mozna otworzyc dysku z partycja 'misc' do zapisu.",
+                        L"Magi Dual-Boot Switcher",
+                        MB_OK | MB_ICONERROR
+                    );
+                }
+                return 1;
+            }
+        }
     }
 
-    if (!find_misc_partition_lba(disk, &misc_lba)) {
-        write_str("MagiBootSwitch: GPT partition 'misc' not found on PhysicalDrive0.\r\n");
+    if (misc_lba > (((uint64_t)INT64_MAX - MAGI_BCB_OFFSET_BYTES) / 512ULL)) {
+        write_str("MagiBootSwitch: misc partition LBA out of range.\r\n");
+        if (interactive) {
+            MessageBoxW(NULL, L"Nieprawidlowy offset partycji misc (LBA poza zakresem).",
+                        L"Magi Dual-Boot", MB_OK | MB_ICONERROR);
+        }
         CloseHandle(disk);
         return 2;
     }
@@ -214,6 +362,10 @@ int main(int argc, char **argv)
     if (!SetFilePointerEx(disk, pos, NULL, FILE_BEGIN) ||
         !ReadFile(disk, sec, sizeof(sec), &bytes, NULL) || bytes != sizeof(sec)) {
         write_str("MagiBootSwitch: failed to read misc BCB sector.\r\n");
+        if (interactive) {
+            MessageBoxW(NULL, L"Nie udalo sie odczytac sektora BCB z partycji misc.",
+                        L"Magi Dual-Boot", MB_OK | MB_ICONERROR);
+        }
         CloseHandle(disk);
         return 3;
     }
@@ -234,6 +386,10 @@ int main(int argc, char **argv)
 
     if (!magi_bcb_v1_switch_slot(&bcb, (uint8_t)target)) {
         write_str("MagiBootSwitch: invalid target slot.\r\n");
+        if (interactive) {
+            MessageBoxW(NULL, L"Nieprawidlowy docelowy slot rozruchowy.",
+                        L"Magi Dual-Boot", MB_OK | MB_ICONERROR);
+        }
         CloseHandle(disk);
         return 4;
     }
@@ -242,6 +398,10 @@ int main(int argc, char **argv)
     if (!SetFilePointerEx(disk, pos, NULL, FILE_BEGIN) ||
         !WriteFile(disk, sec, sizeof(sec), &bytes, NULL) || bytes != sizeof(sec)) {
         write_str("MagiBootSwitch: failed to write misc BCB sector.\r\n");
+        if (interactive) {
+            MessageBoxW(NULL, L"Nie udalo sie zapisac sektora BCB na partycji misc.",
+                        L"Magi Dual-Boot", MB_OK | MB_ICONERROR);
+        }
         CloseHandle(disk);
         return 5;
     }
@@ -258,6 +418,16 @@ int main(int argc, char **argv)
     if (do_reboot) {
         if (!trigger_reboot()) {
             write_str("MagiBootSwitch: slot switched; please reboot manually.\r\n");
+            if (interactive) {
+                MessageBoxW(
+                    NULL,
+                    L"Aktywny slot zostal przelaczony na Android 13, ale automatyczny restart nie powiodl sie.\n"
+                    L"Uruchom tablet ponownie recznie.",
+                    L"Magi Dual-Boot",
+                    MB_OK | MB_ICONWARNING
+                );
+            }
+            return 6;
         }
     }
     return 0;

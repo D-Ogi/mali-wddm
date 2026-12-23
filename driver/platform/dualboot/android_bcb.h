@@ -7,55 +7,42 @@
 #include <stdbool.h>
 
 /*
- * Standard AOSP bootloader_message_ab slot_suffix / bootloader_control layout
- * stored at byte offset 2048 (0x800, LBA +4) of the GPT "misc" partition.
+ * Rockchip / libavb_ab AvbABData layout stored at byte offset 2048 (0x800, LBA +4)
+ * of the GPT "misc" partition, verified directly from DOOGEE U10 stock u-boot.elf
+ * (avb_ab_data_verify_and_byteswap / avb_ab_data_init):
+ *   bytes 0..3:   magic = "\0AB0"
+ *   byte  4:      version_major = 1
+ *   byte  5:      version_minor = 0
+ *   bytes 6..7:   reserved1[2]
+ *   bytes 8..15:  slots[2] (each: priority, tries_remaining, successful_boot, reserved)
+ *   bytes 16..27: reserved2[12]
+ *   bytes 28..31: big-endian IEEE 802.3 CRC32 of bytes [0..27]
  */
 #define MAGI_BCB_OFFSET_BYTES     2048u
-#define MAGI_BCB_MAGIC            0x42414342u /* 'BCAB' little-endian */
-#define MAGI_BCB_VERSION          1u
-#define MAGI_BCB_MAX_SLOTS        4u
+#define MAGI_BCB_VERSION_MAJOR    1u
+#define MAGI_BCB_VERSION_MINOR    0u
+#define MAGI_BCB_MAX_SLOTS        2u
 #define MAGI_BCB_SLOT_A           0u /* Android */
 #define MAGI_BCB_SLOT_B           1u /* Magi EDK II UEFI / Windows 11 ARM64 */
 
 #define MAGI_SLOT_FLAG_SUCCESSFUL 0x01u
-#define MAGI_SLOT_FLAG_CORRUPTED  0x02u
 
 #pragma pack(push, 1)
 typedef struct magi_slot_metadata {
     uint8_t priority;        /* 0..15, higher wins */
     uint8_t tries_remaining; /* 0..7 */
-    uint8_t flags;           /* bit0: successful_boot, bit1: verity_corrupted */
+    uint8_t successful_boot; /* 0 or 1 */
     uint8_t reserved;
 } magi_slot_metadata_t;
 
-typedef struct magi_bootloader_control {
-    char                 slot_suffix[4];           /* "_a\0\0" or "_b\0\0" */
-    uint32_t             magic;                    /* 0x42414342 */
-    uint8_t              version;                  /* 1 */
-    uint8_t              nb_slot;                  /* 2 */
-    uint16_t             recovery_tries_remaining; /* 0 */
-    uint32_t             merge_status;             /* 0 */
-    magi_slot_metadata_t slot_info[MAGI_BCB_MAX_SLOTS];
-    uint8_t              reserved1[8];
-    uint32_t             crc32_le;                 /* CRC32 of bytes [0..39] */
-} magi_bootloader_control_t;
-#pragma pack(pop)
-
-/*
- * AOSP bootloader_control is 32 bytes in v1 (slot_suffix[4] + magic(4) + ver(1) +
- * nb_slot(1) + recovery_tries(2) + slot_info[4](16) = 28 bytes, + crc32_le(4) = 32 bytes)
- * OR 44 bytes with merge_status/reserved1 in newer AOSP.
- * Rockchip U-Boot uses the classic 32-byte AOSP v1 struct (BOOT_CTRL_MAGIC=0x42414342).
- */
-#pragma pack(push, 1)
 typedef struct magi_bcb_v1 {
-    char                 slot_suffix[4];           /* 0..3:   "_a\0\0" or "_b\0\0" */
-    uint32_t             magic;                    /* 4..7:   0x42414342 */
-    uint8_t              version;                  /* 8:      1 */
-    uint8_t              nb_slot;                  /* 9:      2 */
-    uint16_t             recovery_tries_remaining; /* 10..11: 0 */
-    magi_slot_metadata_t slot_info[MAGI_BCB_MAX_SLOTS]; /* 12..27: 16 bytes */
-    uint32_t             crc32_le;                 /* 28..31: IEEE CRC32 of [0..27] */
+    uint8_t              magic[4];                     /* 0..3:   "\0AB0" */
+    uint8_t              version_major;                /* 4:      1 */
+    uint8_t              version_minor;                /* 5:      0 */
+    uint8_t              reserved1[2];                 /* 6..7:   0 */
+    magi_slot_metadata_t slot_info[MAGI_BCB_MAX_SLOTS];/* 8..15:  2 x 4 bytes */
+    uint8_t              reserved2[12];                /* 16..27: 0 */
+    uint8_t              crc32_be[4];                  /* 28..31: big-endian IEEE CRC32 of [0..27] */
 } magi_bcb_v1_t;
 #pragma pack(pop)
 

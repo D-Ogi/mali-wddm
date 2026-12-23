@@ -42,8 +42,27 @@ void *memset(void *dst, int val, size_t n) {
     while (n--) *p++ = (unsigned char)val;
     return dst;
 }
-void mainCRTStartup(void) { ExitProcess((UINT)main()); }
+void mainCRTStartup(void);
+static void (*volatile g_magi_reloc_anchor)(void) = mainCRTStartup;
+void mainCRTStartup(void) {
+    if (!g_magi_reloc_anchor) ExitProcess(1u);
+    ExitProcess((UINT)main());
+}
 "@ | Set-Content -Encoding ASCII -Path $crtSrc
+
+$exeOut = Join-Path $OutDir "magi_gpu_diag.exe"
+$mingwGcc = "P:\BC-250\toolchain\llvm-mingw-20261020-ucrt-x86_64\bin\aarch64-w64-mingw32-gcc.exe"
+if (Test-Path $mingwGcc) {
+    Write-Host "==> Compiling & linking magi_gpu_diag.exe (ARM64 llvm-mingw UCRT)"
+    & $mingwGcc -O2 -Wall -Wextra -Werror `
+        "-I$(Join-Path $RepoRoot 'driver\contract')" `
+        (Join-Path $PSScriptRoot "magi_gpu_diag.c") `
+        -o $exeOut -lkernel32 -ladvapi32
+    if ($LASTEXITCODE -ne 0) { throw "llvm-mingw build failed: magi_gpu_diag.exe" }
+    $hash = (Get-FileHash -Algorithm SHA256 -Path $exeOut).Hash
+    Write-Host "OK: $exeOut (SHA256=$hash)"
+    exit 0
+}
 
 Write-Host "==> Compiling magi_gpu_diag.exe (ARM64 WDDM GPU Diagnostics)"
 $obj1 = Join-Path $OutDir "magi_gpu_diag.obj"

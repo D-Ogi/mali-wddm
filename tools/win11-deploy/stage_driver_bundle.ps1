@@ -32,8 +32,11 @@ $inf2Cat = Get-ChildItem -Path (Join-Path $WorkspaceRoot "toolchain"), "P:\BC-25
 if (-not $signTool) {
     throw "signtool.exe (x64) not found in toolchain or Windows Kits"
 }
+if (-not $inf2Cat) {
+    throw "Inf2Cat.exe not found in toolchain or Windows Kits"
+}
 Write-Host "==> Using signtool: $signTool"
-if ($inf2Cat) { Write-Host "==> Using Inf2Cat:  $inf2Cat" }
+Write-Host "==> Using Inf2Cat:  $inf2Cat"
 
 # Create or reuse local test-signing code-signing certificate in P:\Magi\scratch (NEVER tracked in git!)
 $pfxPath = Join-Path $ScratchDir "MagiTestSign.pfx"
@@ -48,7 +51,8 @@ if (-not (Test-Path $pfxPath) -or -not (Test-Path $cerPath)) {
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
         -HashAlgorithm SHA256 `
-        -NotAfter (Get-Date).AddYears(5) `
+        -NotBefore (Get-Date "2000-01-01") `
+        -NotAfter (Get-Date "2040-01-01") `
         -CertStoreLocation "Cert:\CurrentUser\My"
     Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxPass | Out-Null
     Export-Certificate -Cert $cert -FilePath $cerPath | Out-Null
@@ -67,43 +71,87 @@ New-Item -ItemType Directory -Force -Path `
 # 1. Boot-start eMMC storage driver
 Copy-Item "$BuildRoot\storage-arm64\package\*" "$drvOut\rk3562emmc\" -Force
 
-# 2. Full WDDM GPU driver + UMD + Vulkan ICD
+# 2. Full WDDM GPU driver + UMD + Vulkan ICDs (Magi stub + Mesa PanVK Bifrost v7)
 Copy-Item "$BuildRoot\kmd-arm64-release\package\*" "$drvOut\magikmd\" -Force
 Copy-Item "$BuildRoot\umd-arm64\magiumd.dll" "$drvOut\magikmd\" -Force
-Copy-Item "$BuildRoot\icd-arm64\magi_vk_icd.dll" "$drvOut\magikmd\" -Force
-Copy-Item "$BuildRoot\icd-arm64\magi_vk_icd.json" "$drvOut\magikmd\" -Force
 Copy-Item "$BuildRoot\umd-arm64\magiumd.dll" "$sys32\" -Force
 Copy-Item "$BuildRoot\icd-arm64\magi_vk_icd.dll" "$sys32\" -Force
 Copy-Item "$BuildRoot\icd-arm64\magi_vk_icd.json" "$sys32\" -Force
+
+$panvkDll = Join-Path $BuildRoot "panvk-arm64\src\panfrost\vulkan\vulkan_panfrost.dll"
+if (Test-Path $panvkDll) {
+    Copy-Item $panvkDll "$sys32\vulkan_panfrost.dll" -Force
+    $panvkIcdJson = @'
+{
+    "file_format_version": "1.0.1",
+    "ICD": {
+        "library_path": "C:\\Windows\\System32\\vulkan_panfrost.dll",
+        "api_version": "1.3.363",
+        "library_arch": "64"
+    }
+}
+'@
+    [System.IO.File]::WriteAllText("$sys32\panfrost_icd.aarch64.json", $panvkIcdJson, (New-Object System.Text.UTF8Encoding($false)))
+}
+$panvkSmoke = Join-Path $BuildRoot "panvk-arm64\magi_vk_smoke.exe"
+if (Test-Path $panvkSmoke) {
+    Copy-Item $panvkSmoke "$sys32\magi_vk_smoke.exe" -Force
+}
 
 # 3. Touch, Wi-Fi, Bluetooth drivers
 Copy-Item "$BuildRoot\touch-arm64\package\*" "$drvOut\magitouch\" -Force
 Copy-Item "$BuildRoot\wifi-arm64\package\*"  "$drvOut\magiwifi\" -Force
 Copy-Item "$BuildRoot\bt-arm64\package\*"    "$drvOut\magibt\" -Force
 
-# 4. Dual-boot switcher, GPU diagnostics CLI, test-signing cert, and offline Unattend.xml
+# 4. Dual-boot switcher, GPU diagnostics CLI, test-signing cert, offline Unattend.xml, and local vendor firmware blobs
 Copy-Item "$BuildRoot\dualboot-arm64\MagiBootSwitch.exe" "$sys32\" -Force
 if (Test-Path "$BuildRoot\gpu-diag-arm64\magi_gpu_diag.exe") {
     Copy-Item "$BuildRoot\gpu-diag-arm64\magi_gpu_diag.exe" "$sys32\" -Force
 }
+if (Test-Path "$BuildRoot\usb-bridge-arm64\magi_usb_bridge.exe") {
+    Copy-Item "$BuildRoot\usb-bridge-arm64\magi_usb_bridge.exe" "$sys32\" -Force
+}
+$usbReg = Join-Path $RepoRoot "tools\usb-bridge\magi_usbfn.reg"
+if (Test-Path $usbReg) {
+    Copy-Item $usbReg "$sys32\magi_usbfn.reg" -Force
+}
 Copy-Item $cerPath "$sys32\MagiTestSign.cer" -Force
 Copy-Item (Join-Path $PSScriptRoot "Unattend.xml") "$panth\Unattend.xml" -Force
 
-# Generate .cat catalogs via WDK Inf2Cat.exe (also validates INF syntax & ARM64 sections!)
-if ($inf2Cat) {
-    foreach ($pkg in @("rk3562emmc", "magikmd", "magitouch", "magiwifi", "magibt")) {
-        $pkgPath = Join-Path $drvOut $pkg
-        Write-Host "==> Running Inf2Cat on $pkg..."
+$liveFwDir = Join-Path $WorkspaceRoot "images\u10-vendor-dump\live-fw"
+if (Test-Path $liveFwDir) {
+    $fwOut = Join-Path $OutDir "MagiFw"
+    New-Item -ItemType Directory -Force -Path $fwOut | Out-Null
+    Copy-Item "$liveFwDir\*" "$fwOut\" -Force
+}
+
+# 1. Authenticode SHA-256 embedded-sign all staged .sys, .dll, and .exe binaries FIRST
+# (WDK rule: sign payload binaries before Inf2Cat so catalog hashes cover final signed images).
+$binTargets = Get-ChildItem -Path $OutDir -Recurse -Include "*.sys","*.dll","*.exe"
+Write-Host "==> Authenticode SHA-256 embedded-signing $($binTargets.Count) ARM64 binaries..."
+foreach ($f in $binTargets) {
+    & $signTool sign /fd SHA256 /f $pfxPath /p "MagiLocalTestSignOnly" /ph $f.FullName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed on $($f.FullName)" }
+}
+
+# 2. Generate .cat catalogs via WDK Inf2Cat.exe over the embedded-signed driver packages
+foreach ($pkg in @("rk3562emmc", "magikmd", "magitouch", "magiwifi", "magibt")) {
+    $pkgPath = Join-Path $drvOut $pkg
+    Write-Host "==> Running Inf2Cat on $pkg..."
+    $osArg = "/os:10_VB_ARM64,10_GE_ARM64"
+    & $inf2Cat "/driver:$pkgPath" $osArg "/uselocaltime"
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "    Inf2Cat rejected 10_GE_ARM64; retrying with /os:10_VB_ARM64..."
         & $inf2Cat "/driver:$pkgPath" "/os:10_VB_ARM64" "/uselocaltime"
         if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed on $pkg" }
     }
 }
 
-# Authenticode SHA-256 sign all staged .sys, .dll, .exe, and .cat binaries for ARM64 testsigning boot
-$signTargets = Get-ChildItem -Path $OutDir -Recurse -Include "*.sys","*.dll","*.exe","*.cat"
-Write-Host "==> Authenticode SHA-256 test-signing $($signTargets.Count) ARM64 binaries & catalogs..."
-foreach ($f in $signTargets) {
-    & $signTool sign /fd SHA256 /f $pfxPath /p "MagiLocalTestSignOnly" /ph $f.FullName | Out-Null
+# 3. Authenticode SHA-256 sign all generated .cat catalogs LAST
+$catTargets = Get-ChildItem -Path $OutDir -Recurse -Include "*.cat"
+Write-Host "==> Authenticode SHA-256 signing $($catTargets.Count) catalog files..."
+foreach ($f in $catTargets) {
+    & $signTool sign /fd SHA256 /f $pfxPath /p "MagiLocalTestSignOnly" $f.FullName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "signtool failed on $($f.FullName)" }
 }
 
