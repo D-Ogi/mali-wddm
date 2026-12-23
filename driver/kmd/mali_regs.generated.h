@@ -21,6 +21,11 @@
 #define MALI_REG_GPU_FAULTSTATUS          0x003cu /* RO GPU */
 #define MALI_REG_GPU_FAULTADDRESS_LO      0x0040u /* RO GPU */
 #define MALI_REG_GPU_FAULTADDRESS_HI      0x0044u /* RO GPU */
+#define MALI_REG_THREAD_FEATURES          0x00acu /* RO GPU */
+#define MALI_REG_TEXTURE_FEATURES_0       0x00b0u /* RO GPU */
+#define MALI_REG_TEXTURE_FEATURES_1       0x00b4u /* RO GPU */
+#define MALI_REG_TEXTURE_FEATURES_2       0x00b8u /* RO GPU */
+#define MALI_REG_TEXTURE_FEATURES_3       0x00bcu /* RO GPU */
 #define MALI_REG_SHADER_PRESENT_LO        0x0100u /* RO GPU */
 #define MALI_REG_SHADER_PRESENT_HI        0x0104u /* RO GPU */
 #define MALI_REG_TILER_PRESENT_LO         0x0110u /* RO GPU */

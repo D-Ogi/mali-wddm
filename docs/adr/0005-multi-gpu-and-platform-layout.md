@@ -12,9 +12,12 @@ Unlike desktop PCIe GPUs where storage, input, networking, and Bluetooth already
 or USB drivers, ARM64 tablets and SBCs also need dedicated Windows kernel drivers for soldered
 eMMC, I2C touchscreens, SDIO Wi-Fi, Bluetooth HCI, and A/B dual-boot management.
 
-At the same time, Nagi (`amdgpu-wddm`) is actively adopting a multi-GPU kernel architecture
-(ADR 0021 and multi-GPU Draft 1): strict separation of shared WDDM core, per-IP silicon tables,
-fail-closed positive board providers, and per-PDO adapter ownership with zero global singletons.
+At the same time, Nagi (`amdgpu-wddm`) has accepted a multi-GPU kernel architecture
+(ADR 0021 and ADR 0022, commit `31f857b3e`): one kernel driver binary with six clean owners
+below the Windows boundary (Order, Graphics core, Address space, Queue, Display, Inventory),
+plain-C library edges with prefixed symbols and per-adapter host callbacks, fail-closed
+3-step admission (identity/resources, read-only inventory, block match before first write),
+and per-PDO adapter ownership with zero global singletons.
 
 ## Decision
 

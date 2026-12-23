@@ -9,10 +9,14 @@
 #include "magikmd.h"
 #include "mali_scmi_proto.h"
 
-/* RK3562 PMU power-domain offsets (0xFF258000, verified from rk3562_pmu_info). */
+/* RK3562 PMU power-domain & NIU bus-idle offsets (0xFF258000, verified from rk3562_pmu_info). */
+#define RK3562_PMU_BUS_IDLE_REQ     0x0110u
+#define RK3562_PMU_BUS_IDLE_ACK     0x0120u
+#define RK3562_PMU_BUS_IDLE_ST      0x0128u
 #define RK3562_PMU_PWR_GATE_SFTCON  0x0210u
 #define RK3562_PMU_PWR_DWN_ST       0x0230u
 #define RK3562_PD_GPU_BIT           (1u << 0)
+#define RK3562_PD_GPU_IDLE_BIT      (1u << 1)
 
 /* Mali GPU_COMMAND opcodes (Arm Mali Bifrost Architecture). */
 #define MALI_GPU_CMD_SOFT_RESET     0x01u
@@ -28,25 +32,30 @@
 
 static __inline ULONG PowerReadMali32(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Offset)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || (SIZE_T)(Offset + 4u) > Ctx->MaliMmioBytes) {
+    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || ((SIZE_T)Offset + 4u) > Ctx->MaliMmioBytes) {
         return 0u;
     }
-    Ctx->MmIoReadCount++;
+    InterlockedIncrement64((volatile LONG64 *)&Ctx->MmIoReadCount);
     return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->MaliMmioVa + Offset));
 }
 
 static __inline VOID PowerWriteMali32(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Offset, _In_ ULONG Val)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || (SIZE_T)(Offset + 4u) > Ctx->MaliMmioBytes) {
+    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || ((SIZE_T)Offset + 4u) > Ctx->MaliMmioBytes) {
         return;
     }
     WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->MaliMmioVa + Offset), Val);
 }
 
-static BOOLEAN MagiPowerOnRk3562PmuGpuDomain(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+/* Mali coherency protocol values (Arm Mali Bifrost Architecture). */
+#define MALI_COHERENCY_ACE_LITE     0u
+#define MALI_COHERENCY_NONE         31u
+
+BOOLEAN MagiPowerOnRk3562PmuGpuDomain(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
     ULONG i;
     ULONG st;
+    BOOLEAN powered = FALSE;
 
     if (!Ctx || !Ctx->PmuMmioVa || Ctx->PmuMmioBytes < 0x300u) {
         return TRUE; /* Non-RK3562 / QEMU board: PMU managed externally. */
@@ -54,24 +63,47 @@ static BOOLEAN MagiPowerOnRk3562PmuGpuDomain(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 
     st = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_PWR_DWN_ST));
     if ((st & RK3562_PD_GPU_BIT) == 0u) {
-        return TRUE; /* Already powered on. */
-    }
+        powered = TRUE;
+    } else {
+        /* Write-masked clear of PD_GPU power-down bit (upper 16 bits = write mask). */
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_PWR_GATE_SFTCON),
+            (RK3562_PD_GPU_BIT << 16));
 
-    /* Write-masked clear of PD_GPU power-down bit (upper 16 bits = write mask). */
-    WRITE_REGISTER_ULONG(
-        (volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_PWR_GATE_SFTCON),
-        (RK3562_PD_GPU_BIT << 16));
-
-    for (i = 0u; i < 10000u; i++) {
-        st = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_PWR_DWN_ST));
-        if ((st & RK3562_PD_GPU_BIT) == 0u) {
-            KeStallExecutionProcessor(50u);
-            return TRUE;
+        for (i = 0u; i < 10000u; i++) {
+            st = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_PWR_DWN_ST));
+            if ((st & RK3562_PD_GPU_BIT) == 0u) {
+                KeStallExecutionProcessor(50u);
+                powered = TRUE;
+                break;
+            }
+            KeStallExecutionProcessor(10u);
         }
-        KeStallExecutionProcessor(10u);
+    }
+    if (!powered) {
+        return FALSE;
     }
 
-    return FALSE;
+    /* Release PD_GPU NIU bus-idle isolation if asserted (prevents AXI hang on GPU_ID read). */
+    st = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_BUS_IDLE_ST));
+    if ((st & RK3562_PD_GPU_IDLE_BIT) != 0u) {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_BUS_IDLE_REQ),
+            (RK3562_PD_GPU_IDLE_BIT << 16));
+
+        for (i = 0u; i < 10000u; i++) {
+            ULONG ack = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_BUS_IDLE_ACK));
+            ULONG ist = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->PmuMmioVa + RK3562_PMU_BUS_IDLE_ST));
+            if ((ack & RK3562_PD_GPU_IDLE_BIT) == 0u && (ist & RK3562_PD_GPU_IDLE_BIT) == 0u) {
+                KeStallExecutionProcessor(50u);
+                return TRUE;
+            }
+            KeStallExecutionProcessor(10u);
+        }
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 BOOLEAN MagiPowerUpMaliCores(_Inout_ PMAGI_ADAPTER_CTX Ctx)
@@ -123,57 +155,103 @@ BOOLEAN MagiPowerUpMaliCores(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         }
         KeStallExecutionProcessor(5u);
     }
-
-    /* 3. Enable coherency if advertised and unmask GPU fault + reset IRQs. */
-    if ((Ctx->Caps.coherency_features & 1u) != 0u) {
-        PowerWriteMali32(Ctx, MALI_REG_COHERENCY_ENABLE, 0u); /* ACE_LITE if coherent */
+    if (i >= 20000u) {
+        Ctx->GpuPowered = FALSE;
+        return FALSE;
     }
+
+    /* 3. Set COHERENCY_NONE (31) on non-coherent RK3562 (_CCA=0) and unmask GPU IRQs (only at <= DISPATCH_LEVEL). */
+    PowerWriteMali32(Ctx, MALI_REG_COHERENCY_ENABLE, MALI_COHERENCY_NONE);
     PowerWriteMali32(Ctx, MALI_REG_GPU_IRQ_CLEAR, 0xFFFFFFFFu);
-    PowerWriteMali32(Ctx, MALI_REG_GPU_IRQ_MASK, MALI_GPU_IRQ_FAULT | MALI_GPU_IRQ_RESET_DONE);
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        PowerWriteMali32(Ctx, MALI_REG_GPU_IRQ_MASK, MALI_GPU_IRQ_FAULT | MALI_GPU_IRQ_RESET_DONE);
+    }
 
     Ctx->GpuPowered = TRUE;
 
     /*
-     * Optional SCMI GPU DVFS boost (strictly gated by Nagi ADR-0021 board envelope):
-     * queries current clk_mali rate via ATF BL31 SCMI mailbox (0x0010F000 / smc 0x82000010)
-     * and requests 800 MHz within the admitted 300..900 MHz envelope.
+     * Optional SCMI GPU DVFS boost (strictly gated by Nagi ADR-0021 board envelope & < DISPATCH_LEVEL):
+     * Cap default SCMI rate to 600 MHz (valid at 825 mV boot rail across all RK3562 bins including J-bin
+     * per stock /gpu-opp-table, without requiring I2C0 RK817 mali-supply voltage boost).
      */
-    if (Ctx->BoardEnv.scmi_dvfs_allowed && Ctx->BoardEnv.max_gpu_khz >= 800000u) {
+    if (KeGetCurrentIrql() < DISPATCH_LEVEL &&
+        Ctx->BoardEnv.scmi_dvfs_allowed && Ctx->BoardEnv.max_gpu_khz >= 600000u) {
         PHYSICAL_ADDRESS shmPhys;
-        volatile magi_scmi_shmem_t *shmVa;
+        volatile ULONG *shmWords;
+        ExAcquireFastMutex(&Ctx->MmuLock);
         shmPhys.QuadPart = (LONGLONG)MAGI_SCMI_RK3562_SHMEM_PHYS;
-        shmVa = (volatile magi_scmi_shmem_t *)MmMapIoSpaceEx(
+        shmWords = (volatile ULONG *)MmMapIoSpaceEx(
             shmPhys, MAGI_SCMI_RK3562_SHMEM_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-        if (shmVa) {
-            if ((shmVa->channel_status & MAGI_SCMI_CH_STATUS_FREE) != 0u) {
+        if (shmWords) {
+            ULONG chSt = READ_REGISTER_ULONG(&shmWords[1]);
+            if ((chSt & MAGI_SCMI_CH_STATUS_FREE) != 0u) {
                 magi_scmi_shmem_t pkt;
                 if (magi_scmi_build_clock_rate_set(
                         &pkt,
                         Ctx->BoardEnv.scmi_clk_id,
-                        800000000ULL,
+                        600000000ULL,
                         (uint64_t)Ctx->BoardEnv.min_gpu_khz * 1000ULL,
                         (uint64_t)Ctx->BoardEnv.max_gpu_khz * 1000ULL,
                         1u)) {
-                    RtlCopyMemory((PVOID)shmVa, &pkt, sizeof(pkt));
+                    /* Write flags, length, msg_header, payload[0..3] before clearing channel_status. */
+                    WRITE_REGISTER_ULONG(&shmWords[4], pkt.flags);
+                    WRITE_REGISTER_ULONG(&shmWords[5], pkt.length);
+                    WRITE_REGISTER_ULONG(&shmWords[6], pkt.msg_header);
+                    WRITE_REGISTER_ULONG(&shmWords[7], pkt.payload[0]);
+                    WRITE_REGISTER_ULONG(&shmWords[8], pkt.payload[1]);
+                    WRITE_REGISTER_ULONG(&shmWords[9], pkt.payload[2]);
+                    WRITE_REGISTER_ULONG(&shmWords[10], pkt.payload[3]);
+                    KeMemoryBarrier();
+                    WRITE_REGISTER_ULONG(&shmWords[1], 0u); /* Clear FREE bit last */
                     KeMemoryBarrier();
                     {
                         register ULONGLONG x0 __asm__("x0") = (ULONGLONG)MAGI_SCMI_RK3562_SMC_ID;
                         register ULONGLONG x1 __asm__("x1") = 0ULL;
                         register ULONGLONG x2 __asm__("x2") = 0ULL;
                         register ULONGLONG x3 __asm__("x3") = 0ULL;
-                        __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory");
-                        if (x0 == 0ULL && (shmVa->channel_status & MAGI_SCMI_CH_STATUS_FREE) != 0u &&
-                            (shmVa->channel_status & MAGI_SCMI_CH_STATUS_ERROR) == 0u &&
-                            shmVa->payload[0] == 0u) {
+                        __asm__ volatile(
+                            "smc #0"
+                            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                            :
+                            : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+                              "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+                        KeMemoryBarrier();
+                        chSt = READ_REGISTER_ULONG(&shmWords[1]);
+                        if (x0 == 0ULL &&
+                            (chSt & MAGI_SCMI_CH_STATUS_FREE) != 0u &&
+                            (chSt & MAGI_SCMI_CH_STATUS_ERROR) == 0u &&
+                            READ_REGISTER_ULONG(&shmWords[7]) == 0u) {
                             Ctx->Caps.flags |= MAGI_CAP_FLAG_SCMI_DVFS;
                         }
                     }
                 }
             }
-            MmUnmapIoSpace((PVOID)shmVa, MAGI_SCMI_RK3562_SHMEM_SIZE);
+            MmUnmapIoSpace((PVOID)shmWords, MAGI_SCMI_RK3562_SHMEM_SIZE);
         }
+        ExReleaseFastMutex(&Ctx->MmuLock);
     }
 
+    return TRUE;
+}
+
+BOOLEAN MagiGpuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
+    ULONG status;
+
+    if (!Ctx || !Ctx->MaliMmioVa || !Ctx->GpuPowered) {
+        return FALSE;
+    }
+
+    status = PowerReadMali32(Ctx, MALI_REG_GPU_IRQ_STATUS);
+    if (status == 0u) {
+        return FALSE;
+    }
+
+    PowerWriteMali32(Ctx, MALI_REG_GPU_IRQ_CLEAR, status);
+    if ((status & MALI_GPU_IRQ_FAULT) != 0u) {
+        Ctx->GpuFaultCount++;
+        Ctx->LastGpuFaultStatus = PowerReadMali32(Ctx, MALI_REG_GPU_FAULTSTATUS);
+    }
     return TRUE;
 }
 

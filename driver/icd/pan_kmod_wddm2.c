@@ -18,6 +18,16 @@ typedef struct magi_wddm2_esc_wait {
     magi_escape_header_t  hdr;
     magi_fence_wait_req_t req;
 } magi_wddm2_esc_wait_t;
+
+typedef struct magi_wddm2_esc_bo_map {
+    magi_escape_header_t hdr;
+    magi_bo_map_req_t    req;
+} magi_wddm2_esc_bo_map_t;
+
+typedef struct magi_wddm2_esc_bo_unmap {
+    magi_escape_header_t hdr;
+    magi_bo_unmap_req_t  req;
+} magi_wddm2_esc_bo_unmap_t;
 #pragma pack(pop)
 
 bool magi_wddm2_dev_init(magi_wddm2_dev_t *dev, const magi_wddm2_transport_t *transport)
@@ -37,7 +47,8 @@ bool magi_wddm2_dev_init(magi_wddm2_dev_t *dev, const magi_wddm2_transport_t *tr
     pkt.hdr.opcode        = MAGI_ESC_OP_QUERY_IDENTITY;
     pkt.hdr.payload_bytes = sizeof(pkt.caps);
 
-    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0) {
+    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0 ||
+        pkt.hdr.status != 0) {
         return false;
     }
     /* Fail closed on non-Magi adapters (Nagi BD-611 coexistence invariant). */
@@ -45,17 +56,30 @@ bool magi_wddm2_dev_init(magi_wddm2_dev_t *dev, const magi_wddm2_transport_t *tr
         return false;
     }
 
-    dev->caps           = pkt.caps;
-    dev->next_gpu_va    = 0x00100000ULL; /* Start user GPU VA arena at 1 MiB */
-    dev->next_bo_handle = 1u;
-    dev->initialized    = true;
+    dev->caps                = pkt.caps;
+    dev->texture_features[0] = pkt.caps.reserved[0];
+    dev->texture_features[1] = pkt.caps.reserved[1];
+    dev->texture_features[2] = pkt.caps.reserved[2];
+    dev->texture_features[3] = pkt.caps.reserved[3];
+    dev->thread_features     = pkt.caps.reserved[4];
+    dev->next_gpu_va         = 0x00100000ULL; /* Software fallback VA arena if KMD BO_MAP absent */
+    dev->next_bo_handle      = 1u;
+    dev->initialized         = true;
     return true;
 }
 
 void magi_wddm2_dev_destroy(magi_wddm2_dev_t *dev)
 {
+    uint32_t i;
     if (!dev) {
         return;
+    }
+    if (dev->initialized) {
+        for (i = 0u; i < MAGI_WDDM2_MAX_BOS; ++i) {
+            if (dev->bos[i].in_use) {
+                (void)magi_wddm2_bo_release(dev, dev->bos[i].handle);
+            }
+        }
     }
     memset(dev, 0, sizeof(*dev));
 }
@@ -70,20 +94,46 @@ bool magi_wddm2_bo_register(
     uint32_t i;
     uint32_t aligned;
 
-    if (!dev || !dev->initialized || size == 0u || !out_bo) {
+    if (!dev || !dev->initialized || size == 0u || size > 0xFFFFF000u || !out_bo) {
+        return false;
+    }
+    if (cpu_va == NULL || (((uintptr_t)cpu_va) & 4095u) != 0u) {
         return false;
     }
 
     aligned = (size + 4095u) & ~4095u;
     for (i = 0u; i < MAGI_WDDM2_MAX_BOS; ++i) {
         if (!dev->bos[i].in_use) {
-            dev->bos[i].handle = dev->next_bo_handle++;
-            dev->bos[i].size   = aligned;
-            dev->bos[i].gpu_va = dev->next_gpu_va;
-            dev->bos[i].cpu_va = cpu_va;
-            dev->bos[i].flags  = flags;
-            dev->bos[i].in_use = true;
-            dev->next_gpu_va  += (uint64_t)aligned + 4096ULL; /* 4 KB guard page */
+            magi_wddm2_esc_bo_map_t pkt;
+            memset(&pkt, 0, sizeof(pkt));
+            pkt.hdr.magic         = MAGI_ESCAPE_MAGIC;
+            pkt.hdr.version       = MAGI_ESCAPE_VERSION;
+            pkt.hdr.opcode        = MAGI_ESC_OP_BO_MAP;
+            pkt.hdr.payload_bytes = sizeof(pkt.req);
+            pkt.req.user_va       = (uint64_t)(uintptr_t)cpu_va;
+            pkt.req.size_bytes    = (uint64_t)aligned;
+            pkt.req.flags         = flags;
+
+            /* Fail closed: never invent an unmapped synthetic GPU VA when KMD BO_MAP fails. */
+            if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0 ||
+                pkt.hdr.status != 0 ||
+                pkt.req.out_handle == 0u ||
+                pkt.req.out_gpu_va == 0ULL) {
+                return false;
+            }
+
+            uint32_t next_h = dev->next_bo_handle++;
+            if (next_h == 0u) {
+                next_h = dev->next_bo_handle++;
+            }
+            dev->bos[i].handle     = next_h;
+            dev->bos[i].kmd_handle = pkt.req.out_handle;
+            dev->bos[i].size       = aligned;
+            dev->bos[i].gpu_va     = pkt.req.out_gpu_va;
+            dev->bos[i].cpu_va     = cpu_va;
+            dev->bos[i].flags      = flags;
+            dev->bos[i].in_use     = true;
+            dev->bos[i].kmd_mapped = true;
             *out_bo = &dev->bos[i];
             return true;
         }
@@ -101,6 +151,16 @@ bool magi_wddm2_bo_release(magi_wddm2_dev_t *dev, uint32_t handle)
 
     for (i = 0u; i < MAGI_WDDM2_MAX_BOS; ++i) {
         if (dev->bos[i].in_use && dev->bos[i].handle == handle) {
+            if (dev->bos[i].kmd_mapped && dev->bos[i].kmd_handle != 0u) {
+                magi_wddm2_esc_bo_unmap_t pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.hdr.magic         = MAGI_ESCAPE_MAGIC;
+                pkt.hdr.version       = MAGI_ESCAPE_VERSION;
+                pkt.hdr.opcode        = MAGI_ESC_OP_BO_UNMAP;
+                pkt.hdr.payload_bytes = sizeof(pkt.req);
+                pkt.req.handle        = dev->bos[i].kmd_handle;
+                (void)dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt));
+            }
             memset(&dev->bos[i], 0, sizeof(dev->bos[i]));
             return true;
         }
@@ -129,7 +189,8 @@ bool magi_wddm2_submit_jm(
     pkt.req.as_id         = 0u;
     pkt.req.jc_gpu_va     = jc_gpu_va;
 
-    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0) {
+    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0 ||
+        pkt.hdr.status != 0) {
         return false;
     }
     if (out_fence_id) {
@@ -159,8 +220,9 @@ bool magi_wddm2_wait_fence(
     pkt.req.target_fence  = target_fence;
     pkt.req.timeout_ms    = timeout_ms;
 
-    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0) {
+    if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0 ||
+        pkt.hdr.status != 0) {
         return false;
     }
-    return pkt.req.completed_fence >= target_fence;
+    return ((int32_t)(pkt.req.completed_fence - target_fence)) >= 0;
 }

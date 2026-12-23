@@ -9,12 +9,8 @@
 
 #include "magikmd.h"
 
-/* RK3562 VOP2 global register latch (REG_CFG_DONE) and VP0 VSync interrupt block. */
+/* RK3562 VOP2 global register latch (REG_CFG_DONE); VP0 IRQ offsets live in magikmd.h (0x00A0..0x00A8). */
 #define RK3562_VOP2_REG_CFG_DONE       0x0000u
-#define RK3562_VOP2_VP0_INTR_EN        0x0040u
-#define RK3562_VOP2_VP0_INTR_CLEAR     0x0044u
-#define RK3562_VOP2_VP0_INTR_STATUS    0x0048u
-#define RK3562_VOP2_VP0_FS_INTR_BIT    (1u << 0)
 
 VOID MagiVopProbeLiveWindow(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
@@ -82,29 +78,34 @@ VOID MagiVopSetVSyncEnable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ BOOLEAN Enable)
 BOOLEAN MagiVopHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
     ULONG st;
+    ULONG mask;
 
-    if (!Ctx || !Ctx->VopMmioVa || Ctx->VopMmioBytes < 0x100u || !Ctx->VopHwFlipActive) {
+    if (!Ctx || !Ctx->BoardEnv.vop_flip_allowed || !Ctx->VopMmioVa || Ctx->VopMmioBytes < 0x100u) {
         return FALSE;
     }
 
-    st = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->VopMmioVa + RK3562_VOP2_VP0_INTR_STATUS));
-    if ((st & RK3562_VOP2_VP0_FS_INTR_BIT) == 0u) {
+    st   = READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->VopMmioVa + RK3562_VOP2_VP0_INTR_STATUS));
+    mask = st & 0xFFFFu;
+    if (mask == 0u) {
         return FALSE;
     }
 
+    /* Acknowledge ALL asserted VP0 interrupt bits so level-triggered GSIV 167 never storms. */
     WRITE_REGISTER_ULONG(
         (volatile ULONG *)((volatile UCHAR *)Ctx->VopMmioVa + RK3562_VOP2_VP0_INTR_CLEAR),
-        (RK3562_VOP2_VP0_FS_INTR_BIT << 16) | RK3562_VOP2_VP0_FS_INTR_BIT);
-    Ctx->VSyncCount++;
+        (mask << 16) | mask);
 
-    if (Ctx->FullWddmActive && Ctx->VSyncEnabled && Ctx->Dxgk.DxgkCbNotifyInterrupt) {
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
-        RtlZeroMemory(&note, sizeof(note));
-        note.InterruptType              = DXGK_INTERRUPT_CRTC_VSYNC;
-        note.CrtcVsync.VidPnTargetId    = MAGI_VIDPN_TARGET_ID;
-        note.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)Ctx->ActiveFbPhys;
-        Ctx->Dxgk.DxgkCbNotifyInterrupt(Ctx->Dxgk.DeviceHandle, &note);
-        Ctx->PendingDpc = TRUE;
+    if ((mask & RK3562_VOP2_VP0_FS_INTR_BIT) != 0u) {
+        Ctx->VSyncCount++;
+        if (Ctx->VopHwFlipActive && Ctx->FullWddmActive && Ctx->VSyncEnabled && Ctx->Dxgk.DxgkCbNotifyInterrupt) {
+            DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
+            RtlZeroMemory(&note, sizeof(note));
+            note.InterruptType              = DXGK_INTERRUPT_CRTC_VSYNC;
+            note.CrtcVsync.VidPnTargetId    = MAGI_VIDPN_TARGET_ID;
+            note.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)Ctx->ActiveFbPhys;
+            Ctx->Dxgk.DxgkCbNotifyInterrupt(Ctx->Dxgk.DeviceHandle, &note);
+            InterlockedExchange(&Ctx->PendingDpc, 1);
+        }
     }
     return TRUE;
 }

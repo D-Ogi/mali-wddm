@@ -21,9 +21,9 @@ DefaultDestDir = 13
 magitouch.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0
+%MagiMfg% = Standard,NTARM64.10.0...16299
 
-[Standard.NTARM64.10.0]
+[Standard.NTARM64.10.0...16299]
 %MagiTouch.DeviceDesc% = MagiTouch_Inst, ACPI\RKCP3673
 
 [MagiTouch_Inst.NTARM64]
@@ -33,7 +33,7 @@ CopyFiles = MagiTouch_CopyFiles
 AddReg = MagiTouch_VhfLowerFilter
 
 [MagiTouch_VhfLowerFilter]
-HKR,,"LowerFilters",0x00010000,"vhf"
+HKR,,"LowerFilters",0x00010008,"vhf"
 
 [MagiTouch_CopyFiles]
 magitouch.sys

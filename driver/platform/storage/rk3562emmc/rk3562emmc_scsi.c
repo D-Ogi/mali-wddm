@@ -124,7 +124,10 @@ bool rk3562_emmc_decode_scsi(
         case 0x1Eu: /* PREVENT ALLOW MEDIUM REMOVAL */
         case 0x1Bu: /* START STOP UNIT */
         case 0x2Fu: /* VERIFY(10) */
+        case 0x34u: /* PRE-FETCH(10) */
+        case 0x42u: /* UNMAP (eMMC manages wear leveling internally) */
         case 0x8Fu: /* VERIFY(16) */
+        case 0x90u: /* PRE-FETCH(16) */
             out->action = RK3562_SCSI_ACT_COMPLETE_OK;
             return true;
 
@@ -153,8 +156,10 @@ bool rk3562_emmc_decode_scsi(
                 return true;
             }
             if (page == 0x00u) {
-                /* Supported VPD pages: 0x00, 0x80, 0x83 */
-                static const uint8_t vpd00[] = { 0x00u, 0x00u, 0x00u, 0x03u, 0x00u, 0x80u, 0x83u };
+                /* Supported VPD pages: 0x00, 0x80, 0x83, 0xB0, 0xB1 */
+                static const uint8_t vpd00[] = {
+                    0x00u, 0x00u, 0x00u, 0x05u, 0x00u, 0x80u, 0x83u, 0xB0u, 0xB1u
+                };
                 out->reply_bytes = copy_truncated(data_buf, data_len, vpd00, sizeof(vpd00));
                 out->action = RK3562_SCSI_ACT_COMPLETE_OK;
                 return true;
@@ -181,6 +186,32 @@ bool rk3562_emmc_decode_scsi(
                 vpd83[7] = 20u;
                 memcpy(vpd83 + 8, "MAGI    RK3562EMMC01", 20);
                 out->reply_bytes = copy_truncated(data_buf, data_len, vpd83, sizeof(vpd83));
+                out->action = RK3562_SCSI_ACT_COMPLETE_OK;
+                return true;
+            }
+            if (page == 0xB0u) {
+                /* Block Limits VPD (SBC-3 Sec 6.6.3) */
+                uint8_t vpdB0[64];
+                memset(vpdB0, 0, sizeof(vpdB0));
+                vpdB0[0] = 0x00u;
+                vpdB0[1] = 0xB0u;
+                vpdB0[3] = 0x3Cu;
+                vpdB0[7] = 8u; /* Optimal transfer length granularity = 4 KiB (8 sectors) */
+                write_be32(vpdB0 + 8,  RK3562_EMMC_MAX_SECTORS_PER_IO);
+                write_be32(vpdB0 + 12, RK3562_EMMC_MAX_SECTORS_PER_IO);
+                out->reply_bytes = copy_truncated(data_buf, data_len, vpdB0, sizeof(vpdB0));
+                out->action = RK3562_SCSI_ACT_COMPLETE_OK;
+                return true;
+            }
+            if (page == 0xB1u) {
+                /* Block Device Characteristics VPD (SBC-3 Sec 6.6.2): non-rotating solid-state */
+                uint8_t vpdB1[64];
+                memset(vpdB1, 0, sizeof(vpdB1));
+                vpdB1[0] = 0x00u;
+                vpdB1[1] = 0xB1u;
+                vpdB1[3] = 0x3Cu;
+                vpdB1[5] = 0x01u; /* Medium rotation rate = 0x0001 (non-rotating eMMC) */
+                out->reply_bytes = copy_truncated(data_buf, data_len, vpdB1, sizeof(vpdB1));
                 out->action = RK3562_SCSI_ACT_COMPLETE_OK;
                 return true;
             }
@@ -228,16 +259,36 @@ bool rk3562_emmc_decode_scsi(
 
         case 0x1Au: /* MODE SENSE(6) */
         {
-            uint8_t ms6[4] = { 3u, 0u, 0u, 0u };
-            out->reply_bytes = copy_truncated(data_buf, data_len, ms6, sizeof(ms6));
+            uint8_t page_code = cdb[2] & 0x3Fu;
+            if (page_code == 0x08u || page_code == 0x3Fu) {
+                uint8_t ms6[24];
+                memset(ms6, 0, sizeof(ms6));
+                ms6[0] = 23u;   /* Mode data length = 3 + 20 */
+                ms6[4] = 0x08u; /* Caching mode page */
+                ms6[5] = 0x12u; /* Page length = 18 */
+                out->reply_bytes = copy_truncated(data_buf, data_len, ms6, sizeof(ms6));
+            } else {
+                uint8_t ms6[4] = { 3u, 0u, 0u, 0u };
+                out->reply_bytes = copy_truncated(data_buf, data_len, ms6, sizeof(ms6));
+            }
             out->action = RK3562_SCSI_ACT_COMPLETE_OK;
             return true;
         }
 
         case 0x5Au: /* MODE SENSE(10) */
         {
-            uint8_t ms10[8] = { 0u, 6u, 0u, 0u, 0u, 0u, 0u, 0u };
-            out->reply_bytes = copy_truncated(data_buf, data_len, ms10, sizeof(ms10));
+            uint8_t page_code = cdb[2] & 0x3Fu;
+            if (page_code == 0x08u || page_code == 0x3Fu) {
+                uint8_t ms10[28];
+                memset(ms10, 0, sizeof(ms10));
+                ms10[1] = 26u;   /* Mode data length = 6 + 20 */
+                ms10[8] = 0x08u; /* Caching mode page */
+                ms10[9] = 0x12u; /* Page length = 18 */
+                out->reply_bytes = copy_truncated(data_buf, data_len, ms10, sizeof(ms10));
+            } else {
+                uint8_t ms10[8] = { 0u, 6u, 0u, 0u, 0u, 0u, 0u, 0u };
+                out->reply_bytes = copy_truncated(data_buf, data_len, ms10, sizeof(ms10));
+            }
             out->action = RK3562_SCSI_ACT_COMPLETE_OK;
             return true;
         }

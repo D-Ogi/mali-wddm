@@ -21,9 +21,9 @@ DefaultDestDir = 13
 rk3562emmc.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0
+%MagiMfg% = Standard,NTARM64.10.0...16299
 
-[Standard.NTARM64.10.0]
+[Standard.NTARM64.10.0...16299]
 %Rk3562Emmc.DeviceDesc% = Rk3562Emmc_Inst, ACPI\RKCP0D40
 
 [Rk3562Emmc_Inst.NTARM64]
@@ -45,7 +45,9 @@ ServiceBinary  = %13%\rk3562emmc.sys
 AddReg         = Rk3562Emmc_PnpReg
 
 [Rk3562Emmc_PnpReg]
+HKR, "Parameters\PnpInterface", "17", 0x00010001, 1 ; ACPIBus
 HKR, "Parameters\PnpInterface", "15", 0x00010001, 1 ; PNPBus
+HKR, "Parameters\PnpInterface", "5",  0x00010001, 1 ; PCIBus
 HKR, "Parameters\PnpInterface", "0",  0x00010001, 1 ; Internal
 
 [Strings]

@@ -4,6 +4,7 @@
  * on Rockchip RK3562 I2C2 (0xFFA10000 @ addr 0x40, GPIO0_B7 RST, GPIO0_C3 IRQ, ACPI\RKCP3673).
  */
 
+#define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
 #include <ntddk.h>
 #include <wdf.h>
 #include <vhf.h>
@@ -13,18 +14,28 @@
 #define MAGI_TOUCH_POOL_TAG ((ULONG)'HGTM')
 
 typedef struct _MAGI_TOUCH_DEV_CTX {
-    WDFDEVICE        Device;
-    VHFHANDLE        VhfHandle;
-    WDFTIMER         PollTimer;
-    volatile UCHAR * I2cBase;
-    SIZE_T           I2cLen;
-    volatile UCHAR * Gpio0Base;
-    BOOLEAN          FirmwareLoaded;
-    BOOLEAN          LastHadContacts;
-    USHORT           ScanTick;
+    WDFDEVICE            Device;
+    VHFHANDLE            VhfHandle;
+    WDFTIMER             PollTimer;
+    WDFWAITLOCK          PollLock;
+    volatile UCHAR *     I2cBase;
+    SIZE_T               I2cLen;
+    volatile UCHAR *     Gpio0Base;
+    BOOLEAN              IsRk3562Hw;
+    BOOLEAN              FirmwareLoaded;
+    volatile LONG        D0Active;
+    USHORT               ScanTick;
+    magi_touch_tracker_t Tracker;
 } MAGI_TOUCH_DEV_CTX, *PMAGI_TOUCH_DEV_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_TOUCH_DEV_CTX, MagiTouchGetCtx)
+
+static VOID MagiTouchSleepMs(_In_ ULONG Millis)
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -((LONGLONG)Millis * 10000LL);
+    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+}
 
 static VOID RkGpio0SetOutput(_In_ PMAGI_TOUCH_DEV_CTX Ctx, _In_ ULONG Pin, _In_ BOOLEAN High)
 {
@@ -33,7 +44,7 @@ static VOID RkGpio0SetOutput(_In_ PMAGI_TOUCH_DEV_CTX Ctx, _In_ ULONG Pin, _In_ 
     ULONG bit    = 1u << (Pin & 15u);
     ULONG mask   = bit << 16;
 
-    if (!Ctx->Gpio0Base) {
+    if (!Ctx->IsRk3562Hw || !Ctx->Gpio0Base) {
         return;
     }
     /* Atomic hardware write-masked GPIO direction = output, data = High/Low. */
@@ -44,7 +55,8 @@ static VOID RkGpio0SetOutput(_In_ PMAGI_TOUCH_DEV_CTX Ctx, _In_ ULONG Pin, _In_ 
 static BOOLEAN RkI2cWaitIpd(_In_ PMAGI_TOUCH_DEV_CTX Ctx, _In_ ULONG Mask)
 {
     ULONG i;
-    for (i = 0u; i < 10000u; i++) {
+    /* Short-spin <= 50 us (normal 400 KHz transfer takes ~25 us), then yield at PASSIVE_LEVEL up to 10 ms. */
+    for (i = 0u; i < 25u; i++) {
         ULONG ipd = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD));
         if ((ipd & (1u << 6)) != 0u) { /* NAK */
             WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD), 0xFFu);
@@ -55,6 +67,19 @@ static BOOLEAN RkI2cWaitIpd(_In_ PMAGI_TOUCH_DEV_CTX Ctx, _In_ ULONG Mask)
             return TRUE;
         }
         KeStallExecutionProcessor(2u);
+    }
+    for (i = 0u; i < 10u; i++) {
+        ULONG ipd;
+        MagiTouchSleepMs(1u);
+        ipd = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD));
+        if ((ipd & (1u << 6)) != 0u) { /* NAK */
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD), 0xFFu);
+            return FALSE;
+        }
+        if ((ipd & Mask) == Mask) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD), Mask);
+            return TRUE;
+        }
     }
     return FALSE;
 }
@@ -125,8 +150,8 @@ static BOOLEAN RkI2cReadBytes(
     }
 
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD), 0xFFu);
-    /* Mode 1 = register-address TX then RX, I2C_EN | START | LASTACK */
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0x0000002Bu);
+    /* Mode 1 = register-address TX then RX, I2C_EN | START | LASTACK | ACTACK */
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0x0000006Bu);
     if (!RkI2cWaitIpd(Ctx, 1u << 4)) {
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0u);
         return FALSE;
@@ -134,7 +159,7 @@ static BOOLEAN RkI2cReadBytes(
 
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_MRXADDR), (1u << 24) | ((ULONG)Addr7 << 1));
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_MRXRADDR), (1u << 24) | (ULONG)Reg);
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0x00000023u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0x00000063u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_MRXCNT), Len);
     if (!RkI2cWaitIpd(Ctx, 1u << 3)) {
         WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CON), 0u);
@@ -166,9 +191,9 @@ static VOID GslLoadRuntimeFirmware(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
 
     /* Hardware reset pulse on GPIO0_B7 (pin 15). */
     RkGpio0SetOutput(Ctx, GSL3673_RST_PIN, FALSE);
-    KeStallExecutionProcessor(10000u);
+    MagiTouchSleepMs(10u);
     RkGpio0SetOutput(Ctx, GSL3673_RST_PIN, TRUE);
-    KeStallExecutionProcessor(20000u);
+    MagiTouchSleepMs(20u);
 
     /* Configure I2C2 clock divider for ~400 KHz fast mode (safe default). */
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CLKDIV), 0x00060006u);
@@ -202,29 +227,52 @@ static VOID GslLoadRuntimeFirmware(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
                 SIZE_T count = iosb.Information / sizeof(gsl_fw_entry_t);
                 SIZE_T i;
 
-                /* Halt DSP before streaming paged firmware. */
+                /* Silead GSL3673 pre-download reset & register clear sequence (abort immediately on I2C error). */
+                BOOLEAN fwOk = TRUE;
                 cmd = 0x88u;
-                (VOID)RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
-                KeStallExecutionProcessor(5000u);
-
-                for (i = 0u; i < count; i++) {
-                    UCHAR reg = (UCHAR)(entries[i].offset & 0xFFu);
-                    UCHAR v4[4];
-                    v4[0] = (UCHAR)(entries[i].val & 0xFFu);
-                    v4[1] = (UCHAR)((entries[i].val >> 8) & 0xFFu);
-                    v4[2] = (UCHAR)((entries[i].val >> 16) & 0xFFu);
-                    v4[3] = (UCHAR)((entries[i].val >> 24) & 0xFFu);
-                    if (reg == GSL_REG_PAGE) {
-                        (VOID)RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, reg, &v4[0], 1u);
-                    } else {
-                        (VOID)RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, reg, v4, 4u);
+                if (!RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u)) {
+                    fwOk = FALSE;
+                }
+                if (fwOk) {
+                    MagiTouchSleepMs(10u);
+                    cmd = 0x01u;
+                    fwOk = RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, 0x80u, &cmd, 1u);
+                }
+                if (fwOk) {
+                    MagiTouchSleepMs(5u);
+                    cmd = 0x04u;
+                    fwOk = RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, 0xE4u, &cmd, 1u);
+                }
+                if (fwOk) {
+                    MagiTouchSleepMs(5u);
+                    cmd = 0x00u;
+                    fwOk = RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, 0xBCu, &cmd, 1u);
+                }
+                if (fwOk) {
+                    MagiTouchSleepMs(10u);
+                    for (i = 0u; i < count; i++) {
+                        UCHAR reg = (UCHAR)(entries[i].offset & 0xFFu);
+                        UCHAR v4[4];
+                        v4[0] = (UCHAR)(entries[i].val & 0xFFu);
+                        v4[1] = (UCHAR)((entries[i].val >> 8) & 0xFFu);
+                        v4[2] = (UCHAR)((entries[i].val >> 16) & 0xFFu);
+                        v4[3] = (UCHAR)((entries[i].val >> 24) & 0xFFu);
+                        /* Silead GSL3673 accepts 4-byte LE writes for both 0xF0 page select and data regs. */
+                        if (!RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, reg, v4, 4u)) {
+                            fwOk = FALSE;
+                            break;
+                        }
                     }
                 }
-
-                /* Release DSP reset to start touch sensing. */
-                cmd = 0x00u;
-                (VOID)RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
-                Ctx->FirmwareLoaded = TRUE;
+                if (fwOk) {
+                    /* Release DSP reset and verify startup. */
+                    cmd = 0x00u;
+                    fwOk = RkI2cWriteBytes(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
+                }
+                if (fwOk) {
+                    MagiTouchSleepMs(20u);
+                    Ctx->FirmwareLoaded = TRUE;
+                }
             }
             ExFreePoolWithTag(buf, MAGI_TOUCH_POOL_TAG);
         }
@@ -243,6 +291,7 @@ static VOID MagiTouchGetFeature(
     UNREFERENCED_PARAMETER(VhfOperationContext);
 
     if (HidTransferPacket &&
+        HidTransferPacket->reportBuffer != NULL &&
         HidTransferPacket->reportId == MAGI_TOUCH_FEATURE_MAX_ID &&
         HidTransferPacket->reportBufferLen >= 2u) {
         HidTransferPacket->reportBuffer[0] = MAGI_TOUCH_FEATURE_MAX_ID;
@@ -266,25 +315,26 @@ static VOID MagiTouchPollTimer(_In_ WDFTIMER Timer)
         return;
     }
 
-    /* Read 44-byte GSL3673 touch packet (0x80..0xAB) in two 22-byte RK-I2C bursts. */
-    if (!RkI2cReadBytes(ctx, GSL3673_I2C_ADDR, GSL_REG_DATA, raw, 24u)) {
-        return;
-    }
-    if (!RkI2cReadBytes(ctx, GSL3673_I2C_ADDR, (UCHAR)(GSL_REG_DATA + 24u), raw + 24, 20u)) {
-        return;
+    /* Read 44-byte GSL3673 touch packet (0x80..0xAB) in 24-byte + 20-byte RK-I2C bursts. */
+    if (RkI2cReadBytes(ctx, GSL3673_I2C_ADDR, GSL_REG_DATA, raw, 24u) &&
+        RkI2cReadBytes(ctx, GSL3673_I2C_ADDR, (UCHAR)(GSL_REG_DATA + 24u), raw + 24, 20u)) {
+        ctx->ScanTick += 100u; /* 10 ms = 100 * 100 us */
+        if (magi_touch_parse_gsl_packet(raw, ctx->ScanTick, &ctx->Tracker, &report) &&
+            report.contact_count > 0u) {
+            pkt.reportBuffer    = (PUCHAR)&report;
+            pkt.reportBufferLen = sizeof(report);
+            pkt.reportId        = MAGI_TOUCH_REPORT_ID;
+            (VOID)VhfReadReportSubmit(ctx->VhfHandle, &pkt);
+        }
     }
 
-    ctx->ScanTick += 100u; /* 10 ms = 100 * 100 us */
-    if (!magi_touch_decode_gsl_packet(raw, ctx->ScanTick, &report)) {
-        return;
-    }
-
-    if (report.contact_count > 0u || ctx->LastHadContacts) {
-        ctx->LastHadContacts = (report.contact_count > 0u) ? TRUE : FALSE;
-        pkt.reportBuffer     = (PUCHAR)&report;
-        pkt.reportBufferLen  = sizeof(report);
-        pkt.reportId         = MAGI_TOUCH_REPORT_ID;
-        (VOID)VhfReadReportSubmit(ctx->VhfHandle, &pkt);
+    /* Re-arm one-shot passive timer under PollLock to eliminate D0Exit TOCTOU. */
+    if (ctx->PollLock) {
+        WdfWaitLockAcquire(ctx->PollLock, NULL);
+        if (ctx->D0Active != 0) {
+            (VOID)WdfTimerStart(Timer, WDF_REL_TIMEOUT_IN_MS(10));
+        }
+        WdfWaitLockRelease(ctx->PollLock);
     }
 }
 
@@ -304,17 +354,20 @@ static NTSTATUS MagiTouchPrepareHardware(
 
     for (i = 0u; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
-        if (desc && desc->Type == CmResourceTypeMemory && !ctx->I2cBase) {
+        if (desc && desc->Type == CmResourceTypeMemory && !ctx->I2cBase && desc->u.Memory.Length >= 0x220u) {
             ctx->I2cBase = (volatile UCHAR *)MmMapIoSpaceEx(
                 desc->u.Memory.Start,
                 desc->u.Memory.Length,
                 PAGE_READWRITE | PAGE_NOCACHE);
-            ctx->I2cLen = desc->u.Memory.Length;
+            ctx->I2cLen     = ctx->I2cBase ? desc->u.Memory.Length : 0u;
+            ctx->IsRk3562Hw = (ctx->I2cBase != NULL && desc->u.Memory.Start.QuadPart == 0xFFA10000LL) ? TRUE : FALSE;
         }
     }
 
-    gpioPhys.QuadPart = (LONGLONG)RK_GPIO0_BASE;
-    ctx->Gpio0Base = (volatile UCHAR *)MmMapIoSpaceEx(gpioPhys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    if (ctx->IsRk3562Hw) {
+        gpioPhys.QuadPart = (LONGLONG)RK_GPIO0_BASE;
+        ctx->Gpio0Base = (volatile UCHAR *)MmMapIoSpaceEx(gpioPhys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+    }
 
     if (ctx->I2cBase) {
         GslLoadRuntimeFirmware(ctx);
@@ -333,6 +386,14 @@ static NTSTATUS MagiTouchPrepareHardware(
 
     status = VhfCreate(&vhfCfg, &ctx->VhfHandle);
     if (!NT_SUCCESS(status)) {
+        if (ctx->I2cBase) {
+            MmUnmapIoSpace((PVOID)ctx->I2cBase, ctx->I2cLen);
+            ctx->I2cBase = NULL;
+        }
+        if (ctx->Gpio0Base) {
+            MmUnmapIoSpace((PVOID)ctx->Gpio0Base, 0x1000u);
+            ctx->Gpio0Base = NULL;
+        }
         return status;
     }
 
@@ -340,10 +401,18 @@ static NTSTATUS MagiTouchPrepareHardware(
     if (!NT_SUCCESS(status)) {
         VhfDelete(ctx->VhfHandle, TRUE);
         ctx->VhfHandle = NULL;
+        if (ctx->I2cBase) {
+            MmUnmapIoSpace((PVOID)ctx->I2cBase, ctx->I2cLen);
+            ctx->I2cBase = NULL;
+        }
+        if (ctx->Gpio0Base) {
+            MmUnmapIoSpace((PVOID)ctx->Gpio0Base, 0x1000u);
+            ctx->Gpio0Base = NULL;
+        }
         return status;
     }
 
-    WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+    /* PollTimer is started in EvtDeviceD0Entry and stopped in EvtDeviceD0Exit. */
     return STATUS_SUCCESS;
 }
 
@@ -354,6 +423,16 @@ static NTSTATUS MagiTouchReleaseHardware(
     PMAGI_TOUCH_DEV_CTX ctx = MagiTouchGetCtx(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
+    if (ctx->PollLock) {
+        WdfWaitLockAcquire(ctx->PollLock, NULL);
+        ctx->D0Active = 0;
+        if (ctx->PollTimer) {
+            (VOID)WdfTimerStop(ctx->PollTimer, FALSE);
+        }
+        WdfWaitLockRelease(ctx->PollLock);
+    } else {
+        ctx->D0Active = 0;
+    }
     if (ctx->PollTimer) {
         WdfTimerStop(ctx->PollTimer, TRUE);
     }
@@ -365,9 +444,57 @@ static NTSTATUS MagiTouchReleaseHardware(
         MmUnmapIoSpace((PVOID)ctx->I2cBase, ctx->I2cLen);
         ctx->I2cBase = NULL;
     }
+    ctx->I2cLen         = 0u;
+    ctx->IsRk3562Hw     = FALSE;
+    ctx->FirmwareLoaded = FALSE;
+    RtlZeroMemory(&ctx->Tracker, sizeof(ctx->Tracker));
     if (ctx->Gpio0Base) {
         MmUnmapIoSpace((PVOID)ctx->Gpio0Base, 0x1000u);
         ctx->Gpio0Base = NULL;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MagiTouchD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState)
+{
+    PMAGI_TOUCH_DEV_CTX ctx = MagiTouchGetCtx(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+    if (ctx) {
+        if (ctx->PollLock) {
+            WdfWaitLockAcquire(ctx->PollLock, NULL);
+            ctx->D0Active = 1;
+            if (ctx->PollTimer && ctx->I2cBase && ctx->FirmwareLoaded) {
+                (VOID)WdfTimerStart(ctx->PollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+            }
+            WdfWaitLockRelease(ctx->PollLock);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS MagiTouchD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE TargetState)
+{
+    PMAGI_TOUCH_DEV_CTX ctx = MagiTouchGetCtx(Device);
+    UNREFERENCED_PARAMETER(TargetState);
+    if (ctx) {
+        if (ctx->PollLock) {
+            WdfWaitLockAcquire(ctx->PollLock, NULL);
+            ctx->D0Active = 0;
+            if (ctx->PollTimer) {
+                (VOID)WdfTimerStop(ctx->PollTimer, FALSE);
+            }
+            WdfWaitLockRelease(ctx->PollLock);
+        } else {
+            ctx->D0Active = 0;
+        }
+        if (ctx->PollTimer) {
+            WdfTimerStop(ctx->PollTimer, TRUE);
+        }
+        RtlZeroMemory(&ctx->Tracker, sizeof(ctx->Tracker));
     }
     return STATUS_SUCCESS;
 }
@@ -386,6 +513,8 @@ static NTSTATUS MagiTouchDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = MagiTouchPrepareHardware;
     pnp.EvtDeviceReleaseHardware = MagiTouchReleaseHardware;
+    pnp.EvtDeviceD0Entry         = MagiTouchD0Entry;
+    pnp.EvtDeviceD0Exit          = MagiTouchD0Exit;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, MAGI_TOUCH_DEV_CTX);
@@ -397,7 +526,15 @@ static NTSTATUS MagiTouchDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INI
     ctx = MagiTouchGetCtx(device);
     ctx->Device = device;
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tcfg, MagiTouchPollTimer, 10u);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = device;
+    status = WdfWaitLockCreate(&attrs, &ctx->PollLock);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    WDF_TIMER_CONFIG_INIT(&tcfg, MagiTouchPollTimer);
+    tcfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;
     attrs.ExecutionLevel = WdfExecutionLevelPassive;

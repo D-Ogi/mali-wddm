@@ -22,11 +22,13 @@
 
 typedef struct magi_wddm2_bo {
     uint32_t handle;
+    uint32_t kmd_handle;
     uint32_t size;
     uint64_t gpu_va;
     void    *cpu_va;
     uint32_t flags;
     bool     in_use;
+    bool     kmd_mapped;
 } magi_wddm2_bo_t;
 
 typedef struct magi_wddm2_transport {
@@ -37,6 +39,8 @@ typedef struct magi_wddm2_transport {
 typedef struct magi_wddm2_dev {
     magi_wddm2_transport_t transport;
     magi_adapter_caps_v1_t caps;
+    uint32_t               texture_features[4];
+    uint32_t               thread_features;
     uint64_t               next_gpu_va;
     uint32_t               next_bo_handle;
     magi_wddm2_bo_t        bos[MAGI_WDDM2_MAX_BOS];

@@ -22,28 +22,30 @@ DefaultDestDir = 13
 magibt.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0
+%MagiMfg% = Standard,NTARM64.10.0...16299
 
-[Standard.NTARM64.10.0]
+[Standard.NTARM64.10.0...16299]
 %MagiBt.DeviceDesc% = MagiBt_Inst, ACPI\RKCP662B
 
 [MagiBt_Inst.NTARM64]
 Include   = bth.inf
-Needs     = BthPort3.NT
+Needs     = BthMini.NT
 CopyFiles = MagiBt_CopyFiles
 
 [MagiBt_CopyFiles]
 magibt.sys
 
 [MagiBt_Inst.NTARM64.HW]
-AddReg = MagiBt_LowerFilter
+Include = bth.inf
+Needs   = BthMini.NT.HW
+AddReg  = MagiBt_LowerFilter
 
 [MagiBt_LowerFilter]
-HKR,,"LowerFilters",0x00010000,"magibt"
+HKR,,"LowerFilters",0x00010008,"magibt"
 
 [MagiBt_Inst.NTARM64.Services]
 Include    = bth.inf
-Needs      = BthPort3.NT.Services
+Needs      = BthMini.NT.Services
 AddService = magibt, 0x00000000, MagiBt_Service_Inst
 
 [MagiBt_Service_Inst]

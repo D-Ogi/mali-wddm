@@ -23,10 +23,11 @@ if ([string]::IsNullOrWhiteSpace($OutDir)) {
 $wdkRoot    = Join-Path $Kits "microsoft.windows.wdk.arm64\c"
 $sdkRoot    = Join-Path $Kits "microsoft.windows.sdk.cpp\c"
 $clangCl    = Join-Path $LlvmBin "clang-cl.exe"
-$lldLink    = Join-Path $LlvmBin "lld-link.exe"
+$linkerInfo = Get-MagiKernelLinker -LlvmBin $LlvmBin
+$linkerExe  = $linkerInfo.Path
 $verifyPe   = Join-Path $RepoRoot "tools\quality\verify_kmd_pe.py"
 
-foreach ($req in @($clangCl, $lldLink, "$wdkRoot\Include\$KitVersion\km\dispmprt.h", "$wdkRoot\Lib\$KitVersion\km\arm64\displib.lib")) {
+foreach ($req in @($clangCl, $linkerExe, "$wdkRoot\Include\$KitVersion\km\dispmprt.h", "$wdkRoot\Lib\$KitVersion\km\arm64\displib.lib")) {
     if (-not (Test-Path $req)) {
         throw "Required ARM64 WDK/LLVM build component missing: $req (run tools/toolchain/setup_arm64_wdk.ps1)"
     }
@@ -66,7 +67,7 @@ $ccFlags = @(
     "/O2",
     "/W4",
     "/WX",
-    "/GS-",
+    "/GS",
     "/kernel",
     "/TC",
     "-Wno-invalid-token-paste",
@@ -75,6 +76,7 @@ $ccFlags = @(
     "/D_WIN64=1",
     "/DNTDDI_VERSION=0x0A00000C",
     "/D_WIN32_WINNT=0x0A00",
+    "/DDXGKDDI_INTERFACE_VERSION=DXGKDDI_INTERFACE_VERSION_WDDM2_1",
     "/imsvc", "$wdkRoot\Include\$KitVersion\km",
     "/imsvc", "$wdkRoot\Include\$KitVersion\km\crt",
     "/imsvc", "$wdkRoot\Include\$KitVersion\shared",
@@ -101,25 +103,16 @@ foreach ($src in $sources) {
 $sysOut = Join-Path $pkgDir "magikmd.sys"
 $libDir = "$wdkRoot\Lib\$KitVersion\km\arm64"
 
-Write-Host "==> Linking $sysOut"
-& $lldLink `
-    /NOLOGO `
-    /MACHINE:ARM64 `
-    /DRIVER `
-    /SUBSYSTEM:NATIVE,10.00 `
-    /ENTRY:DriverEntry `
-    /NODEFAULTLIB `
-    /RELEASE `
-    /OPT:REF `
-    /OPT:ICF `
-    /NXCOMPAT `
-    /DYNAMICBASE `
-    /ALIGN:0x1000 `
-    /Brepro `
-    "/LIBPATH:$libDir" `
-    "/OUT:$sysOut" `
-    @objs `
-    displib.lib ntoskrnl.lib hal.lib bufferoverflowfastfailk.lib libcntpr.lib ntstrsafe.lib
+Write-Host "==> Linking $sysOut ($linkerExe)"
+$linkArgs = @(
+    "/NOLOGO", "/MACHINE:ARM64", "/DRIVER", "/SUBSYSTEM:NATIVE,10.00", "/ENTRY:GsDriverEntry",
+    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/NXCOMPAT", "/DYNAMICBASE", "/INTEGRITYCHECK", "/Brepro",
+    "/LIBPATH:$libDir", "/OUT:$sysOut"
+)
+if ($linkerInfo.IsMsvc) { $linkArgs += "/BASE:0x1C0000000" } else { $linkArgs += "/ALIGN:0x1000" }
+$linkArgs += $objs
+$linkArgs += @("displib.lib", "ntoskrnl.lib", "hal.lib", "bufferoverflowfastfailk.lib", "libcntpr.lib", "ntstrsafe.lib")
+& $linkerExe @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "Link failed for $sysOut" }
 
 Copy-Item (Join-Path $PSScriptRoot "magikmd.inf") (Join-Path $pkgDir "magikmd.inf") -Force

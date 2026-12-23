@@ -54,6 +54,23 @@ int main(void)
     assert(rk3562_emmc_decode_scsi(cdb_oor, 10u, u10_sec, buf, sizeof(buf), &dec));
     assert(dec.action == RK3562_SCSI_ACT_CHECK_COND_LBA_OOR);
 
+    /* 4. UNMAP + VPD 0xB0 / 0xB1 + MODE SENSE(6)/(10) Caching Page 0x08. */
+    uint8_t cdb_unmap[10] = { 0x42u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 24u, 0u };
+    assert(rk3562_emmc_decode_scsi(cdb_unmap, 10u, u10_sec, buf, sizeof(buf), &dec));
+    assert(dec.action == RK3562_SCSI_ACT_COMPLETE_OK);
+
+    uint8_t cdb_vpdB0[6] = { 0x12u, 1u, 0xB0u, 0u, 64u, 0u };
+    assert(rk3562_emmc_decode_scsi(cdb_vpdB0, 6u, u10_sec, buf, sizeof(buf), &dec));
+    assert(dec.action == RK3562_SCSI_ACT_COMPLETE_OK && dec.reply_bytes == 64u && buf[1] == 0xB0u);
+
+    uint8_t cdb_vpdB1[6] = { 0x12u, 1u, 0xB1u, 0u, 64u, 0u };
+    assert(rk3562_emmc_decode_scsi(cdb_vpdB1, 6u, u10_sec, buf, sizeof(buf), &dec));
+    assert(dec.action == RK3562_SCSI_ACT_COMPLETE_OK && dec.reply_bytes == 64u && buf[5] == 0x01u);
+
+    uint8_t cdb_ms6_cache[6] = { 0x1Au, 0u, 0x08u, 0u, 24u, 0u };
+    assert(rk3562_emmc_decode_scsi(cdb_ms6_cache, 6u, u10_sec, buf, sizeof(buf), &dec));
+    assert(dec.action == RK3562_SCSI_ACT_COMPLETE_OK && dec.reply_bytes == 24u && buf[4] == 0x08u);
+
     printf("rk3562emmc_test: PASS\n");
     return 0;
 }

@@ -188,10 +188,12 @@ HRESULT APIENTRY OpenAdapter12(_Inout_ D3D12DDIARG_OPENADAPTER * pOpenData)
     return E_NOTIMPL;
 }
 
+static HRESULT (APIENTRY *volatile g_MagiUmdRelocAnchor)(D3D10DDIARG_OPENADAPTER *) = OpenAdapter10;
+
 BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID lpReserved)
 {
     UNREFERENCED_PARAMETER(hInstance);
     UNREFERENCED_PARAMETER(dwReason);
     UNREFERENCED_PARAMETER(lpReserved);
-    return TRUE;
+    return g_MagiUmdRelocAnchor ? TRUE : FALSE;
 }

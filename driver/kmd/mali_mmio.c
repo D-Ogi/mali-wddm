@@ -12,12 +12,118 @@
 const char g_MagiLabEscMarker[] = MAGI_LAB_ESC_MARKER;
 #endif
 
+/* Dedicated 32 KB KMD ramoops slice (0x00184000..0x0018C000, "KLGK") strictly inside Android console-ramoops-0. */
+#define MAGI_KMD_RAMOOPS_BASE  0x00184000ULL
+#define MAGI_KMD_RAMOOPS_SIZE  0x00008000u
+#define MAGI_KMD_RAMOOPS_DATA  0x00007FC0u
+#define MAGI_KMD_RAMOOPS_SIG   0x4B474C4Bu /* "KLGK" */
+
+static KSPIN_LOCK g_MagiKmdRamoopsLock;
+
+VOID MagiKmdRamoopsInit(VOID)
+{
+    KeInitializeSpinLock(&g_MagiKmdRamoopsLock);
+}
+
+VOID MagiKmdRamoopsWriteBytes(
+    _In_ PMAGI_ADAPTER_CTX Ctx,
+    _In_reads_(Len) const UCHAR * Data,
+    _In_ ULONG Len)
+{
+    typedef struct _MAGI_KMD_PRAM {
+        ULONG Sig;
+        ULONG Start;
+        ULONG Size;
+        UCHAR Data[1];
+    } MAGI_KMD_PRAM;
+
+    PHYSICAL_ADDRESS phys;
+    volatile MAGI_KMD_PRAM * pram;
+    KIRQL oldIrql;
+    ULONG i;
+
+    /* ADR-0021 fail-closed: only touch RK3562 ramoops on positively-admitted DOOGEE U10. */
+    if (!Ctx || Ctx->BoardEnv.board_id != MAGI_BOARD_RK3562_DOOGEE_U10 ||
+        !Data || Len == 0u || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+
+    phys.QuadPart = (LONGLONG)MAGI_KMD_RAMOOPS_BASE;
+    pram = (volatile MAGI_KMD_PRAM *)MmMapIoSpaceEx(
+        phys, MAGI_KMD_RAMOOPS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!pram) {
+        return;
+    }
+
+    /* Stage caller bytes into a non-paged stack chunk BEFORE acquiring spinlock at DISPATCH_LEVEL,
+     * because DxgkDdiEscape pPrivateDriverData lives in Paged Pool. */
+    {
+        ULONG off = 0u;
+        while (off < Len) {
+            UCHAR chunk[256];
+            ULONG chunkLen = Len - off;
+            if (chunkLen > sizeof(chunk)) {
+                chunkLen = sizeof(chunk);
+            }
+            RtlCopyMemory(chunk, Data + off, chunkLen);
+
+            KeAcquireSpinLock(&g_MagiKmdRamoopsLock, &oldIrql);
+            {
+                ULONG sig   = READ_REGISTER_ULONG((volatile ULONG *)&pram->Sig);
+                ULONG start = READ_REGISTER_ULONG((volatile ULONG *)&pram->Start);
+                ULONG size  = READ_REGISTER_ULONG((volatile ULONG *)&pram->Size);
+                if (sig != MAGI_KMD_RAMOOPS_SIG ||
+                    start > MAGI_KMD_RAMOOPS_DATA ||
+                    size > MAGI_KMD_RAMOOPS_DATA) {
+                    WRITE_REGISTER_ULONG((volatile ULONG *)&pram->Sig, MAGI_KMD_RAMOOPS_SIG);
+                    start = 0u;
+                    size  = 0u;
+                    WRITE_REGISTER_ULONG((volatile ULONG *)&pram->Start, start);
+                    WRITE_REGISTER_ULONG((volatile ULONG *)&pram->Size, size);
+                }
+                for (i = 0u; i < chunkLen; i++) {
+                    ULONG pos = start;
+                    if (pos >= MAGI_KMD_RAMOOPS_DATA) {
+                        pos = 0u;
+                    }
+                    WRITE_REGISTER_UCHAR((volatile UCHAR *)&pram->Data[pos], chunk[i]);
+                    pos++;
+                    if (pos >= MAGI_KMD_RAMOOPS_DATA) {
+                        pos  = 0u;
+                        size = MAGI_KMD_RAMOOPS_DATA;
+                    } else if (size < pos) {
+                        size = pos;
+                    }
+                    start = pos;
+                }
+                WRITE_REGISTER_ULONG((volatile ULONG *)&pram->Size, size);
+                WRITE_REGISTER_ULONG((volatile ULONG *)&pram->Start, start);
+            }
+            KeReleaseSpinLock(&g_MagiKmdRamoopsLock, oldIrql);
+            off += chunkLen;
+        }
+    }
+    MmUnmapIoSpace((PVOID)pram, MAGI_KMD_RAMOOPS_SIZE);
+}
+
+VOID MagiKmdRamoopsLog(_In_ PMAGI_ADAPTER_CTX Ctx, _In_z_ const char * Msg)
+{
+    ULONG len = 0u;
+    if (!Msg) {
+        return;
+    }
+    while (Msg[len] != '\0' && len < 512u) {
+        len++;
+    }
+    MagiKmdRamoopsWriteBytes(Ctx, (const UCHAR *)Msg, len);
+}
+
 static ULONG MagiReadReg32(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Offset)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || (SIZE_T)(Offset + 4u) > Ctx->MaliMmioBytes) {
+    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || ((SIZE_T)Offset + 4u) > Ctx->MaliMmioBytes) {
         return 0u;
     }
-    Ctx->MmIoReadCount++;
+    InterlockedIncrement64((volatile LONG64 *)&Ctx->MmIoReadCount);
     return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->MaliMmioVa + Offset));
 }
 
@@ -49,7 +155,7 @@ VOID MagiPopulateBaseCaps(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     Ctx->Caps.kmd_patch = MAGI_KMD_VER_PATCH;
 }
 
-NTSTATUS MagiProbeMaliMmioReadOnly(
+NTSTATUS MagiMapResourcesAndPmu(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,
     _In_opt_ PCM_RESOURCE_LIST TranslatedResources)
 {
@@ -58,19 +164,19 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
     ULONG memIdx = 0u;
     PHYSICAL_ADDRESS foundBase;
     SIZE_T           foundLen = 0u;
-    ULONG            rawGpuId;
 
     if (!Ctx || !TranslatedResources) {
         return STATUS_SUCCESS;
     }
 
-    foundBase.QuadPart = 0;
+    Ctx->InterruptCount = 0u;
+    foundBase.QuadPart  = 0;
     for (i = 0u; i < TranslatedResources->Count; i++) {
         PCM_FULL_RESOURCE_DESCRIPTOR full = &TranslatedResources->List[i];
         for (j = 0u; j < full->PartialResourceList.Count; j++) {
             PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &full->PartialResourceList.PartialDescriptors[j];
             if (desc->Type == CmResourceTypeMemory) {
-                if (memIdx == 0u && desc->u.Memory.Length >= 0x4000u) {
+                if (memIdx == 0u && desc->u.Memory.Length >= 0x4000u && !Ctx->MaliMmioVa) {
                     foundBase = desc->u.Memory.Start;
                     foundLen  = desc->u.Memory.Length;
                 } else if (memIdx == 1u && desc->u.Memory.Length >= 0x2000u && !Ctx->VopMmioVa) {
@@ -93,24 +199,49 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
                     }
                 }
                 memIdx++;
+            } else if (desc->Type == CmResourceTypeInterrupt) {
+                if ((desc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0u) {
+                    Ctx->IsMessageSignaled = TRUE;
+                }
+                Ctx->InterruptCount++;
             }
         }
     }
 
-    if (foundLen == 0u || foundBase.QuadPart == 0) {
+    if (foundLen > 0u && foundBase.QuadPart != 0 && !Ctx->MaliMmioVa) {
+        Ctx->MaliMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
+            foundBase,
+            foundLen,
+            PAGE_READWRITE | PAGE_NOCACHE);
+        if (!Ctx->MaliMmioVa) {
+            MagiUnmapMaliMmio(Ctx);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        Ctx->MaliMmioPhys  = foundBase;
+        Ctx->MaliMmioBytes = foundLen;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MagiProbeMaliMmioReadOnly(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_opt_ PCM_RESOURCE_LIST TranslatedResources)
+{
+    ULONG rawGpuId;
+
+    if (!Ctx) {
         return STATUS_SUCCESS;
     }
-
-    Ctx->MaliMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
-        foundBase,
-        foundLen,
-        PAGE_READWRITE | PAGE_NOCACHE);
-    if (!Ctx->MaliMmioVa) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+    if (TranslatedResources) {
+        NTSTATUS mapSt = MagiMapResourcesAndPmu(Ctx, TranslatedResources);
+        if (!NT_SUCCESS(mapSt)) {
+            return mapSt;
+        }
     }
-
-    Ctx->MaliMmioPhys  = foundBase;
-    Ctx->MaliMmioBytes = foundLen;
+    if (!Ctx->MaliMmioVa) {
+        return STATUS_SUCCESS;
+    }
 
     /* Positive-control read-only register identity sweep (zero writes). */
     rawGpuId = MagiReadReg32(Ctx, MALI_REG_GPU_ID);
@@ -135,6 +266,13 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
     Ctx->Caps.tiler_present      = MagiReadReg64(Ctx, MALI_REG_TILER_PRESENT_LO, MALI_REG_TILER_PRESENT_HI);
     Ctx->Caps.l2_present         = MagiReadReg64(Ctx, MALI_REG_L2_PRESENT_LO, MALI_REG_L2_PRESENT_HI);
 
+    /* Expose PanVK Bifrost v7 texture and thread feature registers in reserved[0..4] (ABI-preserving). */
+    Ctx->Caps.reserved[0]        = MagiReadReg32(Ctx, MALI_REG_TEXTURE_FEATURES_0);
+    Ctx->Caps.reserved[1]        = MagiReadReg32(Ctx, MALI_REG_TEXTURE_FEATURES_1);
+    Ctx->Caps.reserved[2]        = MagiReadReg32(Ctx, MALI_REG_TEXTURE_FEATURES_2);
+    Ctx->Caps.reserved[3]        = MagiReadReg32(Ctx, MALI_REG_TEXTURE_FEATURES_3);
+    Ctx->Caps.reserved[4]        = MagiReadReg32(Ctx, MALI_REG_THREAD_FEATURES);
+
     mali_mmu_features_decode(Ctx->Caps.mmu_features, &Ctx->Caps.va_bits, &Ctx->Caps.pa_bits);
     if (Ctx->Profile.uses_aarch64_lpae) {
         Ctx->Caps.flags |= MAGI_CAP_FLAG_LPAE_MMU;
@@ -146,18 +284,25 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
 
 VOID MagiUnmapMaliMmio(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
+    PVOID  maliVa;
+    SIZE_T maliBytes;
+    PVOID  vopVa;
+    SIZE_T vopBytes;
+    PVOID  pmuVa;
+    SIZE_T pmuBytes;
+    KIRQL  oldIrql;
+
     if (!Ctx) {
         return;
     }
-    if (Ctx->MaliMmioVa && Ctx->MaliMmioBytes > 0u) {
-        MmUnmapIoSpace((PVOID)Ctx->MaliMmioVa, Ctx->MaliMmioBytes);
-    }
-    if (Ctx->VopMmioVa && Ctx->VopMmioBytes > 0u) {
-        MmUnmapIoSpace((PVOID)Ctx->VopMmioVa, Ctx->VopMmioBytes);
-    }
-    if (Ctx->PmuMmioVa && Ctx->PmuMmioBytes > 0u) {
-        MmUnmapIoSpace((PVOID)Ctx->PmuMmioVa, Ctx->PmuMmioBytes);
-    }
+
+    KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
+    maliVa             = (PVOID)Ctx->MaliMmioVa;
+    maliBytes          = Ctx->MaliMmioBytes;
+    vopVa              = (PVOID)Ctx->VopMmioVa;
+    vopBytes           = Ctx->VopMmioBytes;
+    pmuVa              = (PVOID)Ctx->PmuMmioVa;
+    pmuBytes           = Ctx->PmuMmioBytes;
     Ctx->MaliMmioVa    = NULL;
     Ctx->MaliMmioBytes = 0u;
     Ctx->VopMmioVa     = NULL;
@@ -166,6 +311,17 @@ VOID MagiUnmapMaliMmio(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     Ctx->PmuMmioBytes  = 0u;
     Ctx->MaliProbed    = FALSE;
     Ctx->GpuPowered    = FALSE;
+    KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+
+    if (maliVa && maliBytes > 0u) {
+        MmUnmapIoSpace(maliVa, maliBytes);
+    }
+    if (vopVa && vopBytes > 0u) {
+        MmUnmapIoSpace(vopVa, vopBytes);
+    }
+    if (pmuVa && pmuBytes > 0u) {
+        MmUnmapIoSpace(pmuVa, pmuBytes);
+    }
 }
 
 NTSTATUS APIENTRY MagiQueryAdapterInfo(
@@ -182,27 +338,22 @@ NTSTATUS APIENTRY MagiQueryAdapterInfo(
         case DXGKQAITYPE_DRIVERCAPS:
         {
             DXGK_DRIVERCAPS * caps;
-            if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) {
+            SIZE_T            minWin8 = FIELD_OFFSET(DXGK_DRIVERCAPS, WDDMVersion) + sizeof(caps->WDDMVersion);
+            SIZE_T            zeroLen;
+            if (pQueryAdapterInfo->OutputDataSize < minWin8) {
                 return STATUS_BUFFER_TOO_SMALL;
             }
-            caps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
-            RtlZeroMemory(caps, sizeof(DXGK_DRIVERCAPS));
-            caps->WDDMVersion = DXGKDDI_WDDMv2;
-            caps->MaxAllocationListSlotId = 32u;
-            caps->ApertureSegmentCommitLimit = 0u;
-            caps->MaxPointerWidth  = 0u;
-            caps->MaxPointerHeight = 0u;
-            caps->PointerCaps.Value = 0u;
-            caps->InterruptMessageNumber = 0u;
-            caps->NumberOfSwizzlingRanges = 0u;
-            caps->MaxOverlays = 0u;
-            caps->GammaRampCaps.Gamma_Rgb256x3x16 = 0u;
-            caps->PresentationCaps.NoScreenToScreenBlt = 1u;
-            caps->MaxQueuedFlipOnVSync = 0u;
-            caps->FlipCaps.FlipOnVSyncWithNoWait = 0u;
-            caps->SchedulingCaps.MultiEngineAware = 0u;
-            caps->MemoryManagementCaps.OutOfOrderLock = 0u;
-            caps->GpuEngineTopology.NbAsymetricProcessingNodes = 0u;
+            caps    = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+            zeroLen = (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS))
+                          ? pQueryAdapterInfo->OutputDataSize
+                          : sizeof(DXGK_DRIVERCAPS);
+            RtlZeroMemory(caps, zeroLen);
+            /* KMDOD registers DXGKDDI_INTERFACE_VERSION_WIN8 -> report clean WDDM 1.2 non-VGA caps. */
+            caps->WDDMVersion = DXGKDDI_WDDMv1_2;
+            caps->HighestAcceptableAddress.QuadPart = -1LL;
+            if (zeroLen >= RTL_SIZEOF_THROUGH_FIELD(DXGK_DRIVERCAPS, SupportNonVGA)) {
+                caps->SupportNonVGA = 1u;
+            }
             return STATUS_SUCCESS;
         }
 
@@ -232,7 +383,7 @@ NTSTATUS APIENTRY MagiEscape(
         return STATUS_INVALID_PARAMETER;
     }
 
-    ctx->EscapeCount++;
+    InterlockedIncrement64((volatile LONG64 *)&ctx->EscapeCount);
     hdr = (magi_escape_header_t *)pEscape->pPrivateDriverData;
     if (hdr->magic != MAGI_ESCAPE_MAGIC || hdr->version != MAGI_ESCAPE_VERSION) {
         return STATUS_INVALID_PARAMETER;
@@ -279,14 +430,51 @@ NTSTATUS APIENTRY MagiEscape(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             req = (magi_job_submit_req_t *)payload;
-            req->out_fence_id = ++ctx->NextEscapeFence;
+            /* User-mode escapes exclusively target AS0 with 64-byte-aligned job chains and zero reserved flags. */
+            if (req->slot >= MAGI_NUM_GPU_NODES ||
+                req->as_id != 0u ||
+                (req->jc_gpu_va & 0x3FULL) != 0ULL ||
+                req->config_flags != 0u) {
+                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+            }
+            ExAcquireFastMutex(&ctx->JmLock);
+            {
+                HANDLE curPid = PsGetCurrentProcessId();
+                BOOLEAN ownerDenied = FALSE;
+                ExAcquireFastMutex(&ctx->MmuLock);
+                if (ctx->ActiveEscapeOwnerPid != NULL && ctx->ActiveEscapeOwnerPid != curPid) {
+                    ownerDenied = TRUE;
+                }
+                ExReleaseFastMutex(&ctx->MmuLock);
+                if (ownerDenied) {
+                    ExReleaseFastMutex(&ctx->JmLock);
+                    hdr->status = (int32_t)STATUS_ACCESS_DENIED;
+                    return STATUS_ACCESS_DENIED;
+                }
+                if (req->jc_gpu_va != 0ULL &&
+                    !MagiMmuValidateOwnerGpuVa(ctx, req->jc_gpu_va, curPid)) {
+                    ExReleaseFastMutex(&ctx->JmLock);
+                    hdr->status = (int32_t)STATUS_ACCESS_DENIED;
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+            {
+                ULONG fence = (ULONG)InterlockedIncrement((volatile LONG *)&ctx->NextEscapeFence);
+                if (fence == 0u) {
+                    fence = (ULONG)InterlockedIncrement((volatile LONG *)&ctx->NextEscapeFence);
+                }
+                req->out_fence_id = fence;
+            }
             st = MagiJmSubmitJobChain(
                 ctx,
                 req->slot,
-                req->as_id,
+                0u,
                 req->jc_gpu_va,
                 req->affinity_mask,
-                req->out_fence_id);
+                req->out_fence_id,
+                FALSE);
+            ExReleaseFastMutex(&ctx->JmLock);
             hdr->payload_bytes = (uint32_t)sizeof(magi_job_submit_req_t);
             hdr->status        = (int32_t)st;
             return st;
@@ -295,19 +483,61 @@ NTSTATUS APIENTRY MagiEscape(
         case MAGI_ESC_OP_WAIT_FENCE:
         {
             magi_fence_wait_req_t * req;
+            ULONG completed = 0u;
+            NTSTATUS st;
             if (avail < sizeof(magi_fence_wait_req_t)) {
                 hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
                 return STATUS_BUFFER_TOO_SMALL;
             }
             req = (magi_fence_wait_req_t *)payload;
-            if (req->slot >= MAGI_NUM_GPU_NODES) {
-                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
-                return STATUS_INVALID_PARAMETER;
-            }
-            req->completed_fence = ctx->JmSlots[req->slot].LastCompletedFence;
+            st = MagiJmWaitFence(ctx, req->slot, req->target_fence, req->timeout_ms, &completed);
+            req->completed_fence = completed;
             hdr->payload_bytes   = (uint32_t)sizeof(magi_fence_wait_req_t);
-            hdr->status          = (int32_t)STATUS_SUCCESS;
-            return STATUS_SUCCESS;
+            hdr->status          = (int32_t)st;
+            return st;
+        }
+
+        case MAGI_ESC_OP_BO_MAP:
+        {
+            magi_bo_map_req_t * req;
+            ULONG handle = 0u;
+            ULONGLONG gpuVa = 0ULL;
+            NTSTATUS st;
+            if (avail < sizeof(magi_bo_map_req_t)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            req = (magi_bo_map_req_t *)payload;
+            st = MagiMmuMapUserBuffer(
+                ctx,
+                req->user_va,
+                req->size_bytes,
+                req->flags,
+                &handle,
+                &gpuVa);
+            req->out_handle    = handle;
+            req->out_gpu_va    = gpuVa;
+            hdr->payload_bytes = (uint32_t)sizeof(magi_bo_map_req_t);
+            hdr->status        = (int32_t)st;
+            return st;
+        }
+
+        case MAGI_ESC_OP_BO_UNMAP:
+        {
+            magi_bo_unmap_req_t * req;
+            NTSTATUS st;
+            if (avail < sizeof(magi_bo_unmap_req_t)) {
+                hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            req = (magi_bo_unmap_req_t *)payload;
+            /* Serialize BO unmap with JmLock to eliminate submit/unmap TOCTOU on AS0. */
+            ExAcquireFastMutex(&ctx->JmLock);
+            st = MagiMmuUnmapUserBuffer(ctx, req->handle);
+            ExReleaseFastMutex(&ctx->JmLock);
+            hdr->payload_bytes = (uint32_t)sizeof(magi_bo_unmap_req_t);
+            hdr->status        = (int32_t)st;
+            return st;
         }
 
         case MAGI_ESC_OP_GET_VOP_INFO:
@@ -346,6 +576,19 @@ NTSTATUS APIENTRY MagiEscape(
             return st;
         }
 
+        case MAGI_ESC_OP_RAMOOPS_LOG:
+        {
+            /* ADR-0021 fail-closed: only allowed on positively-admitted RK3562 DOOGEE U10. */
+            ULONG writeLen = (hdr->payload_bytes < avail) ? hdr->payload_bytes : avail;
+            if (ctx->BoardEnv.board_id != MAGI_BOARD_RK3562_DOOGEE_U10 || writeLen == 0u || writeLen > 3072u) {
+                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+            }
+            MagiKmdRamoopsWriteBytes(ctx, payload, writeLen);
+            hdr->status = (int32_t)STATUS_SUCCESS;
+            return STATUS_SUCCESS;
+        }
+
 #ifdef MAGI_WDDM_LAB_FLAVOUR
         case MAGI_ESC_OP_LAB_MMIO_READ:
         {
@@ -356,7 +599,7 @@ NTSTATUS APIENTRY MagiEscape(
             }
             req = (MAGI_LAB_MMIO_READ_REQ *)payload;
             if (!ctx->MaliMmioVa || (req->Offset & 3u) != 0u ||
-                (SIZE_T)(req->Offset + 4u) > ctx->MaliMmioBytes) {
+                ((SIZE_T)req->Offset + 4u) > ctx->MaliMmioBytes) {
                 hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
                 return STATUS_INVALID_PARAMETER;
             }

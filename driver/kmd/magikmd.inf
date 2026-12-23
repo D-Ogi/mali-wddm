@@ -19,7 +19,6 @@ PnpLockdown = 1
 
 [DestinationDirs]
 DefaultDestDir = 13
-Magi_UmdFiles  = 11
 
 [SourceDisksNames]
 1 = %DiskName%,,,
@@ -29,27 +28,26 @@ magikmd.sys = 1
 magiumd.dll = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0
+%MagiMfg% = Standard,NTARM64.10.0...16299
 
-[Standard.NTARM64.10.0]
+[Standard.NTARM64.10.0...16299]
 %MagiG52.DeviceDesc%    = Magi_Inst, ACPI\MALI0052
 %MagiG31.DeviceDesc%    = Magi_Inst, ACPI\MALI0031
 %MagiG72.DeviceDesc%    = Magi_Inst, ACPI\MALI0072
-%MagiRk3562.DeviceDesc% = Magi_Inst, ACPI\RK3562GPU
+%MagiRk3562.DeviceDesc% = Magi_Inst, ACPI\RKCP3562
 
 [Magi_Inst.NTARM64]
 FeatureScore = F8
-CopyFiles    = Magi_CopyFiles, Magi_UmdFiles
+CopyFiles    = Magi_CopyFiles
 AddReg       = Magi_UserModeReg
 
 [Magi_CopyFiles]
 magikmd.sys
-
-[Magi_UmdFiles]
 magiumd.dll
 
 [Magi_UserModeReg]
-HKR,, UserModeDriverName, 0x00010000, magiumd.dll, magiumd.dll, magiumd.dll
+; Driver Isolation compliant DIRID 13 (%13%) UMD registration for Full WDDM mode.
+HKR,, UserModeDriverName, 0x00010000, %13%\magiumd.dll, %13%\magiumd.dll, %13%\magiumd.dll
 
 [Magi_Inst.NTARM64.Services]
 AddService = magikmd, 0x00000002, Magi_Service_Inst
@@ -64,7 +62,9 @@ ServiceBinary  = %13%\magikmd.sys
 AddReg         = Magi_DriverDefaults
 
 [Magi_DriverDefaults]
-HKR, Parameters, EnableFullWddm, 0x00010001, 2
+; 0 = KMDOD display-only (safe guaranteed scanout + full Mali-G52 MMU/JM/VOP2/SCMI escapes)
+; 2 = Full WDDM 2.0+ (enable once real D3D11/PanVK UMD rendering is active)
+HKR, Parameters, EnableFullWddm, 0x00010001, 0
 
 [Strings]
 MagiMfg              = "Magi (mali-wddm)"

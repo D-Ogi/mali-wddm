@@ -42,7 +42,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         Device (GPU0)
         {
             Name (_HID, "MALI0052")
-            Name (_CID, "RK3562GPU")
+            Name (_CID, "RKCP3562")
             Name (_UID, 0)
             Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
@@ -55,8 +55,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* Synopsys DWC3 USB DRD / xHCI controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181).
-         * Uses board-specific _HID until UEFI switches DWC3 out of fastboot device mode. */
+        /* Synopsys DWC3 USB DRD controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181).
+         * Keep board-specific _HID until DWC3 UFX PHY/clock handoff is validated after storage/GPU bring-up. */
         Device (USB0)
         {
             Name (_HID, "RKCP0D10")
@@ -70,7 +70,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* Synopsys DWCMSHC SDHCI eMMC controller (0xff870000, 64 KB, SPI 63 -> GSIV 95). */
+        /* Synopsys DWCMSHC SDHCI eMMC controller (0xff870000, 64 KB) + RK3562 PERI_CRU (0xff130000, 64 KB)
+         * + dedicated ramoops telemetry slice (0x00180000, 16 KB), SPI 63 -> GSIV 95. */
         Device (MMC0)
         {
             Name (_HID, "RKCP0D40")
@@ -80,6 +81,8 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0xFF870000, 0x00010000)
+                Memory32Fixed (ReadWrite, 0xFF130000, 0x00010000)
+                Memory32Fixed (ReadWrite, 0x00180000, 0x00004000)
                 Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 95 }
             })
         }
@@ -98,12 +101,14 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* SeekWave SKW6621S Bluetooth HCI on DW-APB-UART1 (0xff670000, 256 B, SPI 31 -> GSIV 63). */
+        /* SeekWave SKW6621S Bluetooth HCI: serial@ff670000 is disabled in DOOGEE U10 rk-kernel.dtb
+         * (SeekWave SWT6621S routes both Wi-Fi and BT over SDIO WIF0 0xFF890000). Keep disabled
+         * (_STA = 0) so Windows never probes clock-gated UART1 registers. */
         Device (BTH0)
         {
             Name (_HID, "RKCP662B")
             Name (_UID, 0)
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0xFF670000, 0x00000100)

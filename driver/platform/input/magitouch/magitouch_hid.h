@@ -65,10 +65,30 @@ typedef struct gsl_fw_entry {
     uint32_t val;
 } gsl_fw_entry_t;
 
+/* Tracked active touch contact state across consecutive frames for lift-off synthesis. */
+typedef struct magi_touch_tracked_contact {
+    bool     valid;
+    uint8_t  contact_id;
+    uint16_t x;
+    uint16_t y;
+} magi_touch_tracked_contact_t;
+
+typedef struct magi_touch_tracker {
+    magi_touch_tracked_contact_t prev[MAGI_TOUCH_MAX_CONTACTS];
+} magi_touch_tracker_t;
+
 extern const uint8_t  g_MagiTouchHidReportDesc[];
 extern const uint32_t g_MagiTouchHidReportDescLen;
 
-/* Decode a raw 44-byte GSL3673 register 0x80 packet into a Windows 11 HID Multi-Touch report. */
+/* Decode a raw 44-byte GSL3673 packet and emit explicit release entries (flags=0x00)
+ * for any previously active contacts absent from the current packet. */
+bool magi_touch_parse_gsl_packet(
+    const uint8_t raw[44],
+    uint16_t scan_time_100us,
+    magi_touch_tracker_t * tracker,
+    magi_hid_touch_report_t * out_report);
+
+/* Stateless convenience wrapper (no cross-frame lift-off tracking). */
 bool magi_touch_decode_gsl_packet(
     const uint8_t raw[44],
     uint16_t scan_time_100us,

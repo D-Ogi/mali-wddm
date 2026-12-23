@@ -107,24 +107,34 @@ typedef LONG (WINAPI *PFN_D3DKMTCloseAdapter)(MAGI_D3DKMT_CLOSEADAPTER *);
 
 static BOOL MagiProbeLiveKmdAdapter(magi_adapter_caps_v1_t * outCaps)
 {
-    HMODULE gdi = GetModuleHandleA("gdi32.dll");
-    PFN_D3DKMTEnumAdapters2    pEnum;
-    PFN_D3DKMTQueryAdapterInfo pQuery;
-    PFN_D3DKMTCloseAdapter     pClose;
+    HMODULE mod = GetModuleHandleW(L"gdi32.dll");
+    PFN_D3DKMTEnumAdapters2    pEnum  = NULL;
+    PFN_D3DKMTQueryAdapterInfo pQuery = NULL;
+    PFN_D3DKMTCloseAdapter     pClose = NULL;
     MAGI_D3DKMT_ENUMADAPTERS2  ea;
     MAGI_D3DKMT_ADAPTERINFO    infos[8];
     ULONG i;
 
-    if (!gdi) {
-        gdi = LoadLibraryA("gdi32.dll");
+    if (!mod) {
+        mod = LoadLibraryW(L"gdi32.dll");
     }
-    if (!gdi) {
-        return FALSE;
+    if (mod) {
+        pEnum  = (PFN_D3DKMTEnumAdapters2)GetProcAddress(mod, "D3DKMTEnumAdapters2");
+        pQuery = (PFN_D3DKMTQueryAdapterInfo)GetProcAddress(mod, "D3DKMTQueryAdapterInfo");
+        pClose = (PFN_D3DKMTCloseAdapter)GetProcAddress(mod, "D3DKMTCloseAdapter");
     }
-
-    pEnum  = (PFN_D3DKMTEnumAdapters2)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
-    pQuery = (PFN_D3DKMTQueryAdapterInfo)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
-    pClose = (PFN_D3DKMTCloseAdapter)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+    if (!pEnum || !pQuery || !pClose) {
+        mod = GetModuleHandleW(L"win32u.dll");
+        if (!mod) {
+            mod = LoadLibraryW(L"win32u.dll");
+        }
+        if (!mod) {
+            return FALSE;
+        }
+        pEnum  = (PFN_D3DKMTEnumAdapters2)GetProcAddress(mod, "NtGdiDdDDIEnumAdapters2");
+        pQuery = (PFN_D3DKMTQueryAdapterInfo)GetProcAddress(mod, "NtGdiDdDDIQueryAdapterInfo");
+        pClose = (PFN_D3DKMTCloseAdapter)GetProcAddress(mod, "NtGdiDdDDICloseAdapter");
+    }
     if (!pEnum || !pQuery || !pClose) {
         return FALSE;
     }
@@ -308,10 +318,13 @@ PFN_vkVoidFunction WINAPI vk_icdGetPhysicalDeviceProcAddr(VkInstance_T * instanc
     return vk_icdGetInstanceProcAddr(instance, pName);
 }
 
+static PFN_vkVoidFunction (WINAPI *volatile g_MagiIcdRelocAnchor)(VkInstance_T *, const char *) =
+    vk_icdGetInstanceProcAddr;
+
 BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD dwReason, LPVOID lpReserved)
 {
     UNREFERENCED_PARAMETER(hInstance);
     UNREFERENCED_PARAMETER(dwReason);
     UNREFERENCED_PARAMETER(lpReserved);
-    return TRUE;
+    return g_MagiIcdRelocAnchor ? TRUE : FALSE;
 }

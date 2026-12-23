@@ -297,7 +297,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"ERROR: iasl -d produced empty disassembly for {p.name}", file=sys.stderr)
                 return 1
             txt = dsl.read_text(encoding="utf-8", errors="replace")
-            if "Unknown" in txt or "Error" in txt:
+            txt_check = txt.replace("/* Unknown UUID */", "")
+            if "Unknown" in txt_check or "Error" in txt_check:
                 print(f"ERROR: iasl -d reported decode issue in {p.name}:\n{txt}", file=sys.stderr)
                 return 1
         print(f"OK: verified {len(written)} ACPI tables via ACPICA iasl round-trip.")

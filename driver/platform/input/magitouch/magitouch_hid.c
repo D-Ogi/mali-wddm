@@ -62,6 +62,8 @@ const uint8_t g_MagiTouchHidReportDesc[] = {
       0x75, 0x10,       /* Report Size (16) */
       0x95, 0x01,       /* Report Count (1) */
       0x81, 0x02,       /* Input (Data,Var,Abs) */
+      0x65, 0x00,       /* Unit (None) - reset global Unit before Contact Count */
+      0x55, 0x00,       /* Unit Exponent (0) - reset global Unit Exponent */
       0x09, 0x54,       /* Usage (Contact Count) */
       0x25, 0x0A,       /* Logical Maximum (10) */
       0x75, 0x08,       /* Report Size (8) */
@@ -78,19 +80,28 @@ const uint8_t g_MagiTouchHidReportDesc[] = {
 
 const uint32_t g_MagiTouchHidReportDescLen = (uint32_t)sizeof(g_MagiTouchHidReportDesc);
 
-bool magi_touch_decode_gsl_packet(
+bool magi_touch_parse_gsl_packet(
     const uint8_t raw[44],
     uint16_t scan_time_100us,
+    magi_touch_tracker_t * tracker,
     magi_hid_touch_report_t * out_report)
 {
     uint8_t count;
+    uint8_t cur_count = 0u;
+    uint8_t total_count = 0u;
+    uint8_t next_idx = 0u;
     uint8_t i;
+    uint8_t j;
+    magi_hid_contact_t   cur[MAGI_TOUCH_MAX_CONTACTS];
+    magi_touch_tracker_t next_tracker;
 
     if (!raw || !out_report) {
         return false;
     }
 
     memset(out_report, 0, sizeof(*out_report));
+    memset(cur, 0, sizeof(cur));
+    memset(&next_tracker, 0, sizeof(next_tracker));
     out_report->report_id = MAGI_TOUCH_REPORT_ID;
     out_report->scan_time = scan_time_100us;
 
@@ -108,16 +119,83 @@ bool magi_touch_decode_gsl_packet(
         uint16_t xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
         uint16_t x  = (uint16_t)(xw & 0x0FFFu);
         uint8_t  id = (uint8_t)((xw >> 12) & 0x0Fu);
+        uint8_t  cid = (id > 0u) ? (uint8_t)(id - 1u) : i;
+        bool     dup = false;
 
         if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
         if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
 
-        out_report->contacts[i].flags      = 0x03u; /* Tip Switch | In Range */
-        out_report->contacts[i].contact_id = (id > 0u) ? (uint8_t)(id - 1u) : i;
-        out_report->contacts[i].x          = x;
-        out_report->contacts[i].y          = y;
+        for (j = 0u; j < cur_count; j++) {
+            if (cur[j].contact_id == cid) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            continue;
+        }
+
+        cur[cur_count].flags      = 0x03u; /* Tip Switch | In Range */
+        cur[cur_count].contact_id = cid;
+        cur[cur_count].x          = x;
+        cur[cur_count].y          = y;
+        cur_count++;
     }
 
-    out_report->contact_count = count;
+    /* Emit explicit lift-off entries (TipSwitch=0, InRange=0) FIRST so lifting contacts
+     * are never dropped even when 10 fingers are active and a new contact lands simultaneously. */
+    if (tracker) {
+        for (i = 0u; i < MAGI_TOUCH_MAX_CONTACTS; i++) {
+            bool still_active = false;
+            if (!tracker->prev[i].valid) {
+                continue;
+            }
+            for (j = 0u; j < cur_count; j++) {
+                if (cur[j].contact_id == tracker->prev[i].contact_id) {
+                    still_active = true;
+                    break;
+                }
+            }
+            if (!still_active) {
+                if (total_count < MAGI_TOUCH_MAX_CONTACTS) {
+                    out_report->contacts[total_count].flags      = 0x00u; /* Tip=0, InRange=0 (release) */
+                    out_report->contacts[total_count].contact_id = tracker->prev[i].contact_id;
+                    out_report->contacts[total_count].x          = tracker->prev[i].x;
+                    out_report->contacts[total_count].y          = tracker->prev[i].y;
+                    total_count++;
+                } else if (next_idx < MAGI_TOUCH_MAX_CONTACTS) {
+                    /* Defensive retention: never forget an un-emitted release. */
+                    next_tracker.prev[next_idx++] = tracker->prev[i];
+                }
+            }
+        }
+    }
+
+    /* Emit active contacts in remaining slots; record only emitted active contacts in next_tracker
+     * so any deferred new finger lands cleanly on the next scan frame without losing releases. */
+    for (i = 0u; i < cur_count && total_count < MAGI_TOUCH_MAX_CONTACTS; i++) {
+        out_report->contacts[total_count++] = cur[i];
+        if (tracker && next_idx < MAGI_TOUCH_MAX_CONTACTS) {
+            next_tracker.prev[next_idx].valid      = true;
+            next_tracker.prev[next_idx].contact_id = cur[i].contact_id;
+            next_tracker.prev[next_idx].x          = cur[i].x;
+            next_tracker.prev[next_idx].y          = cur[i].y;
+            next_idx++;
+        }
+    }
+
+    if (tracker) {
+        *tracker = next_tracker;
+    }
+
+    out_report->contact_count = total_count;
     return true;
+}
+
+bool magi_touch_decode_gsl_packet(
+    const uint8_t raw[44],
+    uint16_t scan_time_100us,
+    magi_hid_touch_report_t * out_report)
+{
+    return magi_touch_parse_gsl_packet(raw, scan_time_100us, NULL, out_report);
 }

@@ -57,11 +57,11 @@ magi_board_envelope_t magi_board_admit(
 
     /*
      * Positive match for DOOGEE U10 / Rockchip RK3562 (Mali-G52 r1p0, 0x7402xxxx).
-     * Requires both ACPI _HID (MALI0052) and _CID (RK3562GPU), and rejects if a
+     * Requires both ACPI _HID (MALI0052) and ACPI 6.5 _CID (RKCP3562), and rejects if a
      * non-zero live GPU_ID disagrees with Bifrost G52 (0x7402).
      */
     if (magi_str_eq_ascii(acpi_hid, "MALI0052") &&
-        magi_str_eq_ascii(acpi_cid, "RK3562GPU")) {
+        magi_str_eq_ascii(acpi_cid, "RKCP3562")) {
         if (gpu_id_raw != 0u && arch_prod != 0x7402u) {
             return make_denied(MAGI_BOARD_REASON_GPU_MISMATCH);
         }

@@ -13,11 +13,12 @@ $WorkspaceRoot = Get-MagiWorkspaceRoot -RepoRoot $RepoRoot
 if ([string]::IsNullOrWhiteSpace($Kits))   { $Kits   = Join-Path $WorkspaceRoot "toolchain\nuget" }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { $OutDir = Join-Path $WorkspaceRoot "build\storage-arm64" }
 
-$wdkRoot  = Join-Path $Kits "microsoft.windows.wdk.arm64\c"
-$sdkRoot  = Join-Path $Kits "microsoft.windows.sdk.cpp\c"
-$clangCl  = Join-Path $LlvmBin "clang-cl.exe"
-$lldLink  = Join-Path $LlvmBin "lld-link.exe"
-$verifyPe = Join-Path $RepoRoot "tools\quality\verify_kmd_pe.py"
+$wdkRoot    = Join-Path $Kits "microsoft.windows.wdk.arm64\c"
+$sdkRoot    = Join-Path $Kits "microsoft.windows.sdk.cpp\c"
+$clangCl    = Join-Path $LlvmBin "clang-cl.exe"
+$linkerInfo = Get-MagiKernelLinker -LlvmBin $LlvmBin
+$linkerExe  = $linkerInfo.Path
+$verifyPe   = Join-Path $RepoRoot "tools\quality\verify_kmd_pe.py"
 
 $objDir = Join-Path $OutDir "obj"
 $pkgDir = Join-Path $OutDir "package"
@@ -26,7 +27,7 @@ New-Item -ItemType Directory -Force -Path $objDir, $pkgDir | Out-Null
 
 $ccFlags = @(
     "--target=aarch64-pc-windows-msvc",
-    "/nologo", "/c", "/O2", "/W4", "/WX", "/GS-", "/kernel", "/TC",
+    "/nologo", "/c", "/O2", "/W4", "/WX", "/GS", "/kernel", "/TC",
     "-Wno-invalid-token-paste",
     "/D_ARM64_=1", "/DARM64=1", "/D_WIN64=1",
     "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
@@ -50,12 +51,16 @@ foreach ($src in $sources) {
 
 $sysOut = Join-Path $pkgDir "rk3562emmc.sys"
 $libDir = "$wdkRoot\Lib\$KitVersion\km\arm64"
-Write-Host "==> Linking $sysOut"
-& $lldLink `
-    /NOLOGO /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /ENTRY:DriverEntry `
-    /NODEFAULTLIB /RELEASE /OPT:REF /OPT:ICF /NXCOMPAT /DYNAMICBASE /ALIGN:0x1000 /Brepro `
-    "/LIBPATH:$libDir" "/OUT:$sysOut" @objs `
-    storport.lib ntoskrnl.lib hal.lib bufferoverflowfastfailk.lib libcntpr.lib
+Write-Host "==> Linking $sysOut ($linkerExe)"
+$linkArgs = @(
+    "/NOLOGO", "/MACHINE:ARM64", "/DRIVER", "/SUBSYSTEM:NATIVE,10.00", "/ENTRY:GsDriverEntry",
+    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/NXCOMPAT", "/DYNAMICBASE", "/INTEGRITYCHECK", "/Brepro",
+    "/LIBPATH:$libDir", "/OUT:$sysOut"
+)
+if ($linkerInfo.IsMsvc) { $linkArgs += "/BASE:0x1C0000000" } else { $linkArgs += "/ALIGN:0x1000" }
+$linkArgs += $objs
+$linkArgs += @("storport.lib", "bufferoverflowfastfailk.lib", "libcntpr.lib")
+& $linkerExe @linkArgs
 if ($LASTEXITCODE -ne 0) { throw "Link failed for $sysOut" }
 
 Copy-Item (Join-Path $PSScriptRoot "rk3562emmc.inf") (Join-Path $pkgDir "rk3562emmc.inf") -Force

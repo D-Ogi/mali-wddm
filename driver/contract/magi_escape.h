@@ -15,8 +15,27 @@ typedef enum magi_escape_op {
     MAGI_ESC_OP_WAIT_FENCE     = 4u,      /* Wait/poll completed fence on a JM slot */
     MAGI_ESC_OP_GET_VOP_INFO   = 5u,      /* Query VOP2 scanout/VSync state */
     MAGI_ESC_OP_GPU_SELFTEST   = 6u,      /* Stage M5: LPAE MMU + Bifrost Write-Value Job hardware selftest */
+    MAGI_ESC_OP_RAMOOPS_LOG    = 7u,      /* Bounded telemetry append to RK3562 console-ramoops-0 (DOOGEE U10 only) */
+    MAGI_ESC_OP_BO_MAP         = 8u,      /* Pin user-mode VA pages and map into Mali LPAE AS0 */
+    MAGI_ESC_OP_BO_UNMAP       = 9u,      /* Unmap GPU VA from Mali LPAE AS0 and unlock pages */
     MAGI_ESC_OP_LAB_MMIO_READ  = 0x1001u, /* Gated: MAGI_WDDM_LAB_FLAVOUR only */
 } magi_escape_op_t;
+
+#define MAGI_BO_MAP_FLAG_EXEC      (1u << 0)
+#define MAGI_BO_MAP_FLAG_READONLY  (1u << 1)
+
+typedef struct magi_bo_map_req {
+    uint64_t user_va;         /* Page-aligned user-mode virtual address */
+    uint64_t size_bytes;      /* Page-aligned byte size (max 16 MiB per BO) */
+    uint32_t flags;           /* MAGI_BO_MAP_FLAG_* */
+    uint32_t out_handle;      /* Assigned kernel BO handle */
+    uint64_t out_gpu_va;      /* Assigned GPU virtual address in AS0 */
+} magi_bo_map_req_t;
+
+typedef struct magi_bo_unmap_req {
+    uint32_t handle;          /* Handle returned by MAGI_ESC_OP_BO_MAP */
+    uint32_t reserved;
+} magi_bo_unmap_req_t;
 
 typedef struct magi_gpu_selftest_reply {
     uint64_t expected_magic;
