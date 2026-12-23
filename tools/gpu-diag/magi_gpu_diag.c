@@ -420,7 +420,7 @@ static int verify_gpt_pair_images(const uint8_t pri[34 * 512], const uint8_t bak
     uint32_t bhsz, bhcrc, bnum_ent, bent_sz, bpcrc;
     uint64_t bmy_lba, balt_lba, bflba, bllba, bplba;
 
-    /* Validate UEFI 2.7 §5.2.3 Protective MBR at LBA 0 (0x55 0xAA + 0xEE entry at LBA 1). */
+    /* Validate UEFI 2.7 Section 5.2.3 Protective MBR at LBA 0 (0x55 0xAA + 0xEE entry at LBA 1). */
     {
         int pmbr_ok = 0;
         int i;
@@ -669,6 +669,8 @@ static int print_gpt_partition_env(void)
         const DRIVE_LAYOUT_INFORMATION_EX *lay;
         DWORD i, maxCount, count;
         DWORD espPart = 0, winPart = 0, srcPart = 0;
+        DWORD winIdx = 0, srcIdx = 0;
+        uint64_t winStart = 0, winLen = 0, srcStart = 0, srcLen = 0;
         int hasMisc = 0, hasBootA = 0;
 
         while (pfx[k]) { dev_path[k] = pfx[k]; k++; }
@@ -690,7 +692,8 @@ static int print_gpt_partition_env(void)
 
         maxCount = (got - (DWORD)offsetof(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)) /
                    (DWORD)sizeof(PARTITION_INFORMATION_EX);
-        count = (lay->PartitionCount < maxCount) ? lay->PartitionCount : maxCount;
+        if (lay->PartitionCount > maxCount) continue;
+        count = lay->PartitionCount;
 
         for (i = 0; i < count; ++i) {
             const PARTITION_INFORMATION_EX *pe = &lay->PartitionEntry[i];
@@ -711,24 +714,67 @@ static int print_gpt_partition_env(void)
                 espPart = pe->PartitionNumber;
             } else if (winPart == 0 &&
                        memcmp(&pe->Gpt.PartitionType, &kMsBasicDataGuid, sizeof(GUID)) == 0 &&
+                       pe->StartingOffset.QuadPart >= 0 && pe->PartitionLength.QuadPart > 0 &&
                        sz >= (30ULL * 1024ULL * 1024ULL * 1024ULL) &&
                        nm[0] == L'w' && nm[1] == L'i' && nm[2] == L'n' && nm[3] == L'1' && nm[4] == L'1' && nm[5] == L'\0') {
-                winPart = pe->PartitionNumber;
+                winPart  = pe->PartitionNumber;
+                winIdx   = i;
+                winStart = (uint64_t)pe->StartingOffset.QuadPart;
+                winLen   = sz;
             } else if (srcPart == 0 &&
                        memcmp(&pe->Gpt.PartitionType, &kMsBasicDataGuid, sizeof(GUID)) == 0 &&
+                       pe->StartingOffset.QuadPart >= 0 && pe->PartitionLength.QuadPart > 0 &&
                        sz >= (4ULL * 1024ULL * 1024ULL * 1024ULL) &&
                        nm[0] == L'w' && nm[1] == L'i' && nm[2] == L'n' && nm[3] == L'1' && nm[4] == L'1' &&
                        nm[5] == L'_' && nm[6] == L's' && nm[7] == L'r' && nm[8] == L'c' && nm[9] == L'\0') {
-                srcPart = pe->PartitionNumber;
+                srcPart  = pe->PartitionNumber;
+                srcIdx   = i;
+                srcStart = (uint64_t)pe->StartingOffset.QuadPart;
+                srcLen   = sz;
             }
         }
 
         /* Require Android A/B internal eMMC signature (misc + boot_a) so USB sticks never shadow eMMC. */
         if (hasMisc && hasBootA) {
+            int srcAdjacent = 0;
+            if (winPart != 0 && srcPart != 0 &&
+                winLen <= (UINT64_MAX - winStart) &&
+                srcLen <= (UINT64_MAX - srcStart)) {
+                uint64_t winEnd = winStart + winLen;
+                uint64_t srcEnd = srcStart + srcLen;
+                if (srcStart >= winEnd && (srcStart - winEnd) <= (16ULL * 1024ULL * 1024ULL)) {
+                    int overlap = 0;
+                    DWORD j;
+                    for (j = 0; j < count; ++j) {
+                        const PARTITION_INFORMATION_EX *op = &lay->PartitionEntry[j];
+                        uint64_t oStart, oLen, oEnd;
+                        if (j == winIdx || j == srcIdx) continue;
+                        if (op->PartitionNumber == 0 || op->PartitionStyle != PARTITION_STYLE_GPT) continue;
+                        if (op->StartingOffset.QuadPart < 0 || op->PartitionLength.QuadPart < 0) {
+                            overlap = 1;
+                            break;
+                        }
+                        if (op->PartitionLength.QuadPart == 0) continue;
+                        oStart = (uint64_t)op->StartingOffset.QuadPart;
+                        oLen   = (uint64_t)op->PartitionLength.QuadPart;
+                        oEnd   = (oLen <= (UINT64_MAX - oStart)) ? (oStart + oLen) : UINT64_MAX;
+                        if (oStart < srcEnd && oEnd > winStart) {
+                            overlap = 1;
+                            break;
+                        }
+                    }
+                    if (!overlap) {
+                        srcAdjacent = 1;
+                    }
+                }
+            }
             out_str("set \"MAGI_EMMC_DISK="); out_u32((uint32_t)drv); out_str("\"\r\n");
             if (espPart != 0) { out_str("set \"MAGI_ESP_PART="); out_u32(espPart); out_str("\"\r\n"); }
             if (winPart != 0) { out_str("set \"MAGI_WIN11_PART="); out_u32(winPart); out_str("\"\r\n"); }
-            if (srcPart != 0) { out_str("set \"MAGI_SRC_PART="); out_u32(srcPart); out_str("\"\r\n"); }
+            if (srcPart != 0) {
+                out_str("set \"MAGI_SRC_PART="); out_u32(srcPart); out_str("\"\r\n");
+                out_str(srcAdjacent ? "set \"MAGI_SRC_ADJACENT=1\"\r\n" : "set \"MAGI_SRC_ADJACENT=0\"\r\n");
+            }
             return 0;
         }
     }
