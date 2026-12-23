@@ -8,7 +8,7 @@ Class       = HIDClass
 ClassGuid   = {745a17a0-74d3-11d0-b6fe-00a0c90f57da}
 Provider    = %MagiMfg%
 CatalogFile = magitouch.cat
-DriverVer   = 12/22/2026,0.1.0.0
+DriverVer   = 12/23/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -21,19 +21,19 @@ DefaultDestDir = 13
 magitouch.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0...16299
+%MagiMfg% = Standard,NTARM64.10.0...22000
 
-[Standard.NTARM64.10.0...16299]
+[Standard.NTARM64.10.0...22000]
 %MagiTouch.DeviceDesc% = MagiTouch_Inst, ACPI\RKCP3673
 
 [MagiTouch_Inst.NTARM64]
 CopyFiles = MagiTouch_CopyFiles
 
-[MagiTouch_Inst.NTARM64.HW]
-AddReg = MagiTouch_VhfLowerFilter
+[MagiTouch_Inst.NTARM64.Filters]
+AddFilter = vhf,, MagiTouch_VhfFilter
 
-[MagiTouch_VhfLowerFilter]
-HKR,,"LowerFilters",0x00010008,"vhf"
+[MagiTouch_VhfFilter]
+FilterPosition = Lower
 
 [MagiTouch_CopyFiles]
 magitouch.sys

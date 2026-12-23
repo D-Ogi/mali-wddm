@@ -11,7 +11,7 @@
     0x09, 0x22,       /* Usage (Finger) */ \
     0xA1, 0x02,       /* Collection (Logical) */ \
       0x09, 0x42,     /*   Usage (Tip Switch) */ \
-      0x09, 0x32,     /*   Usage (In Range) */ \
+      0x09, 0x47,     /*   Usage (Confidence) */ \
       0x15, 0x00,     /*   Logical Minimum (0) */ \
       0x25, 0x01,     /*   Logical Maximum (1) */ \
       0x75, 0x01,     /*   Report Size (1) */ \
@@ -26,15 +26,24 @@
       0x95, 0x01,     /*   Report Count (1) */ \
       0x81, 0x02,     /*   Input (Data,Var,Abs) */ \
       0x05, 0x01,     /*   Usage Page (Generic Desktop) */ \
+      0x65, 0x11,     /*   Unit (SI Lin: Distance cm) */ \
+      0x55, 0x0E,     /*   Unit Exponent (-2 => 0.1 mm) */ \
       0x09, 0x30,     /*   Usage (X) */ \
       0x15, 0x00,     /*   Logical Minimum (0) */ \
       0x26, 0x1F, 0x03, /* Logical Maximum (799) */ \
+      0x35, 0x00,     /*   Physical Minimum (0) */ \
+      0x46, 0x4A, 0x05, /* Physical Maximum (1354 => 135.4 mm) */ \
       0x75, 0x10,     /*   Report Size (16) */ \
       0x95, 0x01,     /*   Report Count (1) */ \
       0x81, 0x02,     /*   Input (Data,Var,Abs) */ \
       0x09, 0x31,     /*   Usage (Y) */ \
       0x26, 0xFF, 0x04, /* Logical Maximum (1279) */ \
+      0x46, 0x77, 0x08, /* Physical Maximum (2167 => 216.7 mm) */ \
       0x81, 0x02,     /*   Input (Data,Var,Abs) */ \
+      0x35, 0x00,     /*   Physical Minimum (0) - reset */ \
+      0x45, 0x00,     /*   Physical Maximum (0) - reset */ \
+      0x65, 0x00,     /*   Unit (None) - reset */ \
+      0x55, 0x00,     /*   Unit Exponent (0) - reset */ \
       0x05, 0x0D,     /*   Usage Page (Digitizers) */ \
     0xC0              /* End Collection */
 
@@ -106,8 +115,10 @@ bool magi_touch_parse_gsl_packet(
     out_report->scan_time = scan_time_100us;
 
     count = raw[0];
-    if (count > MAGI_TOUCH_MAX_CONTACTS) {
-        count = MAGI_TOUCH_MAX_CONTACTS;
+    if (count > MAGI_TOUCH_MAX_CONTACTS ||
+        (raw[1] == 0xFFu && raw[2] == 0xFFu && raw[3] == 0xFFu)) {
+        /* Reject corrupt / all-ones (0xFF) bus-fault packets without mutating tracker state. */
+        return false;
     }
 
     for (i = 0u; i < count; i++) {
@@ -115,12 +126,28 @@ bool magi_touch_parse_gsl_packet(
          *   [0..1]: Y[11:0] (little-endian)
          *   [2..3]: X[11:0] | (finger_id[3:0] << 12) */
         const uint8_t * p = &raw[4u + (i * 4u)];
-        uint16_t y  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
-        uint16_t xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-        uint16_t x  = (uint16_t)(xw & 0x0FFFu);
-        uint8_t  id = (uint8_t)((xw >> 12) & 0x0Fu);
-        uint8_t  cid = (id > 0u) ? (uint8_t)(id - 1u) : i;
+        uint16_t y;
+        uint16_t xw;
+        uint16_t x;
+        uint8_t  id;
+        uint8_t  cid;
         bool     dup = false;
+
+        /* Reject partial-chunk all-0xFF bus fault in an individual finger slot. */
+        if (p[0] == 0xFFu && p[1] == 0xFFu && p[2] == 0xFFu && p[3] == 0xFFu) {
+            return false;
+        }
+        y  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
+        xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+        x  = (uint16_t)(xw & 0x0FFFu);
+        id = (uint8_t)((xw >> 12) & 0x0Fu);
+
+        /* Silead GSL3673 assigns 1-based finger IDs (1..15); reject entire corrupt packet on id == 0
+         * so transient zeroed bus glitches never synthesize false lift-offs for active fingers. */
+        if (id == 0u) {
+            return false;
+        }
+        cid = (uint8_t)(id - 1u);
 
         if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
         if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
@@ -135,15 +162,19 @@ bool magi_touch_parse_gsl_packet(
             continue;
         }
 
-        cur[cur_count].flags      = 0x03u; /* Tip Switch | In Range */
+        cur[cur_count].flags      = MAGI_TOUCH_FLAG_ACTIVE;
         cur[cur_count].contact_id = cid;
         cur[cur_count].x          = x;
         cur[cur_count].y          = y;
         cur_count++;
     }
 
-    /* Emit explicit lift-off entries (TipSwitch=0, InRange=0) FIRST so lifting contacts
-     * are never dropped even when 10 fingers are active and a new contact lands simultaneously. */
+    /* Pass 1: Emit explicit lift-off entries (Tip=0, Confidence=1) FIRST for any previously
+     * active contacts absent from cur[].
+     * Pass 2: Emit all STILL-ACTIVE contacts (present in tracker->prev) next. Because
+     * lifted + still_active == prev_count <= MAGI_TOUCH_MAX_CONTACTS, no already-active contact
+     * can ever be evicted without a lift-off report even when new fingers appear earlier in raw[].
+     * Pass 3: Emit brand-new contacts into any remaining slots up to MAGI_TOUCH_MAX_CONTACTS. */
     if (tracker) {
         for (i = 0u; i < MAGI_TOUCH_MAX_CONTACTS; i++) {
             bool still_active = false;
@@ -156,40 +187,125 @@ bool magi_touch_parse_gsl_packet(
                     break;
                 }
             }
-            if (!still_active) {
-                if (total_count < MAGI_TOUCH_MAX_CONTACTS) {
-                    out_report->contacts[total_count].flags      = 0x00u; /* Tip=0, InRange=0 (release) */
-                    out_report->contacts[total_count].contact_id = tracker->prev[i].contact_id;
-                    out_report->contacts[total_count].x          = tracker->prev[i].x;
-                    out_report->contacts[total_count].y          = tracker->prev[i].y;
-                    total_count++;
-                } else if (next_idx < MAGI_TOUCH_MAX_CONTACTS) {
-                    /* Defensive retention: never forget an un-emitted release. */
-                    next_tracker.prev[next_idx++] = tracker->prev[i];
-                }
+            if (!still_active && total_count < MAGI_TOUCH_MAX_CONTACTS) {
+                out_report->contacts[total_count].flags      = MAGI_TOUCH_FLAG_RELEASE;
+                out_report->contacts[total_count].contact_id = tracker->prev[i].contact_id;
+                out_report->contacts[total_count].x          = tracker->prev[i].x;
+                out_report->contacts[total_count].y          = tracker->prev[i].y;
+                total_count++;
             }
         }
-    }
 
-    /* Emit active contacts in remaining slots; record only emitted active contacts in next_tracker
-     * so any deferred new finger lands cleanly on the next scan frame without losing releases. */
-    for (i = 0u; i < cur_count && total_count < MAGI_TOUCH_MAX_CONTACTS; i++) {
-        out_report->contacts[total_count++] = cur[i];
-        if (tracker && next_idx < MAGI_TOUCH_MAX_CONTACTS) {
-            next_tracker.prev[next_idx].valid      = true;
-            next_tracker.prev[next_idx].contact_id = cur[i].contact_id;
-            next_tracker.prev[next_idx].x          = cur[i].x;
-            next_tracker.prev[next_idx].y          = cur[i].y;
-            next_idx++;
+        /* Pass 2: Still-active contacts (preserving original tracking across saturation). */
+        for (i = 0u; i < cur_count && total_count < MAGI_TOUCH_MAX_CONTACTS; i++) {
+            bool was_active = false;
+            for (j = 0u; j < MAGI_TOUCH_MAX_CONTACTS; j++) {
+                if (tracker->prev[j].valid && tracker->prev[j].contact_id == cur[i].contact_id) {
+                    was_active = true;
+                    break;
+                }
+            }
+            if (!was_active) {
+                continue;
+            }
+            out_report->contacts[total_count++] = cur[i];
+            if (next_idx < MAGI_TOUCH_MAX_CONTACTS) {
+                next_tracker.prev[next_idx].valid      = true;
+                next_tracker.prev[next_idx].contact_id = cur[i].contact_id;
+                next_tracker.prev[next_idx].x          = cur[i].x;
+                next_tracker.prev[next_idx].y          = cur[i].y;
+                next_idx++;
+            }
         }
-    }
 
-    if (tracker) {
+        /* Pass 3: Brand-new contacts into remaining slots. */
+        for (i = 0u; i < cur_count && total_count < MAGI_TOUCH_MAX_CONTACTS; i++) {
+            bool was_active = false;
+            for (j = 0u; j < MAGI_TOUCH_MAX_CONTACTS; j++) {
+                if (tracker->prev[j].valid && tracker->prev[j].contact_id == cur[i].contact_id) {
+                    was_active = true;
+                    break;
+                }
+            }
+            if (was_active) {
+                continue;
+            }
+            out_report->contacts[total_count++] = cur[i];
+            if (next_idx < MAGI_TOUCH_MAX_CONTACTS) {
+                next_tracker.prev[next_idx].valid      = true;
+                next_tracker.prev[next_idx].contact_id = cur[i].contact_id;
+                next_tracker.prev[next_idx].x          = cur[i].x;
+                next_tracker.prev[next_idx].y          = cur[i].y;
+                next_idx++;
+            }
+        }
         *tracker = next_tracker;
+    } else {
+        for (i = 0u; i < cur_count && total_count < MAGI_TOUCH_MAX_CONTACTS; i++) {
+            out_report->contacts[total_count++] = cur[i];
+        }
     }
 
     out_report->contact_count = total_count;
     return true;
+}
+
+bool magi_touch_release_all(
+    uint16_t scan_time_100us,
+    magi_touch_tracker_t * tracker,
+    magi_hid_touch_report_t * out_report)
+{
+    uint8_t i;
+    uint8_t total = 0u;
+
+    if (!tracker || !out_report) {
+        return false;
+    }
+
+    memset(out_report, 0, sizeof(*out_report));
+    out_report->report_id = MAGI_TOUCH_REPORT_ID;
+    out_report->scan_time = scan_time_100us;
+
+    for (i = 0u; i < MAGI_TOUCH_MAX_CONTACTS; i++) {
+        if (!tracker->prev[i].valid) {
+            continue;
+        }
+        out_report->contacts[total].flags      = MAGI_TOUCH_FLAG_RELEASE;
+        out_report->contacts[total].contact_id = tracker->prev[i].contact_id;
+        out_report->contacts[total].x          = tracker->prev[i].x;
+        out_report->contacts[total].y          = tracker->prev[i].y;
+        total++;
+    }
+
+    memset(tracker, 0, sizeof(*tracker));
+    out_report->contact_count = total;
+    return (total > 0u);
+}
+
+uint32_t magi_touch_fw_coalesce_run(
+    const gsl_fw_entry_t * entries,
+    uint32_t count,
+    uint32_t start_idx)
+{
+    uint32_t start_reg;
+    uint32_t n_run = 1u;
+
+    if (!entries || start_idx >= count) {
+        return 0u;
+    }
+
+    start_reg = entries[start_idx].offset;
+    /* Coalesce ONLY 4-byte-aligned entries inside Silead's 128-byte SRAM window (0x00..0x7C). */
+    if (start_reg <= 0x7Cu && (start_reg & 3u) == 0u) {
+        while (n_run < 7u && n_run < (count - start_idx)) {
+            uint32_t next_off = entries[start_idx + n_run].offset;
+            if (next_off > 0x7Cu || next_off != (start_reg + n_run * 4u)) {
+                break;
+            }
+            n_run++;
+        }
+    }
+    return n_run;
 }
 
 bool magi_touch_decode_gsl_packet(
