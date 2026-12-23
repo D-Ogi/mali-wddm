@@ -69,34 +69,55 @@ typedef struct _MAGI_LAB_MMIO_READ_REQ {
 #define RK3562_VOP2_VP0_INTR_STATUS    0x00A8u
 #define RK3562_VOP2_VP0_FS_INTR_BIT    (1u << 0)
 
-#define MAGI_JM_PENDING_CAP 128u
+#define MAGI_JM_PENDING_INIT_CAP  256u
+#define MAGI_JM_PENDING_MAX_CAP   4096u
+#define MAGI_JM_FAILED_ESCAPE_CAP 8u
 
 typedef struct _MAGI_JM_PENDING_ITEM {
     ULONGLONG JcGpuVa;
     ULONGLONG AffinityMask;
+    ULONGLONG ProcessSeq;
     ULONG     AsId;
+    ULONG     AsGeneration;
     ULONG     FenceId;
     BOOLEAN   IsSwRetire;
 } MAGI_JM_PENDING_ITEM;
 
 typedef struct _MAGI_JM_SLOT_STATE {
-    ULONG                LastSubmittedFence;
-    ULONG                LastSubmittedWddmFence;
-    ULONG                LastEnqueuedWddmFence;
-    ULONG                LastSubmittedEscapeFence;
-    ULONG                LastCompletedFence;
-    ULONG                LastCompletedEscapeFence;
-    ULONG                LastStatus;
-    ULONG                FaultCount;
-    ULONG                BoundAsId;
-    BOOLEAN              InFlight;
-    BOOLEAN              IsWddmSubmission;
-    BOOLEAN              Stopping;
-    MAGI_JM_PENDING_ITEM Pending[MAGI_JM_PENDING_CAP];
-    ULONG                PendingHead;
-    ULONG                PendingTail;
-    ULONG                PendingCount;
+    ULONG                  LastSubmittedWddmFence;
+    ULONG                  LastSubmittedEscapeFence;
+    ULONG                  LastCompletedFence;
+    ULONG                  LastCompletedEscapeFence;
+    ULONG                  FailedEscapeFences[MAGI_JM_FAILED_ESCAPE_CAP];
+    ULONG                  FailedEscapeStatus[MAGI_JM_FAILED_ESCAPE_CAP];
+    ULONG                  FailedEscapeHead;
+    ULONG                  LastStatus;
+    ULONG                  FaultCount;
+    ULONG                  BoundAsId;
+    ULONGLONG              BoundProcessSeq;
+    BOOLEAN                InFlight;
+    BOOLEAN                IsWddmSubmission;
+    BOOLEAN                Stopping;
+    BOOLEAN                OverflowLatched;
+    BOOLEAN                PreemptRequested;
+    BOOLEAN                PreemptEscalated;
+    ULONG                  PreemptFenceId;
+    ULONG                  PreemptGeneration;
+    ULONG                  StopToken;
+    MAGI_JM_PENDING_ITEM * Pending;
+    ULONG                  PendingCap;
+    ULONG                  PendingHead;
+    ULONG                  PendingTail;
+    ULONG                  PendingCount;
 } MAGI_JM_SLOT_STATE;
+
+struct _MAGI_ADAPTER_CTX;
+
+typedef struct _MAGI_PREEMPT_DPC_CTX {
+    struct _MAGI_ADAPTER_CTX * Adapter;
+    ULONG                      Slot;
+    ULONG                      ExpectedGeneration;
+} MAGI_PREEMPT_DPC_CTX;
 
 typedef struct _MAGI_ADAPTER_CTX {
     PDEVICE_OBJECT           Pdo;
@@ -106,22 +127,29 @@ typedef struct _MAGI_ADAPTER_CTX {
     LUID                     AdapterLuid;
     BOOLEAN                  Started;
     BOOLEAN                  IrqsArmed;
+    BOOLEAN                  TimersArmed;
     BOOLEAN                  IsMessageSignaled;
     BOOLEAN                  FullWddmActive;
     volatile LONG            PendingDpc;
     volatile LONG            PendingMmuUnlockMask;
+    volatile LONG            PendingDeferredAsBind;
     volatile LONG            AsFaultedMask;
     ULONG                    InterruptCount;
     KSPIN_LOCK               AsLock;
+    KSPIN_LOCK               PreemptTimerLock;
     ULONG                    UsedAsMask;
     PVOID                    AsSlotOwner[MAGI_MAX_AS_SLOTS];
     ULONGLONG                AsSlotRootPa[MAGI_MAX_AS_SLOTS];
+    ULONG                    AsGeneration[MAGI_MAX_AS_SLOTS];
     volatile LONG            AsActiveCount[MAGI_MAX_AS_SLOTS];
     ULONG                    NextEvictAs;
+    volatile LONG64          NextProcessSeq;
     LIST_ENTRY               ProcessList;
     HANDLE                   ActiveEscapeOwnerPid;
+    /* Global lock order: g_MagiRegistryLock -> JmLock -> ScmiLock -> MmuLock -> AsLock -> PreemptTimerLock -> DIRQL ISR. */
     FAST_MUTEX               MmuLock;
     FAST_MUTEX               JmLock;
+    FAST_MUTEX               ScmiLock;
 
     /* UEFI GOP post-display handoff (Stage M3) + RK3562 VOP2 hardware flip */
     DXGK_DISPLAY_INFORMATION PostDisplay;
@@ -133,6 +161,11 @@ typedef struct _MAGI_ADAPTER_CTX {
     BOOLEAN                  VidPnCommitted;
     BOOLEAN                  LoggedVis;
     BOOLEAN                  LoggedCommit;
+    volatile LONG            LoggedChildRel;
+    volatile LONG            LoggedMonModes;
+    volatile LONG            LoggedIsSupVidPn;
+    volatile LONG            LoggedEnumCofunc;
+    volatile LONG            LoggedPresentSkip;
 
     PHYSICAL_ADDRESS         VopMmioPhys;
     SIZE_T                   VopMmioBytes;
@@ -154,7 +187,10 @@ typedef struct _MAGI_ADAPTER_CTX {
     SIZE_T                   MaliMmioBytes;
     volatile ULONG *         MaliMmioVa;
     BOOLEAN                  MaliProbed;
+    BOOLEAN                  PmuDomainPowered;
     BOOLEAN                  GpuPowered;
+    BOOLEAN                  GpuResetInProgress;
+    BOOLEAN                  GpuHwResetActive;
     BOOLEAN                  MmuReady;
     mali_gpu_id_info_t       GpuId;
     mali_device_profile_t    Profile;
@@ -166,7 +202,6 @@ typedef struct _MAGI_ADAPTER_CTX {
     ULONG                    PtPoolCount;
     MAGI_USER_BO             UserBos[MAGI_MAX_USER_BOS];
     ULONG                    NextUserBoHandle;
-    ULONGLONG                NextUserGpuVa;
     ULONGLONG                MmuFaultCount;
     ULONG                    LastMmuFaultStatus;
     ULONGLONG                LastMmuFaultVa;
@@ -175,9 +210,11 @@ typedef struct _MAGI_ADAPTER_CTX {
 
     MAGI_JM_SLOT_STATE       JmSlots[MAGI_NUM_GPU_NODES];
     KEVENT                   JmFenceEvent[MAGI_NUM_GPU_NODES];
+    KTIMER                   PreemptTimer[MAGI_NUM_GPU_NODES];
+    KDPC                     PreemptDpc[MAGI_NUM_GPU_NODES];
+    MAGI_PREEMPT_DPC_CTX     PreemptDpcCtx[MAGI_NUM_GPU_NODES];
     ULONGLONG                JmSubmitCount;
     ULONG                    NextEscapeFence;
-    ULONG                    NextProcessAsId;
 
     /* Versioned capability contract returned via KMTQAITYPE_UMDRIVERPRIVATE */
     magi_adapter_caps_v1_t   Caps;
@@ -194,6 +231,14 @@ extern const char g_MagiLabEscMarker[];
 #endif
 extern BOOLEAN g_MagiEnableFullWddm;
 extern BOOLEAN g_MagiProcessNotifyOn;
+
+static __inline BOOLEAN MagiIsAdmittedHwUnpowered(_In_opt_ const MAGI_ADAPTER_CTX * Ctx)
+{
+    return (Ctx && Ctx->MaliMmioVa && Ctx->MaliProbed &&
+            Ctx->BoardEnv.pmu_allowed && !Ctx->GpuPowered)
+               ? TRUE
+               : FALSE;
+}
 
 /* entry.c shared callbacks */
 DXGKDDI_ADD_DEVICE              MagiAddDevice;
@@ -249,7 +294,7 @@ VOID     MagiKmdRamoopsLog(_In_ PMAGI_ADAPTER_CTX Ctx, _In_z_ const char * Msg);
 ULONG    MagiJmIrqMessage(_In_ PMAGI_ADAPTER_CTX Ctx);
 ULONG    MagiMmuIrqMessage(_In_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiSyncIrqMsg(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG MessageNumber, _In_ PKSYNCHRONIZE_ROUTINE Routine, _In_opt_ PVOID Arg);
-VOID     MagiQuiesceAndMaskAllIrqs(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiTeardownAdapterHardware(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 DXGKDDI_QUERYADAPTERINFO               MagiQueryAdapterInfo;
 DXGKDDI_ESCAPE                         MagiEscape;
@@ -257,8 +302,8 @@ DXGKDDI_ESCAPE                         MagiEscape;
 /* mali_power.c */
 BOOLEAN  MagiPowerOnRk3562PmuGpuDomain(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 BOOLEAN  MagiPowerUpMaliCores(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiPowerUnmaskGpuIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 BOOLEAN  MagiGpuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
-VOID     MagiCleanInvalidateMaliCaches(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 /* mali_mmu.c */
 NTSTATUS MagiMmuInit(_Inout_ PMAGI_ADAPTER_CTX Ctx);
@@ -281,11 +326,86 @@ NTSTATUS MagiMmuMapUserBuffer(
     _Out_ PULONGLONG OutGpuVa);
 NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle);
 VOID     MagiMmuProcessPendingFaultsDpc(_Inout_ PMAGI_ADAPTER_CTX Ctx);
-VOID     MagiMmuRestoreAs0(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 BOOLEAN  MagiMmuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
+/* Shared ARM64 cache-maintenance helpers using dynamic CTR_EL0.DminLine (never hardcoded 64 B). */
+static __inline VOID MagiArm64DsbSy(VOID)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ __volatile__("dsb sy" ::: "memory");
+#else
+    KeMemoryBarrier();
+#endif
+}
+
+static __inline ULONG_PTR MagiArm64DcacheLineSize(VOID)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    ULONGLONG ctr = 0ULL;
+    ULONG     logWords;
+    ULONG_PTR line;
+    __asm__ __volatile__("mrs %0, ctr_el0" : "=r"(ctr));
+    logWords = (ULONG)((ctr >> 16) & 0xFu);
+    if (logWords > 6u) {
+        return 64u;
+    }
+    line = (ULONG_PTR)4u << logWords;
+    return line;
+#else
+    return 64u;
+#endif
+}
+
+static __inline VOID MagiArm64CleanDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (Va && Bytes > 0u) {
+        ULONG_PTR line = MagiArm64DcacheLineSize();
+        ULONG_PTR p    = ((ULONG_PTR)Va) & ~(line - 1u);
+        ULONG_PTR end  = ((ULONG_PTR)Va) + Bytes;
+        while (p < end) {
+            __asm__ __volatile__("dc cvac, %0" :: "r"(p) : "memory");
+            p += line;
+        }
+        __asm__ __volatile__("dsb sy" ::: "memory");
+    }
+#else
+    UNREFERENCED_PARAMETER(Va);
+    UNREFERENCED_PARAMETER(Bytes);
+    KeMemoryBarrier();
+#endif
+}
+
+static __inline VOID MagiArm64CleanInvDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    if (Va && Bytes > 0u) {
+        ULONG_PTR line = MagiArm64DcacheLineSize();
+        ULONG_PTR p    = ((ULONG_PTR)Va) & ~(line - 1u);
+        ULONG_PTR end  = ((ULONG_PTR)Va) + Bytes;
+        while (p < end) {
+            __asm__ __volatile__("dc civac, %0" :: "r"(p) : "memory");
+            p += line;
+        }
+        __asm__ __volatile__("dsb sy" ::: "memory");
+    }
+#else
+    UNREFERENCED_PARAMETER(Va);
+    UNREFERENCED_PARAMETER(Bytes);
+    KeMemoryBarrier();
+#endif
+}
+
 /* mali_jm.c */
+NTSTATUS MagiJmAllocPendingRings(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmFreePendingRings(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiJmInit(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmInitPreemptTimers(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmCancelPreemptTimers(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmStopAllSlotsNoReset(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmResetAfterTimeout(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiJmResetForDeviceReset(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+ULONG    MagiJmGetInFlightAsMask(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 NTSTATUS MagiJmSubmitJobChain(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,
     _In_ ULONG Slot,
@@ -294,13 +414,35 @@ NTSTATUS MagiJmSubmitJobChain(
     _In_ ULONGLONG AffinityMask,
     _In_ ULONG FenceId,
     _In_ BOOLEAN IsWddmSubmission);
-NTSTATUS MagiJmSubmitWddmFifo(
+VOID     MagiJmSubmitWddmFifo(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,
     _In_ ULONG Slot,
     _In_ ULONG AsId,
+    _In_ ULONG AsGeneration,
+    _In_ ULONGLONG ProcessSeq,
     _In_ ULONGLONG JcGpuVa,
     _In_ ULONG FenceId,
     _In_ BOOLEAN IsSwRetire);
+BOOLEAN  MagiJmPeekDeferredJob(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _Out_ PULONGLONG OutProcessSeq,
+    _Out_ PULONG OutFenceId);
+VOID     MagiJmAttachDeferredAs(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ ULONGLONG ProcessSeq,
+    _In_ ULONG FenceId,
+    _In_ ULONG AsId,
+    _In_ ULONG AsGeneration,
+    _In_ BOOLEAN ConvertToSwRetire);
+VOID     MagiJmKickDrain(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Slot);
+BOOLEAN  MagiJmTryClaimIdleAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId);
+VOID     MagiJmPublishAsRootPa(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG AsId,
+    _In_ ULONGLONG RootPa,
+    _In_ BOOLEAN BumpGeneration);
 
 NTSTATUS MagiJmWaitFence(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,
@@ -308,8 +450,15 @@ NTSTATUS MagiJmWaitFence(
     _In_ ULONG TargetFence,
     _In_ ULONG TimeoutMs,
     _Out_ PULONG OutCompletedFence);
-ULONG    MagiJmStopSlot(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Slot, _In_ BOOLEAN HardStop);
-VOID     MagiJmStopAs0Jobs(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+NTSTATUS MagiJmStopSlot(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ BOOLEAN HardStop,
+    _Out_ PULONG OutAbortedFence);
+VOID     MagiJmPreemptSlot(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Slot, _In_ ULONG PreemptionFenceId);
+ULONG    MagiJmReadCompletedWddmFence(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Slot);
+BOOLEAN  MagiJmStopAs0Jobs(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+BOOLEAN  MagiJmStopJobsForProcess(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG ProcessSeq, _In_ ULONG AsId);
 NTSTATUS MagiRunGpuHardwareSelftest(_Inout_ PMAGI_ADAPTER_CTX Ctx, _Out_ magi_gpu_selftest_reply_t * Reply);
 BOOLEAN  MagiJmHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
@@ -321,3 +470,4 @@ BOOLEAN  MagiVopHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 /* wddm_full.c */
 VOID     MagiBuildFullWddmTable(_Out_ DRIVER_INITIALIZATION_DATA * Data);
+VOID     MagiWddmProcessDeferredJobsDpc(_Inout_ PMAGI_ADAPTER_CTX Ctx);

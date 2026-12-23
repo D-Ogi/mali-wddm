@@ -170,9 +170,9 @@ FbFillRect (
   UINT32  Row;
   UINT32  Col;
 
-  for (Row = Y; (Row < Y + H) && (Row < ScreenH); Row++) {
+  for (Row = Y; ((Row - Y) < H) && (Row < ScreenH); Row++) {
     UINT32  *Dst = Fb + (UINTN)Row * (UINTN)Stride;
-    for (Col = X; (Col < X + W) && (Col < ScreenW); Col++) {
+    for (Col = X; ((Col - X) < W) && (Col < ScreenW); Col++) {
       Dst[Col] = Color;
     }
   }
@@ -292,13 +292,21 @@ AllocAlignedIoBuffer (
   VOID   *Buf;
 
   Align = (IoAlign > 16U) ? (UINTN)IoAlign : 16U;
-  /* Round Align up to a power of two if needed. */
+  /* Round Align up to a power of two safely with overflow protection. */
   if ((Align & (Align - 1U)) != 0U) {
     UINTN  P2 = 16U;
-    while ((P2 < Align) && (P2 < 4096U)) {
+    if (Align > (MAX_UINTN >> 1)) {
+      *RawBase = NULL;
+      return NULL;
+    }
+    while (P2 < Align) {
       P2 <<= 1;
     }
     Align = P2;
+  }
+  if (Size > (MAX_UINTN - Align)) {
+    *RawBase = NULL;
+    return NULL;
   }
 
   Buf = AllocateZeroPool (Size + Align);
@@ -635,7 +643,7 @@ ProbeRk3562Hardware (
     ));
 }
 
-/* Graphical 800x1280 Dual-Boot Picker: returns TRUE for Windows 11, or reboots into Android 13. */
+/* Graphical 800x1280 Dual-Boot Picker: returns to boot Windows 11, or reboots into Android 13. */
 STATIC
 VOID
 RunDualBootPicker (
@@ -822,7 +830,7 @@ SetRockchipEmmcClock (
 
   ConfigureRockchipDwcmshc ();
 
-  /* Enable internal clock with DIV=0, wait for stable, then enable SDCLK (SDHCI §3.2.1). */
+  /* Enable internal clock with DIV=0, wait for stable, then enable SDCLK (SDHCI Sec. 3.2.1). */
   MmioWrite16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF), (UINT16)SDHCI_CLOCK_INT_EN);
   Stable = FALSE;
   for (Timeout = 0; Timeout < 20000U; Timeout++) {
@@ -1098,6 +1106,9 @@ DumpLogFileToRamoops (
     if (EFI_ERROR (Status) || (ReadSz == 0U)) {
       break;
     }
+    if (ReadSz > 200U) {
+      ReadSz = 200U;
+    }
     Chunk[ReadSz] = '\0';
     DEBUG ((DEBUG_WARN, "%a", Chunk));
     Total += ReadSz;
@@ -1212,9 +1223,15 @@ Rk3562ReadyToBootDiag (
     {
       EFI_GUID    LogGuid = { 0x4D414749U, 0x0000U, 0x0000U, { 0, 0, 0, 0, 0, 0, 0, 1 } };
       CHAR8       Ping[12] = "MAGI_RT=OK\n";
-      UINT32      StBefore = *(volatile UINT32 *)(UINTN)0x00190004ULL;
-      EFI_STATUS  RtSt     = gRT->SetVariable (L"MagiLog", &LogGuid, 7U, 11U, Ping);
-      UINT32      StAfter  = *(volatile UINT32 *)(UINTN)0x00190004ULL;
+      UINT32      StBefore = *(volatile UINT32 *)(UINTN)RK3562_RAMOOPS_RT_STATUS_ADDR;
+      EFI_STATUS  RtSt     = gRT->SetVariable (
+                                    L"MagiLog",
+                                    &LogGuid,
+                                    EFI_VARIABLE_NON_VOLATILE | EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                                    11U,
+                                    Ping
+                                    );
+      UINT32      StAfter  = *(volatile UINT32 *)(UINTN)RK3562_RAMOOPS_RT_STATUS_ADDR;
       DEBUG ((DEBUG_WARN, "MAGI_RT_SELFCHECK: SetVariable=%r fn=0x%lx st=%u->%u\n", RtSt, (UINT64)(UINTN)gRT->SetVariable, StBefore, StAfter));
     }
 
@@ -1270,11 +1287,105 @@ Rk3562DevicesInitialize (
   (VOID)SystemTable;
 
   /*
-   * Cleanly disconnect U-Boot's fastboot USB peripheral session (DWC3 DCTL.RUN_STOP at
-   * 0xFE50C704 BIT31) so the host PC does not retain a stale VID_18D1/PID_4D00 fastboot
-   * handle while UEFI and Windows are executing.
+   * Prepare RK3562 Synopsys DWC3 (0xFE500000) for Windows inbox ufxsynopsys.sys (ACPI\INT3445):
+   * 1. Clear GUSB2PHYCFG(0).SUSPHY (+0xC200 BIT6) first so UTMI PHY clock runs during halt.
+   * 2. Inspect GCTL.PRTCAPDIR (+0xC110[13:12]) and GSTS.CURMOD (+0xC118[1:0], 2-bit: 0=Device, 1=Host, 2=DRD):
+   *    - If active Host mode: clear xHCI USBCMD.RS (+0x0020 BIT0), poll USBSTS.HCH (+0x0024 BIT0, 100 ms),
+   *      then switch GCTL.PRTCAPDIR=2 (Device).
+   *    - If active Device mode: mask DEVTEN (+0xC708=0) & GEVNTSIZ(0) (+0xC408 BIT31), drain GEVNTCOUNT(0)
+   *      (both EHB BIT31 W1C and EVNTCOUNT[15:0]) BEFORE clearing DCTL.RUN_STOP (+0xC704 BIT31), poll
+   *      DSTS.DEVCTRLHLT (+0xC70C BIT22, 100 ms), and escalate to DCTL.CSFTRST (BIT30) on timeout.
+   *    - If switching from Host/DRD into Device mode: ensure DEVTEN=0, RUN_STOP=0, and run clean DCTL.CSFTRST.
+   * 3. Drain GEVNTCOUNT(0) (EHB + count) again AFTER halt/reset and clear GEVNTADRLO/HI/SIZ(0).
+   * 4. Clear GUSB2PHYCFG(0).SUSPHY=0 (+0xC200) and program DCFG.DEVSPD=0 (+0xC700 HS 2.0).
    */
-  MmioAnd32 ((UINTN)(FixedPcdGet64 (PcdRk3562UsbXhciBase) + 0xC704ULL), ~(UINT32)BIT31);
+  {
+    UINTN    UsbBase          = (UINTN)FixedPcdGet64 (PcdRk3562UsbXhciBase);
+    UINT32   Gctl;
+    UINT32   PrtCap;
+    UINT32   CurMod;
+    UINT32   EvtRaw;
+    UINTN    Timeout;
+    BOOLEAN  SwitchedToDevice = FALSE;
+
+    MmioAnd32 (UsbBase + 0xC200U, ~(UINT32)BIT6);
+    MicroSecondDelay (100);
+
+    Gctl   = MmioRead32 (UsbBase + 0xC110U);
+    PrtCap = (Gctl >> 12) & 0x3U;
+    CurMod = MmioRead32 (UsbBase + 0xC118U) & 0x3U;
+
+    if ((PrtCap == 0x1U) || ((PrtCap == 0x3U) && (CurMod == 0x1U))) {
+      UINT8  CapLen = (UINT8)(MmioRead32 (UsbBase) & 0xFFU);
+      if ((CapLen >= 0x20U) && (CapLen <= 0x80U) && ((CapLen & 0x3U) == 0U)) {
+        MmioAnd32 (UsbBase + (UINTN)CapLen + 0x00U, ~(UINT32)BIT0);
+        for (Timeout = 0; Timeout < 100U; Timeout++) {
+          if ((MmioRead32 (UsbBase + (UINTN)CapLen + 0x04U) & (UINT32)BIT0) != 0U) {
+            break;
+          }
+          MicroSecondDelay (1000);
+        }
+      }
+      MmioAndThenOr32 (UsbBase + 0xC110U, ~(UINT32)(0x3U << 12), (UINT32)(0x2U << 12));
+      SwitchedToDevice = TRUE;
+    } else if ((PrtCap == 0x2U) || ((PrtCap == 0x3U) && (CurMod == 0x0U))) {
+      BOOLEAN  Halted = FALSE;
+
+      MmioWrite32 (UsbBase + 0xC708U, 0U);
+      MmioOr32 (UsbBase + 0xC408U, (UINT32)BIT31);
+      EvtRaw = MmioRead32 (UsbBase + 0xC40CU) & ((UINT32)BIT31 | 0xFFFFU);
+      if (EvtRaw != 0U) {
+        MmioWrite32 (UsbBase + 0xC40CU, EvtRaw);
+      }
+      MmioAnd32 (UsbBase + 0xC704U, ~(UINT32)BIT31);
+      for (Timeout = 0; Timeout < 100U; Timeout++) {
+        if ((MmioRead32 (UsbBase + 0xC70CU) & (UINT32)BIT22) != 0U) {
+          Halted = TRUE;
+          break;
+        }
+        MicroSecondDelay (1000);
+      }
+      if (!Halted) {
+        MmioOr32 (UsbBase + 0xC704U, (UINT32)BIT30);
+        for (Timeout = 0; Timeout < 100U; Timeout++) {
+          if ((MmioRead32 (UsbBase + 0xC704U) & (UINT32)BIT30) == 0U) {
+            break;
+          }
+          MicroSecondDelay (1000);
+        }
+      }
+      if (PrtCap != 0x2U) {
+        MmioAndThenOr32 (UsbBase + 0xC110U, ~(UINT32)(0x3U << 12), (UINT32)(0x2U << 12));
+        SwitchedToDevice = TRUE;
+      }
+    } else {
+      MmioAndThenOr32 (UsbBase + 0xC110U, ~(UINT32)(0x3U << 12), (UINT32)(0x2U << 12));
+      SwitchedToDevice = TRUE;
+    }
+
+    if (SwitchedToDevice) {
+      MmioWrite32 (UsbBase + 0xC708U, 0U);
+      MmioAnd32 (UsbBase + 0xC704U, ~(UINT32)BIT31);
+      MmioOr32 (UsbBase + 0xC704U, (UINT32)BIT30);
+      for (Timeout = 0; Timeout < 100U; Timeout++) {
+        if ((MmioRead32 (UsbBase + 0xC704U) & (UINT32)BIT30) == 0U) {
+          break;
+        }
+        MicroSecondDelay (1000);
+      }
+    }
+
+    EvtRaw = MmioRead32 (UsbBase + 0xC40CU) & ((UINT32)BIT31 | 0xFFFFU);
+    if (EvtRaw != 0U) {
+      MmioWrite32 (UsbBase + 0xC40CU, EvtRaw);
+    }
+    MmioWrite32 (UsbBase + 0xC400U, 0U);
+    MmioWrite32 (UsbBase + 0xC404U, 0U);
+    MmioWrite32 (UsbBase + 0xC408U, (UINT32)BIT31);
+
+    MmioAnd32 (UsbBase + 0xC200U, ~(UINT32)BIT6);
+    MmioAnd32 (UsbBase + 0xC700U, ~(UINT32)0x7U);
+  }
 
   /* Run non-destructive live silicon probe (PMU pd_gpu@8, Mali GPU_ID, VOP2 window, SDIO, SARADC). */
   ProbeRk3562Hardware ();

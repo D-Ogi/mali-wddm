@@ -118,6 +118,17 @@ static VOID MagiProcessNotifyCallback(
     ExReleaseFastMutex(&g_MagiRegistryLock);
 }
 
+static BOOLEAN APIENTRY MagiSyncDisarmIrqsRoutine(_In_opt_ PVOID Context)
+{
+    PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)Context;
+    if (!ctx) {
+        return FALSE;
+    }
+    ctx->IrqsArmed = FALSE;
+    KeMemoryBarrier();
+    return TRUE;
+}
+
 static BOOLEAN APIENTRY MagiSyncMaskIrqsRoutine(_In_opt_ PVOID Context)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)Context;
@@ -125,7 +136,7 @@ static BOOLEAN APIENTRY MagiSyncMaskIrqsRoutine(_In_opt_ PVOID Context)
         return FALSE;
     }
     ctx->IrqsArmed = FALSE;
-    if (ctx->MaliMmioVa && ctx->MaliMmioBytes >= 0x2050u) {
+    if (ctx->MaliMmioVa && ctx->MaliMmioBytes >= 0x2050u && (ctx->PmuDomainPowered || ctx->GpuPowered)) {
         WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_GPU_IRQ_MASK), 0u);
         WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_GPU_IRQ_CLEAR), 0xFFFFFFFFu);
         WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_JOB_IRQ_MASK), 0u);
@@ -196,19 +207,29 @@ VOID MagiSyncIrqMsg(
     }
 }
 
-VOID MagiQuiesceAndMaskAllIrqs(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+static VOID MagiQuiesceAndMaskAllIrqsNoFlush(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
     ULONG count;
     ULONG msg;
+    KIRQL oldIrql;
     if (!Ctx) {
         return;
     }
     Ctx->Started = FALSE;
-    /* Mask hardware IRQs ONCE under message 0, then drain any additional MSI messages via no-op barriers. */
-    MagiSyncIrqMsg(Ctx, 0u, MagiSyncMaskIrqsRoutine, Ctx);
+    /* Disarm preemption timers under PreemptTimerLock so no DPC or callback can re-arm them. */
+    KeAcquireSpinLock(&Ctx->PreemptTimerLock, &oldIrql);
+    Ctx->TimersArmed = FALSE;
+    for (msg = 0u; msg < MAGI_NUM_GPU_NODES; msg++) {
+        (VOID)KeCancelTimer(&Ctx->PreemptTimer[msg]);
+    }
+    KeReleaseSpinLock(&Ctx->PreemptTimerLock, oldIrql);
+
+    /* M2: Step 1 - Disarm IrqsArmed on msg 0 and drain MSI vectors 1..count-1 BEFORE masking hardware IRQ registers
+     * so no concurrent MagiMmuSyncReunmaskRoutine on msg 1 can observe IrqsArmed==TRUE and re-enable MMU_IRQ_MASK. */
+    MagiSyncIrqMsg(Ctx, 0u, MagiSyncDisarmIrqsRoutine, Ctx);
     if (Ctx->IsMessageSignaled && Ctx->Dxgk.DxgkCbSynchronizeExecution &&
         Ctx->Dxgk.DeviceHandle && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        count = (Ctx->InterruptCount > 1u && Ctx->InterruptCount <= 4u) ? Ctx->InterruptCount : 1u;
+        count = (Ctx->InterruptCount > 4u) ? 4u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
         for (msg = 1u; msg < count; msg++) {
             BOOLEAN syncRes = FALSE;
             (VOID)Ctx->Dxgk.DxgkCbSynchronizeExecution(
@@ -219,12 +240,73 @@ VOID MagiQuiesceAndMaskAllIrqs(_Inout_ PMAGI_ADAPTER_CTX Ctx)
                 &syncRes);
         }
     }
-    /* Drain any already-queued/running MagiDpcRoutine before callers unmap MMIO. */
+
+    /* Step 2 - Mask and clear all hardware IRQ registers, then drain any in-flight ISRs on MSI vectors 1..count-1. */
+    MagiSyncIrqMsg(Ctx, 0u, MagiSyncMaskIrqsRoutine, Ctx);
+    if (Ctx->IsMessageSignaled && Ctx->Dxgk.DxgkCbSynchronizeExecution &&
+        Ctx->Dxgk.DeviceHandle && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        count = (Ctx->InterruptCount > 4u) ? 4u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
+        for (msg = 1u; msg < count; msg++) {
+            BOOLEAN syncRes = FALSE;
+            (VOID)Ctx->Dxgk.DxgkCbSynchronizeExecution(
+                Ctx->Dxgk.DeviceHandle,
+                MagiSyncBarrierRoutine,
+                NULL,
+                msg,
+                &syncRes);
+        }
+    }
     InterlockedExchange(&Ctx->PendingMmuUnlockMask, 0);
+    InterlockedExchange(&Ctx->PendingDeferredAsBind, 0);
     InterlockedExchange(&Ctx->PendingDpc, 0);
+}
+
+VOID MagiTeardownAdapterHardware(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
+    if (!Ctx) {
+        return;
+    }
+
+    /* Step 1 (under JmLock): stop all JM slots without GPU reset, mask IRQs, and disarm timers. */
+    ExAcquireFastMutex(&Ctx->JmLock);
+    Ctx->SourceVisible  = FALSE;
+    Ctx->VidPnCommitted = FALSE;
+    MagiVopSetVSyncEnable(Ctx, FALSE);
+    MagiJmStopAllSlotsNoReset(Ctx);
+    MagiQuiesceAndMaskAllIrqsNoFlush(Ctx);
+    ExReleaseFastMutex(&Ctx->JmLock);
+
+    /* Step 2 (PASSIVE_LEVEL): drain any already-running DPCs while MMIO is still mapped, then re-cancel timers. */
     if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
         KeFlushQueuedDpcs();
     }
+    MagiJmCancelPreemptTimers(Ctx);
+
+    /* Step 3 (under JmLock): serialize MMU cleanup and MMIO unmap against MagiProcessNotifyCallback. */
+    ExAcquireFastMutex(&Ctx->JmLock);
+    MagiMmuCleanup(Ctx);
+    {
+        KIRQL oldIrql;
+        ULONG s;
+        KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
+        for (s = 1u; s < MAGI_MAX_AS_SLOTS; s++) {
+            if (Ctx->AsSlotOwner[s] == NULL &&
+                InterlockedCompareExchange(&Ctx->AsActiveCount[s], 0, 0) == 0) {
+                Ctx->UsedAsMask      &= ~(1u << s);
+                Ctx->AsSlotRootPa[s]  = 0ULL;
+            }
+        }
+        KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+    }
+    MagiUnmapPostDisplay(Ctx);
+    MagiUnmapMaliMmio(Ctx);
+    Ctx->PmuDomainPowered  = FALSE;
+    Ctx->IsMessageSignaled = FALSE;
+    Ctx->InterruptCount    = 0u;
+    Ctx->VopHwFlipActive   = FALSE;
+    Ctx->VopWinMstOffset = 0u;
+    Ctx->ActiveFbPhys    = 0ULL;
+    ExReleaseFastMutex(&Ctx->JmLock);
 }
 
 static BOOLEAN MagiReadFullWddmGate(_In_ PUNICODE_STRING RegistryPath)
@@ -287,13 +369,19 @@ NTSTATUS APIENTRY MagiAddDevice(
     ULONG s;
     ctx->Pdo            = PhysicalDeviceObject;
     ctx->FullWddmActive = g_MagiEnableFullWddm;
-    ctx->NextUserGpuVa  = 0x00200000ULL;
     KeInitializeSpinLock(&ctx->AsLock);
+    KeInitializeSpinLock(&ctx->PreemptTimerLock);
     InitializeListHead(&ctx->ProcessList);
     ExInitializeFastMutex(&ctx->MmuLock);
     ExInitializeFastMutex(&ctx->JmLock);
+    ExInitializeFastMutex(&ctx->ScmiLock);
     for (s = 0u; s < MAGI_NUM_GPU_NODES; s++) {
         KeInitializeEvent(&ctx->JmFenceEvent[s], SynchronizationEvent, FALSE);
+    }
+    MagiJmInitPreemptTimers(ctx);
+    if (!NT_SUCCESS(MagiJmAllocPendingRings(ctx))) {
+        ExFreePoolWithTag(ctx, MAGI_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
 
     ExAcquireFastMutex(&g_MagiRegistryLock);
@@ -304,6 +392,7 @@ NTSTATUS APIENTRY MagiAddDevice(
             FALSE,
             &slot)) {
         ExReleaseFastMutex(&g_MagiRegistryLock);
+        MagiJmFreePendingRings(ctx);
         ExFreePoolWithTag(ctx, MAGI_POOL_TAG);
         return STATUS_DEVICE_BUSY;
     }
@@ -341,6 +430,8 @@ NTSTATUS APIENTRY MagiStartDevice(
 
     /* Populate baseline capability contract before hardware probing. */
     MagiPopulateBaseCaps(ctx);
+    ctx->IsMessageSignaled = FALSE;
+    ctx->InterruptCount    = 0u;
 
     /* Map ACPI/PnP translated resources (Mali MMIO, VOP2, PMU) before touching registers. */
     RtlZeroMemory(&devInfo, sizeof(devInfo));
@@ -351,21 +442,27 @@ NTSTATUS APIENTRY MagiStartDevice(
 
     /* Query real ACPI _HID/_CID from PDO for ADR-0021 fail-closed board admission. */
     {
-        char pdoHid[32];
-        char pdoCid[32];
+        char    pdoHid[32];
+        char    pdoCid[32];
+        BOOLEAN pmuOk = TRUE;
         MagiQueryPdoAcpiIds(ctx->Pdo, pdoHid, sizeof(pdoHid), pdoCid, sizeof(pdoCid));
         ctx->BoardEnv = magi_board_admit(pdoHid, pdoCid, 0u);
         if (ctx->BoardEnv.pmu_allowed) {
-            (VOID)MagiPowerOnRk3562PmuGpuDomain(ctx);
+            pmuOk = MagiPowerOnRk3562PmuGpuDomain(ctx);
         }
 
-        /* Positive-control read-only Mali-G52 identity sweep, then re-verify board envelope.
-         * Pass live GPU_ID whenever Mali MMIO is mapped so unsupported silicon is rejected by ADR-0021. */
-        (VOID)MagiProbeMaliMmioReadOnly(ctx, NULL);
+        /* Positive-control read-only Mali-G52 identity sweep only if pd_gpu power-on succeeded
+         * (prevents AXI SError on power-gated Mali MMIO), then re-verify board envelope. */
+        if (pmuOk) {
+            (VOID)MagiProbeMaliMmioReadOnly(ctx, NULL);
+            if (!ctx->BoardEnv.pmu_allowed && ctx->MaliProbed) {
+                ctx->PmuDomainPowered = TRUE;
+            }
+        }
         ctx->BoardEnv = magi_board_admit(
             pdoHid,
             pdoCid,
-            (ctx->MaliMmioVa != NULL) ? ctx->GpuId.raw : 0u);
+            (pmuOk && ctx->MaliMmioVa != NULL) ? ctx->GpuId.raw : 0u);
         ctx->Caps.board_id = (uint32_t)ctx->BoardEnv.board_id;
     }
 
@@ -374,6 +471,7 @@ NTSTATUS APIENTRY MagiStartDevice(
     if (!NT_SUCCESS(status)) {
         MagiKmdRamoopsLog(ctx, "MAGIKMD: AcquirePostDisplay failed\n");
         MagiUnmapMaliMmio(ctx);
+        ctx->PmuDomainPowered = FALSE;
         return status;
     }
 
@@ -398,14 +496,22 @@ NTSTATUS APIENTRY MagiStartDevice(
         }
     }
     if (ctx->FullWddmActive) {
-        if (!ctx->MmuReady) {
-            (VOID)MagiMmuInit(ctx);
+        if (!ctx->MmuReady && NT_SUCCESS(MagiMmuInit(ctx))) {
             MagiJmInit(ctx);
         }
-        ctx->Caps.flags |= MAGI_CAP_FLAG_FULL_WDDM | MAGI_CAP_FLAG_JM_SUBMIT;
+        ctx->Caps.flags |= MAGI_CAP_FLAG_FULL_WDDM;
         ctx->Caps.flags &= ~MAGI_CAP_FLAG_DISPLAY_ONLY;
+        if (ctx->MaliProbed && ctx->GpuPowered && ctx->MmuReady) {
+            ctx->Caps.flags |= MAGI_CAP_FLAG_JM_SUBMIT;
+        }
     }
 
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ctx->PreemptTimerLock, &oldIrql);
+        ctx->TimersArmed = TRUE;
+        KeReleaseSpinLock(&ctx->PreemptTimerLock, oldIrql);
+    }
     ctx->Started = TRUE;
     *NumberOfVideoPresentSources = 1u;
     *NumberOfChildren            = 1u;
@@ -421,13 +527,7 @@ NTSTATUS APIENTRY MagiStopDevice(
         return STATUS_INVALID_PARAMETER;
     }
 
-    ctx->SourceVisible  = FALSE;
-    ctx->VidPnCommitted = FALSE;
-    MagiVopSetVSyncEnable(ctx, FALSE);
-    MagiQuiesceAndMaskAllIrqs(ctx);
-    MagiMmuCleanup(ctx);
-    MagiUnmapPostDisplay(ctx);
-    MagiUnmapMaliMmio(ctx);
+    MagiTeardownAdapterHardware(ctx);
     return STATUS_SUCCESS;
 }
 
@@ -439,13 +539,13 @@ NTSTATUS APIENTRY MagiRemoveDevice(
         return STATUS_INVALID_PARAMETER;
     }
 
-    MagiQuiesceAndMaskAllIrqs(ctx);
-    MagiMmuCleanup(ctx);
-    MagiUnmapPostDisplay(ctx);
-    MagiUnmapMaliMmio(ctx);
+    /* Detach from global registry FIRST so MagiProcessNotifyCallback can never touch ctx during teardown. */
     ExAcquireFastMutex(&g_MagiRegistryLock);
     (VOID)magi_adapter_registry_release(&g_MagiAdapterRegistry, (uintptr_t)ctx->Pdo);
     ExReleaseFastMutex(&g_MagiRegistryLock);
+
+    MagiTeardownAdapterHardware(ctx);
+    MagiJmFreePendingRings(ctx);
     ExFreePoolWithTag(ctx, MAGI_POOL_TAG);
     return STATUS_SUCCESS;
 }
@@ -472,22 +572,31 @@ BOOLEAN APIENTRY MagiInterruptRoutine(
         return FALSE;
     }
 
-    /* Only MSI multi-message adapters dispatch exclusively by MessageNumber; line-based ACPI GSIV
-     * interrupts deliver MessageNumber == 0 and must service all 4 hardware IRQ sources. */
-    if (ctx->IsMessageSignaled && ctx->InterruptCount >= 4u) {
+    /* Keep all DxgkCbNotifyInterrupt emitters (JM + VOP VSync) on MagiJmIrqMessage(ctx) == caps->InterruptMessageNumber. */
+    if (ctx->IsMessageSignaled && ctx->InterruptCount >= 3u) {
         switch (MessageNumber) {
             case 0u: handled = MagiGpuHandleIrq(ctx); break;
             case 1u: handled = MagiMmuHandleIrq(ctx); break;
-            case 2u: handled = MagiJmHandleIrq(ctx);  break;
-            case 3u: handled = MagiVopHandleIrq(ctx); break;
+            case 2u:
+                if (MagiJmHandleIrq(ctx))  handled = TRUE;
+                if (MagiVopHandleIrq(ctx)) handled = TRUE;
+                break;
             default: handled = FALSE;                 break;
         }
-    } else if (ctx->IsMessageSignaled && ctx->InterruptCount == 3u) {
+    } else if (ctx->IsMessageSignaled && ctx->InterruptCount == 2u) {
+        /* 2-vector MSI matches MagiJmIrqMessage()==0 and MagiMmuIrqMessage()==1. */
         switch (MessageNumber) {
-            case 0u: handled = MagiGpuHandleIrq(ctx); break;
-            case 1u: handled = MagiMmuHandleIrq(ctx); break;
-            case 2u: handled = MagiJmHandleIrq(ctx);  break;
-            default: handled = FALSE;                 break;
+            case 0u:
+                if (MagiGpuHandleIrq(ctx)) handled = TRUE;
+                if (MagiJmHandleIrq(ctx))  handled = TRUE;
+                if (MagiVopHandleIrq(ctx)) handled = TRUE;
+                break;
+            case 1u:
+                handled = MagiMmuHandleIrq(ctx);
+                break;
+            default:
+                handled = FALSE;
+                break;
         }
     } else if (MessageNumber == 0u) {
         if (MagiGpuHandleIrq(ctx)) handled = TRUE;
@@ -510,7 +619,12 @@ VOID APIENTRY MagiDpcRoutine(
     if (!ctx) {
         return;
     }
-    MagiMmuProcessPendingFaultsDpc(ctx);
+    if (ctx->Started) {
+        MagiMmuProcessPendingFaultsDpc(ctx);
+        if (ctx->FullWddmActive) {
+            MagiWddmProcessDeferredJobsDpc(ctx);
+        }
+    }
     for (s = 0u; s < MAGI_NUM_GPU_NODES; s++) {
         KeSetEvent(&ctx->JmFenceEvent[s], IO_NO_INCREMENT, FALSE);
     }
@@ -553,11 +667,8 @@ VOID APIENTRY MagiResetDevice(
     _In_ PVOID MiniportDeviceContext)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
-    if (ctx && ctx->MaliProbed && ctx->BoardEnv.pmu_allowed) {
-        if (MagiPowerUpMaliCores(ctx)) {
-            MagiMmuRestoreAllAs(ctx);
-            MagiJmInit(ctx);
-        }
+    if (ctx) {
+        MagiJmResetForDeviceReset(ctx);
     }
 }
 
@@ -600,13 +711,17 @@ NTSTATUS APIENTRY MagiCollectDbgInfo(
         return STATUS_INVALID_PARAMETER;
     }
 
-    tagLen  = sizeof(MAGI_FLAVOUR_MARKER);
+#ifdef MAGI_WDDM_LAB_FLAVOUR
+    tagLen = sizeof(MAGI_FLAVOUR_MARKER) - 1u;
+#else
+    tagLen = sizeof(MAGI_FLAVOUR_MARKER);
+#endif
     copyLen = (pCollectDbgInfo->BufferSize < tagLen) ? pCollectDbgInfo->BufferSize : tagLen;
     RtlCopyMemory(pCollectDbgInfo->pBuffer, g_MagiFlavourMarker, copyLen);
 #ifdef MAGI_WDDM_LAB_FLAVOUR
     if (pCollectDbgInfo->BufferSize > copyLen) {
-        SIZE_T rem = pCollectDbgInfo->BufferSize - copyLen;
-        SIZE_T labLen = sizeof(MAGI_LAB_ESC_MARKER);
+        SIZE_T rem     = pCollectDbgInfo->BufferSize - copyLen;
+        SIZE_T labLen  = sizeof(MAGI_LAB_ESC_MARKER);
         SIZE_T labCopy = (rem < labLen) ? rem : labLen;
         RtlCopyMemory((UCHAR *)pCollectDbgInfo->pBuffer + copyLen, g_MagiLabEscMarker, labCopy);
     }

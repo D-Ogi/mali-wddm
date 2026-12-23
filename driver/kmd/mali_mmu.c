@@ -8,22 +8,21 @@
 #include "mali_lpae.h"
 
 /* Arm Mali Bifrost AS_COMMAND values. */
-#define MALI_AS_CMD_NOP          0x00u
 #define MALI_AS_CMD_UPDATE       0x01u
 #define MALI_AS_CMD_LOCK         0x02u
-#define MALI_AS_CMD_UNLOCK       0x03u
-#define MALI_AS_CMD_FLUSH_PT     0x04u
 #define MALI_AS_CMD_FLUSH_MEM    0x05u
 
 /* AArch64 4 KB granule translation mode in AS_TRANSCFG_LO[3:0] (0x01=UNMAPPED, 0x02=IDENTITY, 0x06=AARCH64_4K). */
 #define MALI_AS_TRANSCFG_ADRMODE_UNMAPPED    0x01u
 #define MALI_AS_TRANSCFG_ADRMODE_AARCH64_4K  0x06u
 
-/* Standard ARMv8 MAIR table for Mali ADRMODE_AARCH64_4K (little-endian bytes, ARM DDI 0487):
- * Attr0[7:0]=0x00 (Device-nGnRnE), Attr1[15:8]=0x44 (Normal Non-Cacheable),
- * Attr2[23:16]=0xFF (Normal WB-RA-WA), Attr3[31:24]=0x44 (Normal Non-Cacheable). */
-#define MALI_AS_MEMATTR_DEFAULT_LO  0x44FF4400u
-#define MALI_AS_MEMATTR_DEFAULT_HI  0x000000FFu
+/* Arm Mali Bifrost AS_MEMATTR encoding for ADRMODE_AARCH64_4K:
+ * bits[7:6]: 00=Device, 01=INNER_OUTER_NC, 10=INNER_OUTER_WB;
+ * bits[5:4]: 00=SH_MIDGARD_INNER (intra-GPU Shader L1 <-> L2 coherence without CPU snoop);
+ * bits[3:0]: 0x8=INNER_ALLOC_IMPL.
+ * Attr0[7:0]=0x00 (Device), Attr1[15:8]=0x48 (NC), Attr2[23:16]=0x88 (WB), Attr3[31:24]=0x48 (NC). */
+#define MALI_AS_MEMATTR_DEFAULT_LO  0x48884800u
+#define MALI_AS_MEMATTR_DEFAULT_HI  0x00000088u
 
 static __inline ULONG MmuRead32(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Offset)
 {
@@ -54,54 +53,6 @@ static VOID MmuWaitAsIdle(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
     }
 }
 
-static __inline VOID MagiArm64DsbSy(VOID)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    /* Drain Normal Non-Cacheable (MmWriteCombined) page-table store buffer to PoC DRAM before Mali PTW. */
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    KeMemoryBarrier();
-#endif
-}
-
-/* Explicit EL1 ARM64 D-cache maintenance for non-coherent Mali-G52 (_CCA=0) user BOs.
- * On Windows 11 ARM64, KeFlushIoBuffers can skip WB user MDLs; EL1 dc cvac/civac never traps. */
-static VOID MagiArm64CleanDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    if (Va && Bytes > 0u) {
-        ULONG_PTR p   = ((ULONG_PTR)Va) & ~(ULONG_PTR)63u;
-        ULONG_PTR end = ((ULONG_PTR)Va) + Bytes;
-        while (p < end) {
-            __asm__ __volatile__("dc cvac, %0" :: "r"(p) : "memory");
-            p += 64u;
-        }
-        __asm__ __volatile__("dsb sy" ::: "memory");
-    }
-#else
-    UNREFERENCED_PARAMETER(Va);
-    UNREFERENCED_PARAMETER(Bytes);
-#endif
-}
-
-static VOID MagiArm64CleanInvDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    if (Va && Bytes > 0u) {
-        ULONG_PTR p   = ((ULONG_PTR)Va) & ~(ULONG_PTR)63u;
-        ULONG_PTR end = ((ULONG_PTR)Va) + Bytes;
-        while (p < end) {
-            __asm__ __volatile__("dc civac, %0" :: "r"(p) : "memory");
-            p += 64u;
-        }
-        __asm__ __volatile__("dsb sy" ::: "memory");
-    }
-#else
-    UNREFERENCED_PARAMETER(Va);
-    UNREFERENCED_PARAMETER(Bytes);
-#endif
-}
-
 static VOID MagiMmuProgramAsLocked(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId, _In_ ULONGLONG RootPa)
 {
     KIRQL oldIrql;
@@ -116,6 +67,17 @@ static VOID MagiMmuFlushAsLocked(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
     KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
     MagiMmuFlushAs(Ctx, AsId);
     KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+}
+
+static BOOLEAN APIENTRY MagiMmuSyncUnmaskAllRoutine(_In_opt_ PVOID Context)
+{
+    PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)Context;
+    if (!ctx || !ctx->MaliMmioVa || !ctx->GpuPowered || !ctx->IrqsArmed) {
+        return FALSE;
+    }
+    MmuWrite32(ctx, MALI_REG_MMU_IRQ_CLEAR, 0xFFFFFFFFu);
+    MmuWrite32(ctx, MALI_REG_MMU_IRQ_MASK, 0xFFFFFFFFu);
+    return TRUE;
 }
 
 NTSTATUS MagiMmuInit(_Inout_ PMAGI_ADAPTER_CTX Ctx)
@@ -144,15 +106,15 @@ NTSTATUS MagiMmuInit(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     }
     RtlZeroMemory(Ctx->KernelAsRootVa, MALI_LPAE_PAGE_SIZE);
     Ctx->KernelAsRootPa = MmGetPhysicalAddress(Ctx->KernelAsRootVa);
-    if (Ctx->NextUserGpuVa < 0x00200000ULL) {
-        Ctx->NextUserGpuVa = 0x00200000ULL;
-    }
-    KeMemoryBarrier();
+    MagiArm64DsbSy();
 
+    InterlockedExchange(&Ctx->PendingMmuUnlockMask, 0);
+    InterlockedExchange(&Ctx->AsFaultedMask, 0);
     if (Ctx->MaliMmioVa && Ctx->GpuPowered) {
-        MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, 0xFFFFFFFFu);
-        MmuWrite32(Ctx, MALI_REG_MMU_IRQ_MASK, 0xFFFFFFFFu);
         MagiMmuProgramAsLocked(Ctx, 0u, (ULONGLONG)Ctx->KernelAsRootPa.QuadPart);
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            MagiSyncIrqMsg(Ctx, MagiMmuIrqMessage(Ctx), MagiMmuSyncUnmaskAllRoutine, Ctx);
+        }
     }
 
     Ctx->MmuReady = TRUE;
@@ -175,9 +137,6 @@ VOID MagiMmuRestoreAllAs(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
     }
     MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, 0xFFFFFFFFu);
-    if (lockSafe) {
-        MmuWrite32(Ctx, MALI_REG_MMU_IRQ_MASK, 0xFFFFFFFFu);
-    }
     if (Ctx->KernelAsRootPa.QuadPart != 0) {
         MagiMmuProgramAs(Ctx, 0u, (ULONGLONG)Ctx->KernelAsRootPa.QuadPart);
     }
@@ -186,9 +145,11 @@ VOID MagiMmuRestoreAllAs(_Inout_ PMAGI_ADAPTER_CTX Ctx)
             MagiMmuProgramAs(Ctx, s, Ctx->AsSlotRootPa[s]);
         }
     }
+    InterlockedExchange(&Ctx->PendingMmuUnlockMask, 0);
     InterlockedExchange(&Ctx->AsFaultedMask, 0);
     if (lockSafe) {
         KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+        MagiSyncIrqMsg(Ctx, MagiMmuIrqMessage(Ctx), MagiMmuSyncUnmaskAllRoutine, Ctx);
     }
 }
 
@@ -235,6 +196,8 @@ static ULONGLONG * MmuGetOrAllocSubtable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _Inout_ 
         return NULL;
     }
     RtlZeroMemory(va, MALI_LPAE_PAGE_SIZE);
+    /* Ensure zeroed subtable lines reach PoC DRAM BEFORE publishing *ParentEntry to Mali PTW. */
+    MagiArm64DsbSy();
     pa = MmGetPhysicalAddress(va);
 
     Ctx->PtPoolVa[Ctx->PtPoolCount] = va;
@@ -274,9 +237,10 @@ static NTSTATUS MmuMapPageNoFlush(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Attr index 1 = Normal Non-Cacheable so GPU writes are visible to CPU without D-cache flush. */
+    /* AttrIdx=1 (0x48 NC + SH_MIDGARD_INNER) with SH_INNER for Shader L1 <-> L2 coherence;
+     * CPU <-> GPU coherence remains explicit via EL1 dc cvac/civac. */
     {
-        ULONGLONG pte = mali_lpae_make_page_pte(PhysPa, Perm, 1u, false);
+        ULONGLONG pte = mali_lpae_make_page_pte(PhysPa, Perm, 1u, true);
         if (pte == 0ULL) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -323,12 +287,11 @@ VOID MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     if (!Ctx) {
         return;
     }
+    /* Caller has already quiesced all JM slots (MagiJmStopAllSlotsNoReset) and drained DPCs.
+     * Never invoke GPU reset or queue DPCs during post-quiesce teardown. */
     ExAcquireFastMutex(&Ctx->MmuLock);
-    /* Hard-stop all JM slots and unprogram/flush all AS slots BEFORE freeing page tables or unlocking MDLs. */
-    if (Ctx->MaliMmioVa && Ctx->GpuPowered) {
-        for (s = 0u; s < MAGI_NUM_GPU_NODES; s++) {
-            MagiJmStopSlot(Ctx, s, TRUE);
-        }
+    /* Unprogram and flush all AS slots BEFORE freeing page tables or unlocking MDLs (also after failed GPU reset). */
+    if (Ctx->MaliMmioVa && (Ctx->PmuDomainPowered || Ctx->GpuPowered)) {
         MmuWrite32(Ctx, MALI_REG_MMU_IRQ_MASK, 0u);
         MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, 0xFFFFFFFFu);
         for (s = 0u; s < MAGI_MAX_AS_SLOTS; s++) {
@@ -445,21 +408,36 @@ VOID MagiMmuInvalidateUserBosForCpu(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 
 VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE ProcessId)
 {
-    ULONG i;
-    ULONG p;
-    PMDL  mdlsToFree[MAGI_MAX_USER_BOS];
-    ULONG mdlCount = 0u;
+    ULONG   i;
+    ULONG   p;
+    PMDL    mdlsToFree[MAGI_MAX_USER_BOS];
+    ULONG   mdlCount = 0u;
+    BOOLEAN isOwner  = FALSE;
+    BOOLEAN stopped  = TRUE;
 
     if (!Ctx || !ProcessId) {
         return;
     }
-    /* Maintain strict global lock order: g_MagiRegistryLock -> JmLock -> MmuLock -> AsLock -> ISR. */
+    /* Maintain strict global lock order: g_MagiRegistryLock -> JmLock -> ScmiLock -> MmuLock -> AsLock -> ISR. */
     ExAcquireFastMutex(&Ctx->JmLock);
+
+    /* Check AS0 ownership under MmuLock, then release MmuLock BEFORE stopping AS0 jobs (prevents deadlock). */
     ExAcquireFastMutex(&Ctx->MmuLock);
-    /* Hard-stop any orphaned AS0 GPU jobs before unmapping PTEs or releasing AS0 ownership. */
-    if (Ctx->ActiveEscapeOwnerPid == ProcessId) {
-        MagiJmStopAs0Jobs(Ctx);
+    isOwner = (Ctx->ActiveEscapeOwnerPid == ProcessId) ? TRUE : FALSE;
+    ExReleaseFastMutex(&Ctx->MmuLock);
+
+    if (isOwner && Ctx->Started) {
+        stopped = MagiJmStopAs0Jobs(Ctx);
+        if (!stopped) {
+            MagiKmdRamoopsLog(Ctx, "MAGIKMD: StopAs0 fail on process exit\n");
+            /* Sever AS0 address translation to UNMAPPED before unlocking process pages (prevents DMA UAF + 0xCB). */
+            MagiMmuProgramAsLocked(Ctx, 0u, 0ULL);
+            MagiMmuFlushAsLocked(Ctx, 0u);
+            InterlockedOr(&Ctx->AsFaultedMask, 1);
+        }
     }
+
+    ExAcquireFastMutex(&Ctx->MmuLock);
     /* Pass 1: Unmap all PTEs for exiting process and detach MDLs before flushing GPU TLB. */
     for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
         if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].OwnerProcessId == ProcessId) {
@@ -483,7 +461,7 @@ VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE Process
     }
     /* Pass 2: Flush Mali MMU TLB/L2 BEFORE returning physical pages to the OS (prevents GPU MMU UAF). */
     if (mdlCount > 0u) {
-        KeMemoryBarrier();
+        MagiArm64DsbSy();
         MagiMmuFlushAsLocked(Ctx, 0u);
     }
     if (Ctx->ActiveEscapeOwnerPid == ProcessId) {
@@ -602,11 +580,15 @@ NTSTATUS MagiMmuMapUserBuffer(
         return GetExceptionCode();
     }
 
-    /* Map system VA once for explicit EL1 dc cvac/civac cache maintenance on non-coherent Mali (_CCA=0). */
+    /* Map system VA once for explicit EL1 dc cvac/civac cache maintenance on non-coherent Mali (_CCA=0).
+     * Fail closed if system PTE mapping fails so DMA cache maintenance is never silently skipped. */
     sysVa = MmGetSystemAddressForMdlSafe(mdl, NormalPagePriority | MdlMappingNoExecute);
-    if (sysVa) {
-        MagiArm64CleanDcacheRange(sysVa, (SIZE_T)SizeBytes);
+    if (!sysVa) {
+        MmUnlockPages(mdl);
+        IoFreeMdl(mdl);
+        return STATUS_INSUFFICIENT_RESOURCES;
     }
+    MagiArm64CleanDcacheRange(sysVa, (SIZE_T)SizeBytes);
     KeFlushIoBuffers(mdl, FALSE, TRUE);
 
     if ((Flags & MAGI_BO_MAP_FLAG_READONLY) != 0u) {
@@ -665,7 +647,9 @@ NTSTATUS MagiMmuMapUserBuffer(
                 MmuUnmapPageNoFlush(Ctx, baseGpuVa + ((ULONGLONG)u << MALI_LPAE_PAGE_SHIFT));
             }
             KeMemoryBarrier();
-            MagiMmuFlushAsLocked(Ctx, 0u);
+            if (!Ctx->GpuResetInProgress) {
+                MagiMmuFlushAsLocked(Ctx, 0u);
+            }
             ExReleaseFastMutex(&Ctx->MmuLock);
             MmUnlockPages(mdl);
             IoFreeMdl(mdl);
@@ -674,7 +658,9 @@ NTSTATUS MagiMmuMapUserBuffer(
     }
 
     KeMemoryBarrier();
-    MagiMmuFlushAsLocked(Ctx, 0u);
+    if (!Ctx->GpuResetInProgress) {
+        MagiMmuFlushAsLocked(Ctx, 0u);
+    }
 
     Ctx->UserBos[slot].InUse          = TRUE;
     Ctx->UserBos[slot].IsReadOnly     = ((Flags & MAGI_BO_MAP_FLAG_READONLY) != 0u) ? TRUE : FALSE;
@@ -697,32 +683,48 @@ NTSTATUS MagiMmuMapUserBuffer(
 
 NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle)
 {
-    ULONG i;
-    ULONG p;
-    HANDLE curPid = PsGetCurrentProcessId();
+    ULONG   i;
+    ULONG   p;
+    HANDLE  curPid = PsGetCurrentProcessId();
+    BOOLEAN found  = FALSE;
+    PMDL    mdlToFree = NULL;
 
     if (!Ctx || Handle == 0u) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    /* Caller holds JmLock. Check handle ownership under MmuLock, then stop AS0 OUTSIDE MmuLock (no deadlock). */
+    ExAcquireFastMutex(&Ctx->MmuLock);
+    for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
+        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Handle == Handle &&
+            Ctx->UserBos[i].OwnerProcessId == curPid) {
+            found = TRUE;
+            break;
+        }
+    }
+    ExReleaseFastMutex(&Ctx->MmuLock);
+    if (!found) {
+        return STATUS_NOT_FOUND;
+    }
+
+    if (!MagiJmStopAs0Jobs(Ctx)) {
+        MagiKmdRamoopsLog(Ctx, "MAGIKMD: StopAs0 fail on unmap\n");
+        return STATUS_DEVICE_BUSY;
     }
 
     ExAcquireFastMutex(&Ctx->MmuLock);
     for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
         if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Handle == Handle &&
             Ctx->UserBos[i].OwnerProcessId == curPid) {
-            /* Quiesce any in-flight AS0 jobs before unmapping user pages or freeing AS0 ownership. */
-            MagiJmStopAs0Jobs(Ctx);
             for (p = 0u; p < Ctx->UserBos[i].PageCount; p++) {
                 MmuUnmapPageNoFlush(
                     Ctx,
                     Ctx->UserBos[i].GpuVa + ((ULONGLONG)p << MALI_LPAE_PAGE_SHIFT));
             }
-            KeMemoryBarrier();
+            MagiArm64DsbSy();
             MagiMmuFlushAsLocked(Ctx, 0u);
-            if (Ctx->UserBos[i].Mdl) {
-                MmUnlockPages(Ctx->UserBos[i].Mdl);
-                IoFreeMdl(Ctx->UserBos[i].Mdl);
-                Ctx->UserBos[i].Mdl = NULL;
-            }
+            mdlToFree                      = Ctx->UserBos[i].Mdl;
+            Ctx->UserBos[i].Mdl            = NULL;
             Ctx->UserBos[i].InUse          = FALSE;
             Ctx->UserBos[i].IsReadOnly     = FALSE;
             Ctx->UserBos[i].Handle         = 0u;
@@ -744,6 +746,10 @@ NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle
                 }
             }
             ExReleaseFastMutex(&Ctx->MmuLock);
+            if (mdlToFree) {
+                MmUnlockPages(mdlToFree);
+                IoFreeMdl(mdlToFree);
+            }
             return STATUS_SUCCESS;
         }
     }
@@ -757,7 +763,13 @@ VOID MagiMmuProgramAs(
     _In_ ULONG AsId,
     _In_ ULONGLONG RootPageTablePa)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || !Ctx->GpuPowered || AsId >= MAGI_MAX_AS_SLOTS) {
+    BOOLEAN hwReady;
+    if (!Ctx || !Ctx->MaliMmioVa || Ctx->GpuHwResetActive || AsId >= MAGI_MAX_AS_SLOTS) {
+        return;
+    }
+    /* C1: Allow severing an AS to UNMAPPED (RootPageTablePa == 0) whenever PMU domain is powered, even after failed reset. */
+    hwReady = (RootPageTablePa == 0ULL) ? (Ctx->PmuDomainPowered || Ctx->GpuPowered) : Ctx->GpuPowered;
+    if (!hwReady) {
         return;
     }
 
@@ -779,7 +791,7 @@ VOID MagiMmuProgramAs(
 
 VOID MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || !Ctx->GpuPowered || AsId >= MAGI_MAX_AS_SLOTS) {
+    if (!Ctx || !Ctx->MaliMmioVa || Ctx->GpuHwResetActive || !(Ctx->PmuDomainPowered || Ctx->GpuPowered) || AsId >= MAGI_MAX_AS_SLOTS) {
         return;
     }
     MagiArm64DsbSy();
@@ -790,14 +802,6 @@ VOID MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
     MmuWaitAsIdle(Ctx, AsId);
     MmuWrite32(Ctx, MALI_REG_AS_SLOT(AsId, MALI_REG_AS0_COMMAND), MALI_AS_CMD_FLUSH_MEM);
     MmuWaitAsIdle(Ctx, AsId);
-}
-
-VOID MagiMmuRestoreAs0(_Inout_ PMAGI_ADAPTER_CTX Ctx)
-{
-    if (!Ctx || !Ctx->MaliMmioVa || !Ctx->GpuPowered || Ctx->KernelAsRootPa.QuadPart == 0) {
-        return;
-    }
-    MagiMmuProgramAsLocked(Ctx, 0u, (ULONGLONG)Ctx->KernelAsRootPa.QuadPart);
 }
 
 typedef struct _MAGI_MMU_SYNC_CTX {
@@ -820,8 +824,7 @@ static BOOLEAN APIENTRY MagiMmuSyncDrainRawRoutine(_In_opt_ PVOID Context)
     if (raw == 0u) {
         return TRUE;
     }
-    MmuWrite32(ctx, MALI_REG_MMU_IRQ_CLEAR, raw);
-    InterlockedIncrement64((volatile LONG64 *)&ctx->MmuFaultCount);
+    /* Read latched ASn fault status/address BEFORE clearing MMU_IRQ_CLEAR so hardware cannot overwrite them. */
     for (as = 0u; as < MAGI_MAX_AS_SLOTS; as++) {
         if ((raw & ((1u << as) | (1u << (as + 16u)))) != 0u) {
             ctx->LastMmuFaultStatus = MmuRead32(ctx, MALI_REG_AS_SLOT(as, MALI_REG_AS0_FAULTSTATUS));
@@ -830,6 +833,12 @@ static BOOLEAN APIENTRY MagiMmuSyncDrainRawRoutine(_In_opt_ PVOID Context)
             s->Bits |= (1u << as);
         }
     }
+    /* H2: Publish faulted AS bits to PendingMmuUnlockMask atomically at DIRQL BEFORE clearing MMU_IRQ_CLEAR. */
+    if (s->Bits != 0u) {
+        InterlockedOr(&ctx->PendingMmuUnlockMask, (LONG)s->Bits);
+    }
+    MmuWrite32(ctx, MALI_REG_MMU_IRQ_CLEAR, raw);
+    InterlockedIncrement64((volatile LONG64 *)&ctx->MmuFaultCount);
     return TRUE;
 }
 
@@ -839,11 +848,11 @@ static BOOLEAN APIENTRY MagiMmuSyncReunmaskRoutine(_In_opt_ PVOID Context)
     PMAGI_ADAPTER_CTX  ctx;
     ULONG              curMask;
 
-    if (!s || !s->Ctx || !s->Ctx->MaliMmioVa || !s->Ctx->GpuPowered) {
+    if (!s || !s->Ctx || !s->Ctx->MaliMmioVa || !s->Ctx->GpuPowered || s->Ctx->GpuResetInProgress) {
         return FALSE;
     }
     ctx = s->Ctx;
-    if (ctx->IrqsArmed && s->Bits != 0u) {
+    if (ctx->IrqsArmed && !ctx->GpuResetInProgress && s->Bits != 0u) {
         curMask = MmuRead32(ctx, MALI_REG_MMU_IRQ_MASK);
         MmuWrite32(ctx, MALI_REG_MMU_IRQ_MASK, curMask | s->Bits);
     }
@@ -861,29 +870,25 @@ VOID MagiMmuProcessPendingFaultsDpc(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         return;
     }
 
-    asMask = (ULONG)InterlockedExchange(&Ctx->PendingMmuUnlockMask, 0);
-
     /* In KMDOD / polled mode, synchronize any RAWSTAT/CLEAR drain with the MMU ISR via MagiSyncIrqMsg. */
-    if (asMask == 0u && !Ctx->FullWddmActive) {
+    if (!Ctx->FullWddmActive) {
         MAGI_MMU_SYNC_CTX drain;
         drain.Ctx  = Ctx;
         drain.Bits = 0u;
         MagiSyncIrqMsg(Ctx, MagiMmuIrqMessage(Ctx), MagiMmuSyncDrainRawRoutine, &drain);
-        asMask = drain.Bits;
     }
 
-    if (asMask == 0u) {
-        return;
-    }
-
-    /* Switch faulted AS to ADRMODE_UNMAPPED (0x01) + AS_CMD_UPDATE under AsLock so Mali terminates
-     * the faulting bus transaction immediately (AS_CMD_UNLOCK retries and livelocks on unhandled faults). */
+    /* H1: Acquire AsLock and publish AsFaultedMask BEFORE clearing PendingMmuUnlockMask (zero visibility gap). */
     KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
-    for (as = 0u; as < MAGI_MAX_AS_SLOTS; as++) {
-        if ((asMask & (1u << as)) != 0u) {
-            MagiMmuProgramAs(Ctx, as, 0ULL);
-            InterlockedOr(&Ctx->AsFaultedMask, (LONG)(1u << as));
-            unmaskBits |= (1u << as) | (1u << (as + 16u));
+    asMask = (ULONG)InterlockedCompareExchange(&Ctx->PendingMmuUnlockMask, 0, 0);
+    if (asMask != 0u) {
+        InterlockedOr(&Ctx->AsFaultedMask, (LONG)asMask);
+        InterlockedAnd(&Ctx->PendingMmuUnlockMask, ~(LONG)asMask);
+        for (as = 0u; as < MAGI_MAX_AS_SLOTS; as++) {
+            if ((asMask & (1u << as)) != 0u) {
+                MagiMmuProgramAs(Ctx, as, 0ULL);
+                unmaskBits |= (1u << as) | (1u << (as + 16u));
+            }
         }
     }
     KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
@@ -928,12 +933,12 @@ BOOLEAN MagiMmuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         ULONG curMask = MmuRead32(Ctx, MALI_REG_MMU_IRQ_MASK);
         MmuWrite32(Ctx, MALI_REG_MMU_IRQ_MASK, curMask & ~maskBits);
     }
-    MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, status);
-    InterlockedIncrement64((volatile LONG64 *)&Ctx->MmuFaultCount);
-
+    /* L1: Publish PendingMmuUnlockMask and PendingDpc BEFORE clearing MMU_IRQ_CLEAR. */
     if (asMask != 0u) {
         InterlockedOr(&Ctx->PendingMmuUnlockMask, (LONG)asMask);
         InterlockedExchange(&Ctx->PendingDpc, 1);
     }
+    MmuWrite32(Ctx, MALI_REG_MMU_IRQ_CLEAR, status);
+    InterlockedIncrement64((volatile LONG64 *)&Ctx->MmuFaultCount);
     return TRUE;
 }

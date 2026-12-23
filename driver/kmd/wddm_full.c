@@ -9,12 +9,14 @@
 
 #include "magikmd.h"
 #include "mali_lpae.h"
+#include "../mali-import/mali_bifrost_jc.h"
 
 typedef struct _MAGI_PROCESS_CTX {
     LIST_ENTRY        Link;
     PMAGI_ADAPTER_CTX Adapter;
     HANDLE            DxgkProcess;
     HANDLE            ProcessId;
+    ULONGLONG         ProcessSeq;
     ULONG             BoundAsId;
     ULONGLONG         RootPageTablePa;
 } MAGI_PROCESS_CTX, *PMAGI_PROCESS_CTX;
@@ -31,77 +33,262 @@ typedef struct _MAGI_CONTEXT_CTX {
     ULONG             NodeOrdinal;
 } MAGI_CONTEXT_CTX, *PMAGI_CONTEXT_CTX;
 
-/* Bind/evict hardware AS1..AS7 dynamically under MmuLock so >7 WDDM processes share 7 HW slots. */
+/* Bind/evict hardware AS1..AS7 dynamically under AsLock (global lock order: AsLock -> DIRQL ISR).
+ * Because AsActiveCount tracks ONLY currently InFlight HW jobs (<=3 across JS0..JS2), at least 4 of 7
+ * user AS slots are always idle/evictable, making FIFO/AS deadlock mathematically impossible. */
 static ULONG MagiWddmEnsureProcessAsLocked(
     _Inout_ PMAGI_ADAPTER_CTX Adapter,
     _Inout_ PMAGI_PROCESS_CTX Proc)
 {
-    ULONG slot;
+    ULONG             slot;
+    ULONG             pendingUnlock;
     PMAGI_PROCESS_CTX victim;
+    BOOLEAN           claimed = FALSE;
 
-    if (!Adapter || !Proc) {
+    if (!Adapter || !Proc || Proc->RootPageTablePa == 0ULL) {
         return 0u;
     }
+    pendingUnlock = (ULONG)InterlockedCompareExchange(&Adapter->PendingMmuUnlockMask, 0, 0);
     if (Proc->BoundAsId >= 1u && Proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
         Adapter->AsSlotOwner[Proc->BoundAsId] == Proc) {
         LONG bit = (LONG)(1u << Proc->BoundAsId);
-        if ((InterlockedAnd(&Adapter->AsFaultedMask, ~bit) & bit) != 0 &&
-            Proc->RootPageTablePa != 0ULL) {
+        if (Adapter->GpuPowered &&
+            !Adapter->GpuResetInProgress &&
+            (pendingUnlock & (1u << Proc->BoundAsId)) == 0u &&
+            InterlockedCompareExchange(&Adapter->AsActiveCount[Proc->BoundAsId], 0, 0) == 0 &&
+            (InterlockedCompareExchange(&Adapter->AsFaultedMask, 0, 0) & bit) != 0) {
+            /* H2: Program and flush MMU hardware BEFORE clearing AsFaultedMask. */
             MagiMmuProgramAs(Adapter, Proc->BoundAsId, Proc->RootPageTablePa);
             MagiMmuFlushAs(Adapter, Proc->BoundAsId);
+            InterlockedAnd(&Adapter->AsFaultedMask, ~bit);
         }
         return Proc->BoundAsId;
     }
 
     for (slot = 1u; slot < MAGI_MAX_AS_SLOTS; slot++) {
-        if ((Adapter->UsedAsMask & (1u << slot)) == 0u) {
+        if ((Adapter->UsedAsMask & (1u << slot)) == 0u &&
+            MagiJmTryClaimIdleAs(Adapter, slot)) {
+            claimed = TRUE;
             break;
         }
     }
-    if (slot >= MAGI_MAX_AS_SLOTS) {
-        /* Evict an idle slot round-robin in AS1..AS7; NEVER evict an AS with an in-flight GPU job. */
+    if (!claimed) {
+        /* Evict an idle slot round-robin in AS1..AS7; atomically verified idle & severed at DIRQL. */
         ULONG attempt;
         ULONG found = 0u;
         for (attempt = 0u; attempt < (MAGI_MAX_AS_SLOTS - 1u); attempt++) {
             ULONG cand = 1u + ((Adapter->NextEvictAs + attempt) % (MAGI_MAX_AS_SLOTS - 1u));
-            if (Adapter->AsActiveCount[cand] <= 0) {
+            if (MagiJmTryClaimIdleAs(Adapter, cand)) {
                 Adapter->NextEvictAs = cand;
                 found = cand;
                 break;
             }
         }
         if (found == 0u) {
-            return 0u; /* All 7 user AS slots currently have active in-flight GPU jobs. */
+            return 0u; /* Temporarily blocked by pending MMU unlocks; DPC retries once unlocked. */
         }
         slot = found;
         victim = (PMAGI_PROCESS_CTX)Adapter->AsSlotOwner[slot];
         if (victim) {
             victim->BoundAsId = 0u;
         }
-        MagiMmuProgramAs(Adapter, slot, 0ULL);
-        MagiMmuFlushAs(Adapter, slot);
+        if (!Adapter->GpuResetInProgress) {
+            MagiMmuProgramAs(Adapter, slot, 0ULL);
+            MagiMmuFlushAs(Adapter, slot);
+        }
     }
 
-    Adapter->UsedAsMask         |= (1u << slot);
-    Adapter->AsSlotOwner[slot]   = Proc;
-    Adapter->AsSlotRootPa[slot]  = Proc->RootPageTablePa;
-    Proc->BoundAsId              = slot;
-    InterlockedAnd(&Adapter->AsFaultedMask, ~(LONG)(1u << slot));
-    if (Proc->RootPageTablePa != 0ULL) {
+    Adapter->UsedAsMask        |= (1u << slot);
+    Adapter->AsSlotOwner[slot]  = Proc;
+    Proc->BoundAsId             = slot;
+    if (Adapter->GpuPowered && !Adapter->GpuResetInProgress) {
         MagiMmuProgramAs(Adapter, slot, Proc->RootPageTablePa);
         MagiMmuFlushAs(Adapter, slot);
+        InterlockedAnd(&Adapter->AsFaultedMask, ~(LONG)(1u << slot));
+    } else {
+        InterlockedOr(&Adapter->AsFaultedMask, (LONG)(1u << slot));
     }
+    /* Publish RootPageTablePa + fresh AsGeneration at DIRQL AFTER MMU hardware is programmed & flushed. */
+    MagiJmPublishAsRootPa(Adapter, slot, Proc->RootPageTablePa, TRUE);
     return slot;
 }
 
-typedef struct _MAGI_ALLOC_CTX {
-    SIZE_T    Size;
+VOID MagiWddmProcessDeferredJobsDpc(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
+    ULONG   s;
+    KIRQL   oldIrql;
+    BOOLEAN needDrain = FALSE;
+
+    if (!Ctx || !Ctx->Started || !Ctx->FullWddmActive || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+
+    /* 1. Recover any faulted user AS1..AS7 atomically under AsLock (global lock order: AsLock -> DIRQL ISR). */
+    {
+        ULONG as;
+        KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
+        if (Ctx->GpuPowered && !Ctx->GpuResetInProgress) {
+            ULONG faultMask = (ULONG)InterlockedCompareExchange(&Ctx->AsFaultedMask, 0, 0) & 0xFEu;
+            if (faultMask != 0u) {
+                ULONG pendingUnlock  = (ULONG)InterlockedCompareExchange(&Ctx->PendingMmuUnlockMask, 0, 0);
+                ULONG inFlightAsMask = MagiJmGetInFlightAsMask(Ctx);
+                for (as = 1u; as < MAGI_MAX_AS_SLOTS; as++) {
+                    ULONG ubit = (1u << as);
+                    if ((faultMask & ubit) != 0u &&
+                        (pendingUnlock & ubit) == 0u &&
+                        (inFlightAsMask & ubit) == 0u) {
+                        LONG bit = (LONG)ubit;
+                        if ((Ctx->UsedAsMask & ubit) != 0u && Ctx->AsSlotRootPa[as] != 0ULL) {
+                            MagiMmuProgramAs(Ctx, as, Ctx->AsSlotRootPa[as]);
+                            MagiMmuFlushAs(Ctx, as);
+                            InterlockedAnd(&Ctx->AsFaultedMask, ~bit);
+                            needDrain = TRUE;
+                        } else {
+                            InterlockedAnd(&Ctx->AsFaultedMask, ~bit);
+                        }
+                    }
+                }
+            }
+        }
+        KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+    }
+
+    /* 2. Bind any deferred-AS head job (when >7 processes saturated AS1..AS7 at submit time) or kick drained slots. */
+    if (!Ctx->GpuResetInProgress && (InterlockedExchange(&Ctx->PendingDeferredAsBind, 0) != 0 || needDrain)) {
+        for (s = 0u; s < MAGI_NUM_GPU_NODES; s++) {
+            ULONGLONG procSeq = 0ULL;
+            ULONG     fenceId = 0u;
+            if (MagiJmPeekDeferredJob(Ctx, s, &procSeq, &fenceId)) {
+                ULONG       asId  = 0u;
+                ULONG       asGen = 0u;
+                BOOLEAN     alive = FALSE;
+                PLIST_ENTRY entry;
+
+                KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
+                for (entry = Ctx->ProcessList.Flink; entry != &Ctx->ProcessList; entry = entry->Flink) {
+                    PMAGI_PROCESS_CTX p = CONTAINING_RECORD(entry, MAGI_PROCESS_CTX, Link);
+                    if (p->ProcessSeq == procSeq) {
+                        if (p->RootPageTablePa != 0ULL) {
+                            alive = TRUE;
+                            asId  = MagiWddmEnsureProcessAsLocked(Ctx, p);
+                            if (asId >= 1u && asId < MAGI_MAX_AS_SLOTS) {
+                                asGen = Ctx->AsGeneration[asId];
+                            }
+                        }
+                        break;
+                    }
+                }
+                KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+
+                if (!alive) {
+                    MagiJmAttachDeferredAs(Ctx, s, procSeq, fenceId, 0u, 0u, TRUE);
+                } else if (asId >= 1u && asId < MAGI_MAX_AS_SLOTS) {
+                    MagiJmAttachDeferredAs(Ctx, s, procSeq, fenceId, asId, asGen, FALSE);
+                } else {
+                    /* H1: Keep PendingDeferredAsBind armed so the next completion on ANY slot retries binding. */
+                    InterlockedExchange(&Ctx->PendingDeferredAsBind, 1);
+                }
+            } else {
+                MagiJmKickDrain(Ctx, s);
+            }
+        }
+    }
+}
+
+#define MAGI_STD_ALLOC_MAGIC   0x4147414Du /* "MAGA" */
+#define MAGI_STD_ALLOC_VERSION 1u
+
+typedef struct _MAGI_STD_ALLOC_PRIV {
+    ULONG     Magic;
+    ULONG     Version;
+    ULONG     StdType;
     ULONG     Width;
     ULONG     Height;
     ULONG     Pitch;
-    BOOLEAN   IsPrimary;
-    ULONGLONG LastPhysAddr;
+    ULONG     Format;
+    ULONG     Reserved0;
+    ULONGLONG ByteSize;
+    ULONGLONG Reserved[3];
+} MAGI_STD_ALLOC_PRIV;
+
+typedef char magi_std_alloc_priv_size_check[sizeof(MAGI_STD_ALLOC_PRIV) == 64u ? 1 : -1];
+
+typedef struct _MAGI_ALLOC_CTX {
+    SIZE_T       Size;
+    ULONG        Width;
+    ULONG        Height;
+    ULONG        Pitch;
+    D3DDDIFORMAT Format;
 } MAGI_ALLOC_CTX, *PMAGI_ALLOC_CTX;
+
+static ULONG MagiWddmFormatBpp(_In_ D3DDDIFORMAT Fmt)
+{
+    switch (Fmt) {
+        case D3DDDIFMT_A32B32G32R32F:
+            return 16u;
+        case D3DDDIFMT_A16B16G16R16F:
+        case D3DDDIFMT_A16B16G16R16:
+        case D3DDDIFMT_G32R32F:
+        case D3DDDIFMT_Q16W16V16U16:
+            return 8u;
+        case D3DDDIFMT_A8R8G8B8:
+        case D3DDDIFMT_X8R8G8B8:
+        case D3DDDIFMT_A8B8G8R8:
+        case D3DDDIFMT_X8B8G8R8:
+        case D3DDDIFMT_A2R10G10B10:
+        case D3DDDIFMT_A2B10G10R10:
+            return 4u;
+        case D3DDDIFMT_R8G8B8:
+            return 3u;
+        case D3DDDIFMT_R5G6B5:
+        case D3DDDIFMT_X1R5G5B5:
+        case D3DDDIFMT_A1R5G5B5:
+            return 2u;
+        case D3DDDIFMT_A8:
+        case D3DDDIFMT_P8:
+        case D3DDDIFMT_L8:
+            return 1u;
+        default:
+            return 0u; /* M3: Fail closed on unknown/unsupported formats instead of under-allocating as 4 Bpp. */
+    }
+}
+
+static BOOLEAN MagiWddmComputeSurfaceGeometry(
+    _In_ ULONG Width,
+    _In_ ULONG Height,
+    _In_ D3DDDIFORMAT Format,
+    _Out_ PULONG OutPitch,
+    _Out_ PSIZE_T OutSize)
+{
+    ULONG     bpp;
+    ULONGLONG rawRow;
+    ULONGLONG pitch64;
+    ULONGLONG size64;
+
+    if (!OutPitch || !OutSize || Width == 0u || Height == 0u || Width > 16384u || Height > 16384u) {
+        return FALSE;
+    }
+    bpp     = MagiWddmFormatBpp(Format);
+    if (bpp == 0u) {
+        return FALSE;
+    }
+    rawRow  = (ULONGLONG)Width * (ULONGLONG)bpp;
+    pitch64 = (rawRow + 63ULL) & ~63ULL;
+    if (pitch64 == 0ULL || pitch64 > 0x10000000ULL) {
+        return FALSE;
+    }
+    size64 = pitch64 * (ULONGLONG)Height;
+    if (size64 == 0ULL || (size64 / pitch64) != (ULONGLONG)Height) {
+        return FALSE;
+    }
+    size64 = (size64 + (MALI_LPAE_PAGE_SIZE - 1ULL)) & ~(MALI_LPAE_PAGE_SIZE - 1ULL);
+    if (size64 < MALI_LPAE_PAGE_SIZE || size64 > (256ULL * 1024ULL * 1024ULL)) {
+        return FALSE;
+    }
+    *OutPitch = (ULONG)pitch64;
+    *OutSize  = (SIZE_T)size64;
+    return TRUE;
+}
 
 static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
     _In_ CONST HANDLE hAdapter,
@@ -130,12 +317,13 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
             caps->MaxPointerWidth  = 64u;
             caps->MaxPointerHeight = 64u;
             caps->PointerCaps.Value = 0u;
-            caps->InterruptMessageNumber = 0u;
+            caps->InterruptMessageNumber = MagiJmIrqMessage(ctx);
             caps->NumberOfSwizzlingRanges = 0u;
             caps->MaxOverlays = 0u;
             caps->PresentationCaps.NoScreenToScreenBlt = 1u;
-            caps->MaxQueuedFlipOnVSync = ctx->VopHwFlipActive ? 1u : 0u;
-            caps->FlipCaps.FlipOnVSyncMmIo = ctx->VopHwFlipActive ? 1u : 0u;
+            /* SetVidPnSourceAddress only flips verified GOP primary; do not advertise arbitrary VidMm flips yet. */
+            caps->MaxQueuedFlipOnVSync = 0u;
+            caps->FlipCaps.FlipOnVSyncMmIo = 0u;
             caps->FlipCaps.FlipOnVSyncWithNoWait = 0u;
             caps->SchedulingCaps.MultiEngineAware = 1u;
             caps->SchedulingCaps.VSyncPowerSaveAware = 1u;
@@ -146,9 +334,9 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
             caps->MemoryManagementCaps.CrossAdapterResource = 0u;
             caps->GpuEngineTopology.NbAsymetricProcessingNodes = MAGI_NUM_GPU_NODES;
             caps->SupportPerEngineTDR = 1u;
-            caps->SupportDirectFlip = ctx->VopHwFlipActive ? 1u : 0u;
+            caps->SupportDirectFlip = 0u;
             caps->SupportNonVGA = 1u;
-            caps->SupportSmoothRotation = 1u;
+            caps->SupportSmoothRotation = 0u;
             return STATUS_SUCCESS;
         }
 
@@ -183,7 +371,7 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
             RtlZeroMemory(pcaps, sizeof(*pcaps));
             pcaps->NumExecutionNodes         = (WORD)MAGI_NUM_GPU_NODES;
             pcaps->PagingNodeIndex           = 1u;
-            pcaps->DxgkPhysicalAdapterHandle = hAdapter;
+            pcaps->DxgkPhysicalAdapterHandle = ctx->Dxgk.DeviceHandle;
             pcaps->Flags.GpuMmuSupported     = 1u;
             return STATUS_SUCCESS;
         }
@@ -191,13 +379,8 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
         case DXGKQAITYPE_GPUMMUCAPS:
         {
             DXGK_GPUMMUCAPS * mmu;
-            UINT vaBits;
             if (pQuery->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) {
                 return STATUS_BUFFER_TOO_SMALL;
-            }
-            vaBits = ctx->Caps.va_bits;
-            if (vaBits < 40u || vaBits > 48u) {
-                vaBits = 48u;
             }
             mmu = (DXGK_GPUMMUCAPS *)pQuery->pOutputData;
             RtlZeroMemory(mmu, sizeof(DXGK_GPUMMUCAPS));
@@ -205,7 +388,8 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
             mmu->NoExecuteMemorySupported = 1u;
             mmu->CacheCoherentMemorySupported = 0u;
             mmu->PageTableUpdateMode = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
-            mmu->VirtualAddressBitCount = vaBits;
+            /* Consistent 48-bit 4-level 4 KB AArch64 LPAE matching ADRMODE_AARCH64_4K in MagiMmuProgramAs. */
+            mmu->VirtualAddressBitCount = 48u;
             mmu->LeafPageTableSizeFor64KPagesInBytes = MALI_LPAE_PAGE_SIZE;
             mmu->PageTableLevelCount = 4u;
             return STATUS_SUCCESS;
@@ -215,9 +399,6 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
         {
             const DXGK_QUERYPAGETABLELEVELDESCIN * in;
             DXGK_PAGE_TABLE_LEVEL_DESC * desc;
-            ULONG level;
-            UINT  vaBits;
-            UINT  indexBits;
             if (!pQuery->pInputData || pQuery->InputDataSize < sizeof(DXGK_QUERYPAGETABLELEVELDESCIN) ||
                 pQuery->OutputDataSize < sizeof(DXGK_PAGE_TABLE_LEVEL_DESC)) {
                 return STATUS_INVALID_PARAMETER;
@@ -226,21 +407,14 @@ static NTSTATUS APIENTRY MagiWddmQueryAdapterInfo(
             if (in->LevelIndex >= 4u) {
                 return STATUS_INVALID_PARAMETER;
             }
-            level  = (ULONG)in->LevelIndex;
-            vaBits = ctx->Caps.va_bits;
-            if (vaBits < 40u || vaBits > 48u) {
-                vaBits = 48u;
-            }
-            /* Levels 0..2 each index 9 bits (27 + 12 page offset = 39 bits); level 3 takes remaining (vaBits - 39). */
-            indexBits = (level == 3u) ? (vaBits - 39u) : 9u;
-            desc  = (DXGK_PAGE_TABLE_LEVEL_DESC *)pQuery->pOutputData;
+            /* All 4 levels (L0..L3) index 9 bits = 512 entries (4096 B) for 48-bit ADRMODE_AARCH64_4K. */
+            desc = (DXGK_PAGE_TABLE_LEVEL_DESC *)pQuery->pOutputData;
             RtlZeroMemory(desc, sizeof(*desc));
-            desc->PageTableIndexBitCount = indexBits;
-            /* SegmentId 0 = System Memory physical addresses directly (no fake aperture offset). */
-            desc->PageTableSegmentId     = 0u;
+            desc->PageTableIndexBitCount          = 9u;
+            desc->PageTableSegmentId              = 0u;
             desc->PagingProcessPageTableSegmentId = 0u;
-            desc->PageTableSizeInBytes   = (UINT)(1u << indexBits) * 8u;
-            desc->PageTableAlignmentInBytes = MALI_LPAE_PAGE_SIZE;
+            desc->PageTableSizeInBytes            = MALI_LPAE_ENTRIES_PER_LVL * 8u;
+            desc->PageTableAlignmentInBytes       = MALI_LPAE_PAGE_SIZE;
             return STATUS_SUCCESS;
         }
 
@@ -288,7 +462,6 @@ static NTSTATUS APIENTRY MagiWddmCreateDevice(
     PMAGI_DEVICE_CTX  dev;
     PLIST_ENTRY       entry;
     KIRQL             oldIrql;
-    HANDLE            curPid;
 
     if (!adapter || !pCreateDevice) {
         return STATUS_INVALID_PARAMETER;
@@ -301,10 +474,10 @@ static NTSTATUS APIENTRY MagiWddmCreateDevice(
     dev->DxgkDevice = pCreateDevice->hDevice;
     dev->Process    = NULL;
 
-    curPid = PsGetCurrentProcessId();
-    KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
     if (pCreateDevice->hKmdProcess != NULL) {
-        /* Bind directly via WDDM 2.0 hKmdProcess after validating membership in ProcessList. */
+        KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
+        /* Bind directly via WDDM 2.0 hKmdProcess after validating membership in ProcessList;
+         * system devices (hKmdProcess == NULL) stay unbound (dev->Process = NULL). */
         for (entry = adapter->ProcessList.Flink; entry != &adapter->ProcessList; entry = entry->Flink) {
             PMAGI_PROCESS_CTX p = CONTAINING_RECORD(entry, MAGI_PROCESS_CTX, Link);
             if ((HANDLE)p == pCreateDevice->hKmdProcess) {
@@ -312,17 +485,8 @@ static NTSTATUS APIENTRY MagiWddmCreateDevice(
                 break;
             }
         }
+        KeReleaseSpinLock(&adapter->AsLock, oldIrql);
     }
-    if (!dev->Process && pCreateDevice->hKmdProcess == NULL) {
-        for (entry = adapter->ProcessList.Flink; entry != &adapter->ProcessList; entry = entry->Flink) {
-            PMAGI_PROCESS_CTX p = CONTAINING_RECORD(entry, MAGI_PROCESS_CTX, Link);
-            if (p->ProcessId == curPid) {
-                dev->Process = p;
-                break;
-            }
-        }
-    }
-    KeReleaseSpinLock(&adapter->AsLock, oldIrql);
 
     pCreateDevice->hDevice = dev;
     return STATUS_SUCCESS;
@@ -355,11 +519,14 @@ static NTSTATUS APIENTRY MagiWddmCreateContext(
     ctx->NodeOrdinal = (pCreateContext->NodeOrdinal < MAGI_NUM_GPU_NODES) ? pCreateContext->NodeOrdinal : 0u;
 
     pCreateContext->hContext = ctx;
-    pCreateContext->ContextInfo.DmaBufferSize = 64u * 1024u;
-    pCreateContext->ContextInfo.DmaBufferSegmentSet = 0u;
+    RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
+    pCreateContext->ContextInfo.DmaBufferSize            = 64u * 1024u;
+    pCreateContext->ContextInfo.DmaBufferSegmentSet      = 0u;
     pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 64u;
-    pCreateContext->ContextInfo.AllocationListSize = 64u;
-    pCreateContext->ContextInfo.PatchLocationListSize = 64u;
+    pCreateContext->ContextInfo.AllocationListSize       = 64u;
+    pCreateContext->ContextInfo.PatchLocationListSize    = 64u;
+    pCreateContext->ContextInfo.Caps.NoPatchingRequired  = 1u;
+    pCreateContext->ContextInfo.PagingCompanionNodeId    = 1u;
     return STATUS_SUCCESS;
 }
 
@@ -389,8 +556,13 @@ static NTSTATUS APIENTRY MagiWddmCreateProcess(
     proc->Adapter         = adapter;
     proc->DxgkProcess     = pArgs->hDxgkProcess;
     proc->ProcessId       = PsGetCurrentProcessId();
+    proc->ProcessSeq      = (ULONGLONG)InterlockedIncrement64(&adapter->NextProcessSeq);
+    if (proc->ProcessSeq == 0ULL) {
+        proc->ProcessSeq  = (ULONGLONG)InterlockedIncrement64(&adapter->NextProcessSeq);
+    }
     proc->BoundAsId       = 0u;
-    proc->RootPageTablePa = (ULONGLONG)adapter->KernelAsRootPa.QuadPart;
+    /* Never alias kernel AS0 root page table into a WDDM user process. */
+    proc->RootPageTablePa = 0ULL;
 
     {
         KIRQL oldIrql;
@@ -409,17 +581,38 @@ static NTSTATUS APIENTRY MagiWddmDestroyProcess(_In_ CONST HANDLE hAdapter, _In_
     PMAGI_PROCESS_CTX proc    = (PMAGI_PROCESS_CTX)hKmdProcess;
     if (proc) {
         if (adapter) {
-            KIRQL oldIrql;
+            KIRQL     oldIrql;
+            ULONGLONG procSeq;
+            ULONG     boundAs = 0u;
+
+            KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
+            procSeq = proc->ProcessSeq;
+            proc->RootPageTablePa = 0ULL;
+            if (proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
+                adapter->AsSlotOwner[proc->BoundAsId] == proc) {
+                boundAs = proc->BoundAsId;
+                /* Atomically sever AS at DIRQL so no racing MagiJmDrainPendingAtDirql can launch on this AS. */
+                MagiJmPublishAsRootPa(adapter, boundAs, 0ULL, TRUE);
+            }
+            KeReleaseSpinLock(&adapter->AsLock, oldIrql);
+
+            /* Quiesce all in-flight and queued jobs (including deferred-AS jobs) for this process only. */
+            (VOID)MagiJmStopJobsForProcess(adapter, procSeq, boundAs);
+
             KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
             RemoveEntryList(&proc->Link);
             if (proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
                 adapter->AsSlotOwner[proc->BoundAsId] == proc) {
-                MagiMmuProgramAs(adapter, proc->BoundAsId, 0ULL);
-                MagiMmuFlushAs(adapter, proc->BoundAsId);
-                adapter->UsedAsMask &= ~(1u << proc->BoundAsId);
-                InterlockedAnd(&adapter->AsFaultedMask, ~(LONG)(1u << proc->BoundAsId));
-                adapter->AsSlotOwner[proc->BoundAsId]  = NULL;
-                adapter->AsSlotRootPa[proc->BoundAsId] = 0ULL;
+                ULONG as = proc->BoundAsId;
+                MagiMmuProgramAs(adapter, as, 0ULL);
+                MagiMmuFlushAs(adapter, as);
+                InterlockedAnd(&adapter->AsFaultedMask, ~(LONG)(1u << as));
+                adapter->AsSlotOwner[as]  = NULL;
+                adapter->AsSlotRootPa[as] = 0ULL;
+                proc->BoundAsId           = 0u;
+                if (InterlockedCompareExchange(&adapter->AsActiveCount[as], 0, 0) == 0) {
+                    adapter->UsedAsMask &= ~(1u << as);
+                }
             }
             KeReleaseSpinLock(&adapter->AsLock, oldIrql);
         }
@@ -432,20 +625,12 @@ static SIZE_T APIENTRY MagiWddmGetRootPageTableSize(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_GETROOTPAGETABLESIZE * pArgs)
 {
-    PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
-    UINT              vaBits  = (adapter) ? adapter->Caps.va_bits : 48u;
-    UINT              indexBits;
-    UINT              numPte;
-
-    if (vaBits < 40u || vaBits > 48u) {
-        vaBits = 48u;
-    }
-    indexBits = vaBits - 39u;
-    numPte    = (1u << indexBits);
+    UNREFERENCED_PARAMETER(hAdapter);
+    /* Consistent 48-bit 4-level 4 KB LPAE root L0 table (512 PTEs = 4096 bytes). */
     if (pArgs) {
-        pArgs->NumberOfPte = numPte;
+        pArgs->NumberOfPte = MALI_LPAE_ENTRIES_PER_LVL;
     }
-    return (SIZE_T)numPte * 8u;
+    return (SIZE_T)MALI_LPAE_ENTRIES_PER_LVL * 8u;
 }
 
 static VOID APIENTRY MagiWddmSetRootPageTable(
@@ -466,6 +651,40 @@ static VOID APIENTRY MagiWddmSetRootPageTable(
     if (!proc) {
         return; /* Never clobber kernel AS0 or an unbound context. */
     }
+    if (pArgs->Address.SegmentId == 0u && pArgs->Address.SegmentOffset == 0ULL) {
+        /* Teardown root page table: bump generation, stop process jobs, then release AS slot only once AsActiveCount==0. */
+        ULONGLONG procSeq = 0ULL;
+        ULONG     boundAs = 0u;
+        KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
+        procSeq               = proc->ProcessSeq;
+        proc->RootPageTablePa = 0ULL;
+        if (proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
+            adapter->AsSlotOwner[proc->BoundAsId] == proc) {
+            boundAs = proc->BoundAsId;
+            MagiJmPublishAsRootPa(adapter, boundAs, 0ULL, TRUE);
+        }
+        KeReleaseSpinLock(&adapter->AsLock, oldIrql);
+
+        (VOID)MagiJmStopJobsForProcess(adapter, procSeq, boundAs);
+
+        KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
+        if (proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
+            adapter->AsSlotOwner[proc->BoundAsId] == proc) {
+            ULONG as = proc->BoundAsId;
+            MagiMmuProgramAs(adapter, as, 0ULL);
+            MagiMmuFlushAs(adapter, as);
+            InterlockedAnd(&adapter->AsFaultedMask, ~(LONG)(1u << as));
+            adapter->AsSlotRootPa[as] = 0ULL;
+            if (InterlockedCompareExchange(&adapter->AsActiveCount[as], 0, 0) == 0) {
+                adapter->UsedAsMask &= ~(1u << as);
+                adapter->AsSlotOwner[as] = NULL;
+                proc->BoundAsId          = 0u;
+            }
+        }
+        KeReleaseSpinLock(&adapter->AsLock, oldIrql);
+        return;
+    }
+
     /* SegmentId 0 carries a real 4 KB-aligned system-memory physical address. */
     if (pArgs->Address.SegmentId == 0u &&
         pArgs->Address.SegmentOffset != 0ULL &&
@@ -476,13 +695,25 @@ static VOID APIENTRY MagiWddmSetRootPageTable(
                                 adapter->AsSlotOwner[proc->BoundAsId] == proc) ? TRUE : FALSE;
             proc->RootPageTablePa = (ULONGLONG)pArgs->Address.SegmentOffset;
             targetAs = MagiWddmEnsureProcessAsLocked(adapter, proc);
-            if (targetAs >= 1u && targetAs < MAGI_MAX_AS_SLOTS) {
-                adapter->AsSlotRootPa[targetAs] = proc->RootPageTablePa;
-                if (wasBound) {
+            if (targetAs >= 1u && targetAs < MAGI_MAX_AS_SLOTS && wasBound) {
+                LONG    bit = (LONG)(1u << targetAs);
+                BOOLEAN pendingUnlock =
+                    ((InterlockedCompareExchange(&adapter->PendingMmuUnlockMask, 0, 0) & bit) != 0)
+                        ? TRUE
+                        : FALSE;
+                BOOLEAN faultedActive =
+                    (((InterlockedCompareExchange(&adapter->AsFaultedMask, 0, 0) & bit) != 0) &&
+                     InterlockedCompareExchange(&adapter->AsActiveCount[targetAs], 0, 0) > 0)
+                        ? TRUE
+                        : FALSE;
+                if (!pendingUnlock && !faultedActive && adapter->GpuPowered && !adapter->GpuResetInProgress) {
                     /* Initial bind already programmed & flushed inside MagiWddmEnsureProcessAsLocked. */
                     MagiMmuProgramAs(adapter, targetAs, proc->RootPageTablePa);
                     MagiMmuFlushAs(adapter, targetAs);
+                } else if (!adapter->GpuPowered || adapter->GpuResetInProgress) {
+                    InterlockedOr(&adapter->AsFaultedMask, bit);
                 }
+                MagiJmPublishAsRootPa(adapter, targetAs, proc->RootPageTablePa, FALSE);
             }
         }
         KeReleaseSpinLock(&adapter->AsLock, oldIrql);
@@ -493,17 +724,106 @@ static NTSTATUS APIENTRY MagiWddmGetStandardAllocationDriverData(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA * pArgs)
 {
+    MAGI_STD_ALLOC_PRIV priv;
+    ULONG               w = 0u;
+    ULONG               h = 0u;
+    ULONG               pitch = 0u;
+    SIZE_T              byteSize = 0u;
+    D3DDDIFORMAT        fmt = D3DDDIFMT_A8R8G8B8;
+
     UNREFERENCED_PARAMETER(hAdapter);
     if (!pArgs) {
         return STATUS_INVALID_PARAMETER;
     }
-    pArgs->AllocationPrivateDriverDataSize = 64u;
-    pArgs->ResourcePrivateDriverDataSize   = 64u;
+
+    switch (pArgs->StandardAllocationType) {
+        case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE:
+            if (!pArgs->pCreateSharedPrimarySurfaceData) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            w   = pArgs->pCreateSharedPrimarySurfaceData->Width;
+            h   = pArgs->pCreateSharedPrimarySurfaceData->Height;
+            fmt = pArgs->pCreateSharedPrimarySurfaceData->Format;
+            if (!MagiWddmComputeSurfaceGeometry(w, h, fmt, &pitch, &byteSize)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            break;
+
+        case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE:
+            if (!pArgs->pCreateShadowSurfaceData) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            w   = pArgs->pCreateShadowSurfaceData->Width;
+            h   = pArgs->pCreateShadowSurfaceData->Height;
+            fmt = pArgs->pCreateShadowSurfaceData->Format;
+            if (!MagiWddmComputeSurfaceGeometry(w, h, fmt, &pitch, &byteSize)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            pArgs->pCreateShadowSurfaceData->Pitch = pitch;
+            break;
+
+        case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE:
+            if (!pArgs->pCreateStagingSurfaceData) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            w   = pArgs->pCreateStagingSurfaceData->Width;
+            h   = pArgs->pCreateStagingSurfaceData->Height;
+            fmt = D3DDDIFMT_A8R8G8B8;
+            if (!MagiWddmComputeSurfaceGeometry(w, h, fmt, &pitch, &byteSize)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            pArgs->pCreateStagingSurfaceData->Pitch = pitch;
+            break;
+
+        case D3DKMDT_STANDARDALLOCATION_GDISURFACE:
+            if (!pArgs->pCreateGdiSurfaceData) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            w   = pArgs->pCreateGdiSurfaceData->Width;
+            h   = pArgs->pCreateGdiSurfaceData->Height;
+            fmt = pArgs->pCreateGdiSurfaceData->Format;
+            if (!MagiWddmComputeSurfaceGeometry(w, h, fmt, &pitch, &byteSize)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            pArgs->pCreateGdiSurfaceData->Pitch = pitch;
+            break;
+
+        default:
+            return STATUS_NOT_SUPPORTED;
+    }
+
+    {
+        UINT inAllocSz = pArgs->AllocationPrivateDriverDataSize;
+        UINT inResSz   = pArgs->ResourcePrivateDriverDataSize;
+
+        pArgs->AllocationPrivateDriverDataSize = (UINT)sizeof(MAGI_STD_ALLOC_PRIV);
+        pArgs->ResourcePrivateDriverDataSize   = (UINT)sizeof(MAGI_STD_ALLOC_PRIV);
+
+        /* WDK size-query pass: caller passes NULL pointers to query required buffer sizes. */
+        if (!pArgs->pAllocationPrivateDriverData && !pArgs->pResourcePrivateDriverData) {
+            return STATUS_SUCCESS;
+        }
+        if ((pArgs->pAllocationPrivateDriverData && inAllocSz < sizeof(MAGI_STD_ALLOC_PRIV)) ||
+            (pArgs->pResourcePrivateDriverData && inResSz < sizeof(MAGI_STD_ALLOC_PRIV))) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+    }
+
+    RtlZeroMemory(&priv, sizeof(priv));
+    priv.Magic    = MAGI_STD_ALLOC_MAGIC;
+    priv.Version  = MAGI_STD_ALLOC_VERSION;
+    priv.StdType  = (ULONG)pArgs->StandardAllocationType;
+    priv.Width    = w;
+    priv.Height   = h;
+    priv.Pitch    = pitch;
+    priv.Format   = (ULONG)fmt;
+    priv.ByteSize = (ULONGLONG)byteSize;
+
     if (pArgs->pAllocationPrivateDriverData) {
-        RtlZeroMemory(pArgs->pAllocationPrivateDriverData, 64u);
+        RtlCopyMemory(pArgs->pAllocationPrivateDriverData, &priv, sizeof(priv));
     }
     if (pArgs->pResourcePrivateDriverData) {
-        RtlZeroMemory(pArgs->pResourcePrivateDriverData, 64u);
+        RtlCopyMemory(pArgs->pResourcePrivateDriverData, &priv, sizeof(priv));
     }
     return STATUS_SUCCESS;
 }
@@ -515,13 +835,71 @@ static NTSTATUS APIENTRY MagiWddmCreateAllocation(
     PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
     ULONG             i;
 
-    if (!adapter || !pCreateAllocation) {
+    if (!adapter || !pCreateAllocation ||
+        (pCreateAllocation->NumAllocations > 0u && !pCreateAllocation->pAllocationInfo)) {
         return STATUS_INVALID_PARAMETER;
     }
 
     for (i = 0u; i < pCreateAllocation->NumAllocations; i++) {
         DXGK_ALLOCATIONINFO * info = &pCreateAllocation->pAllocationInfo[i];
         PMAGI_ALLOC_CTX       alloc;
+        ULONG                 w = adapter->PostDisplay.Width;
+        ULONG                 h = adapter->PostDisplay.Height;
+        ULONG                 pitch = adapter->PostDisplay.Pitch;
+        D3DDDIFORMAT          fmt = adapter->PostDisplay.ColorFormat;
+        SIZE_T                allocSize = 0u;
+        BOOLEAN               parsedStd = FALSE;
+
+        if (info->pPrivateDriverData && info->PrivateDriverDataSize >= sizeof(MAGI_STD_ALLOC_PRIV)) {
+            MAGI_STD_ALLOC_PRIV priv;
+            ULONG               calcPitch = 0u;
+            SIZE_T              calcSize  = 0u;
+            RtlCopyMemory(&priv, info->pPrivateDriverData, sizeof(priv));
+            if (priv.Magic == MAGI_STD_ALLOC_MAGIC &&
+                priv.Version == MAGI_STD_ALLOC_VERSION &&
+                MagiWddmComputeSurfaceGeometry(priv.Width, priv.Height, (D3DDDIFORMAT)priv.Format, &calcPitch, &calcSize)) {
+                ULONGLONG pBytes = (ULONGLONG)priv.Pitch * (ULONGLONG)priv.Height;
+                w         = priv.Width;
+                h         = priv.Height;
+                fmt       = (D3DDDIFORMAT)priv.Format;
+                pitch     = (priv.Pitch >= calcPitch && pBytes > 0ULL && (pBytes / priv.Pitch) == priv.Height &&
+                             pBytes <= (256ULL * 1024ULL * 1024ULL))
+                                ? priv.Pitch
+                                : calcPitch;
+                allocSize = (SIZE_T)(((ULONGLONG)pitch * (ULONGLONG)h + (MALI_LPAE_PAGE_SIZE - 1ULL)) &
+                                     ~(MALI_LPAE_PAGE_SIZE - 1ULL));
+                parsedStd = TRUE;
+            }
+        }
+
+        if (!parsedStd) {
+            ULONG  fbPitch = 0u;
+            SIZE_T fbSize  = 0u;
+            if (w == 0u || h == 0u) {
+                w   = MAGI_DEFAULT_WIDTH;
+                h   = MAGI_DEFAULT_HEIGHT;
+                fmt = D3DDDIFMT_A8R8G8B8;
+            }
+            if (!MagiWddmComputeSurfaceGeometry(w, h, fmt, &fbPitch, &fbSize)) {
+                ULONG k;
+                for (k = 0u; k < i; k++) {
+                    if (pCreateAllocation->pAllocationInfo[k].hAllocation) {
+                        ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[k].hAllocation, MAGI_POOL_TAG);
+                        pCreateAllocation->pAllocationInfo[k].hAllocation = NULL;
+                    }
+                }
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (pitch >= fbPitch &&
+                ((ULONGLONG)pitch * (ULONGLONG)h) / pitch == (ULONGLONG)h &&
+                ((ULONGLONG)pitch * (ULONGLONG)h) <= (256ULL * 1024ULL * 1024ULL)) {
+                allocSize = (SIZE_T)(((ULONGLONG)pitch * (ULONGLONG)h + (MALI_LPAE_PAGE_SIZE - 1ULL)) &
+                                     ~(MALI_LPAE_PAGE_SIZE - 1ULL));
+            } else {
+                pitch     = fbPitch;
+                allocSize = fbSize;
+            }
+        }
 
         alloc = (PMAGI_ALLOC_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MAGI_ALLOC_CTX), MAGI_POOL_TAG);
         if (!alloc) {
@@ -534,14 +912,11 @@ static NTSTATUS APIENTRY MagiWddmCreateAllocation(
             }
             return STATUS_INSUFFICIENT_RESOURCES;
         }
-        alloc->Width     = adapter->PostDisplay.Width;
-        alloc->Height    = adapter->PostDisplay.Height;
-        alloc->Pitch     = adapter->PostDisplay.Pitch;
-        alloc->Size      = (SIZE_T)alloc->Pitch * (SIZE_T)alloc->Height;
-        if (alloc->Size < MALI_LPAE_PAGE_SIZE) {
-            alloc->Size = MALI_LPAE_PAGE_SIZE;
-        }
-        alloc->IsPrimary = (pCreateAllocation->Flags.Resource != 0u) ? TRUE : FALSE;
+        alloc->Width     = w;
+        alloc->Height    = h;
+        alloc->Pitch     = pitch;
+        alloc->Format = fmt;
+        alloc->Size   = (allocSize >= MALI_LPAE_PAGE_SIZE) ? allocSize : MALI_LPAE_PAGE_SIZE;
 
         info->hAllocation = alloc;
         info->Alignment   = MALI_LPAE_PAGE_SIZE;
@@ -563,7 +938,8 @@ static NTSTATUS APIENTRY MagiWddmDestroyAllocation(
 {
     ULONG i;
     UNREFERENCED_PARAMETER(hAdapter);
-    if (!pDestroyAllocation) {
+    if (!pDestroyAllocation ||
+        (pDestroyAllocation->NumAllocations > 0u && !pDestroyAllocation->pAllocationList)) {
         return STATUS_INVALID_PARAMETER;
     }
     for (i = 0u; i < pDestroyAllocation->NumAllocations; i++) {
@@ -587,7 +963,7 @@ static NTSTATUS APIENTRY MagiWddmDescribeAllocation(
     alloc = (PMAGI_ALLOC_CTX)pDescribe->hAllocation;
     pDescribe->Width  = alloc->Width;
     pDescribe->Height = alloc->Height;
-    pDescribe->Format = adapter->PostDisplay.ColorFormat;
+    pDescribe->Format = alloc->Format;
     pDescribe->MultisampleMethod.NumSamples = 1u;
     pDescribe->MultisampleMethod.NumQualityLevels = 0u;
     pDescribe->RefreshRate.Numerator   = MAGI_DEFAULT_REFRESH;
@@ -602,7 +978,7 @@ static NTSTATUS APIENTRY MagiWddmOpenAllocation(
 {
     ULONG i;
     UNREFERENCED_PARAMETER(hDevice);
-    if (!pOpen) {
+    if (!pOpen || (pOpen->NumAllocations > 0u && !pOpen->pOpenAllocation)) {
         return STATUS_INVALID_PARAMETER;
     }
     for (i = 0u; i < pOpen->NumAllocations; i++) {
@@ -636,7 +1012,8 @@ static NTSTATUS APIENTRY MagiWddmBuildPagingBuffer(
         UINT64 * pteBase = (UINT64 *)(ULONG_PTR)u->PageTableAddress.CpuVirtual;
         UINT     idx;
         if (pteBase && u->pPageTableEntries) {
-            if (u->StartIndex >= MALI_LPAE_ENTRIES_PER_LVL ||
+            if (u->PageTableLevel >= 4u ||
+                u->StartIndex >= MALI_LPAE_ENTRIES_PER_LVL ||
                 u->NumPageTableEntries > (MALI_LPAE_ENTRIES_PER_LVL - u->StartIndex)) {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -644,42 +1021,44 @@ static NTSTATUS APIENTRY MagiWddmBuildPagingBuffer(
             for (idx = 0u; idx < u->NumPageTableEntries; idx++) {
                 /* Per WDK d3dkmddi.h, Flags.Repeat means pPageTableEntries has a single replicated entry. */
                 DXGK_PTE entry = u->Flags.Repeat ? u->pPageTableEntries[0] : u->pPageTableEntries[idx];
-                if (entry.Valid != 0u) {
+                if (entry.Valid != 0u && entry.Zero == 0u) {
                     /* Per d3dukmdt.h:337, DXGK_PTE.PageAddress is already a 4 KB-aligned 64-bit byte PA. */
                     UINT64 pa = (UINT64)entry.PageAddress & ~0xFFFULL;
-                    mali_lpae_perm_t perm;
-                    if (entry.ReadOnly != 0u) {
-                        perm = (entry.NoExecute != 0u) ? MALI_LPAE_PERM_RO : MALI_LPAE_PERM_RX;
+                    if (pa != 0ULL) {
+                        mali_lpae_perm_t perm;
+                        if (entry.ReadOnly != 0u) {
+                            perm = (entry.NoExecute != 0u) ? MALI_LPAE_PERM_RO : MALI_LPAE_PERM_RX;
+                        } else {
+                            perm = (entry.NoExecute != 0u) ? MALI_LPAE_PERM_RW : MALI_LPAE_PERM_RWX;
+                        }
+                        /* AttrIdx=1 (0x48 NC + SH_MIDGARD_INNER) with SH_INNER for intra-GPU L1 <-> L2 coherence. */
+                        pteBase[u->StartIndex + idx] = (u->PageTableLevel == 0u)
+                            ? mali_lpae_make_page_pte(pa, perm, 1u, true)
+                            : mali_lpae_make_table_pte(pa);
                     } else {
-                        perm = (entry.NoExecute != 0u) ? MALI_LPAE_PERM_RW : MALI_LPAE_PERM_RWX;
+                        pteBase[u->StartIndex + idx] = MALI_LPAE_TYPE_INVALID;
                     }
-                    /* AttrIdx=1 (Normal Non-Cacheable), non-shareable for non-coherent RK3562 (_CCA=0). */
-                    pteBase[u->StartIndex + idx] = (u->PageTableLevel == 0u)
-                        ? mali_lpae_make_page_pte(pa, perm, 1u, false)
-                        : mali_lpae_make_table_pte(pa);
                 } else {
                     pteBase[u->StartIndex + idx] = MALI_LPAE_TYPE_INVALID;
                 }
             }
-            /* Clean CPU D-cache to PoC for modified PTE lines on non-coherent ARM64 (_CCA=0) before MMU flush. */
-            {
-                ULONG_PTR startLine = ((ULONG_PTR)&pteBase[u->StartIndex]) & ~(ULONG_PTR)63u;
-                ULONG_PTR endAddr   = (ULONG_PTR)&pteBase[u->StartIndex + u->NumPageTableEntries];
-                ULONG_PTR line;
-                for (line = startLine; line < endAddr; line += 64u) {
-                    __asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
-                }
-                __asm__ volatile("dsb sy" ::: "memory");
-            }
+            /* Clean CPU D-cache to PoC using dynamic CTR_EL0.DminLine before MMU TLB flush. */
+            MagiArm64CleanDcacheRange(
+                &pteBase[u->StartIndex],
+                (SIZE_T)u->NumPageTableEntries * sizeof(UINT64));
             {
                 PMAGI_PROCESS_CTX proc = (PMAGI_PROCESS_CTX)u->hProcess;
                 KIRQL oldIrql;
                 KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
-                if (proc && proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
-                    adapter->AsSlotOwner[proc->BoundAsId] == proc) {
-                    MagiMmuFlushAs(adapter, proc->BoundAsId);
-                } else {
-                    MagiMmuFlushAs(adapter, 0u);
+                if (!adapter->GpuResetInProgress) {
+                    if (proc) {
+                        if (proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
+                            adapter->AsSlotOwner[proc->BoundAsId] == proc) {
+                            MagiMmuFlushAs(adapter, proc->BoundAsId);
+                        }
+                    } else {
+                        MagiMmuFlushAs(adapter, 0u);
+                    }
                 }
                 KeReleaseSpinLock(&adapter->AsLock, oldIrql);
             }
@@ -689,14 +1068,16 @@ static NTSTATUS APIENTRY MagiWddmBuildPagingBuffer(
         PMAGI_PROCESS_CTX proc = (PMAGI_PROCESS_CTX)pArgs->FlushTlb.hProcess;
         KIRQL oldIrql;
         KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
-        if (proc && proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
-            adapter->AsSlotOwner[proc->BoundAsId] == proc) {
-            MagiMmuFlushAs(adapter, proc->BoundAsId);
-        } else {
-            ULONG s;
-            for (s = 0u; s < MAGI_MAX_AS_SLOTS; s++) {
-                if (s == 0u || (adapter->UsedAsMask & (1u << s)) != 0u) {
-                    MagiMmuFlushAs(adapter, s);
+        if (!adapter->GpuResetInProgress) {
+            if (proc && proc->BoundAsId >= 1u && proc->BoundAsId < MAGI_MAX_AS_SLOTS &&
+                adapter->AsSlotOwner[proc->BoundAsId] == proc) {
+                MagiMmuFlushAs(adapter, proc->BoundAsId);
+            } else {
+                ULONG s;
+                for (s = 0u; s < MAGI_MAX_AS_SLOTS; s++) {
+                    if (s == 0u || (adapter->UsedAsMask & (1u << s)) != 0u) {
+                        MagiMmuFlushAs(adapter, s);
+                    }
                 }
             }
         }
@@ -704,37 +1085,6 @@ static NTSTATUS APIENTRY MagiWddmBuildPagingBuffer(
     }
 
     return STATUS_SUCCESS;
-}
-
-typedef struct _MAGI_SYNC_NOTIFY_CTX {
-    PMAGI_ADAPTER_CTX               Adapter;
-    DXGKARGCB_NOTIFY_INTERRUPT_DATA Note;
-} MAGI_SYNC_NOTIFY_CTX;
-
-static BOOLEAN APIENTRY MagiWddmSyncNotifyRoutine(_In_opt_ PVOID Context)
-{
-    MAGI_SYNC_NOTIFY_CTX *nc = (MAGI_SYNC_NOTIFY_CTX *)Context;
-    if (!nc || !nc->Adapter || !nc->Adapter->Dxgk.DxgkCbNotifyInterrupt) {
-        return FALSE;
-    }
-    nc->Adapter->Dxgk.DxgkCbNotifyInterrupt(nc->Adapter->Dxgk.DeviceHandle, &nc->Note);
-    if (nc->Adapter->Dxgk.DxgkCbQueueDpc) {
-        nc->Adapter->Dxgk.DxgkCbQueueDpc(nc->Adapter->Dxgk.DeviceHandle);
-    }
-    return TRUE;
-}
-
-static VOID MagiWddmNotifyInterruptSafe(
-    _Inout_ PMAGI_ADAPTER_CTX Adapter,
-    _In_ const DXGKARGCB_NOTIFY_INTERRUPT_DATA * Note)
-{
-    MAGI_SYNC_NOTIFY_CTX nc;
-    if (!Adapter || !Note || !Adapter->Dxgk.DxgkCbNotifyInterrupt) {
-        return;
-    }
-    nc.Adapter = Adapter;
-    nc.Note    = *Note;
-    MagiSyncIrqMsg(Adapter, MagiJmIrqMessage(Adapter), MagiWddmSyncNotifyRoutine, &nc);
 }
 
 static NTSTATUS APIENTRY MagiWddmSubmitCommand(
@@ -750,7 +1100,8 @@ static NTSTATUS APIENTRY MagiWddmSubmitCommand(
 
     node = (pSubmit->NodeOrdinal < MAGI_NUM_GPU_NODES) ? pSubmit->NodeOrdinal : 0u;
     /* Enqueue software-retire fence in strict per-node FIFO order behind any active hardware job. */
-    return MagiJmSubmitWddmFifo(adapter, node, 0u, 0ULL, pSubmit->SubmissionFenceId, TRUE);
+    MagiJmSubmitWddmFifo(adapter, node, 0u, 0u, 0ULL, 0ULL, pSubmit->SubmissionFenceId, TRUE);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY MagiWddmSubmitCommandVirtual(
@@ -761,9 +1112,10 @@ static NTSTATUS APIENTRY MagiWddmSubmitCommandVirtual(
     PMAGI_CONTEXT_CTX ctx;
     ULONG             node;
     ULONGLONG         jcVa;
-    ULONG             asId = 0u;
+    ULONG             asId    = 0u;
+    ULONG             asGen   = 0u;
+    ULONGLONG         procSeq = 0ULL;
     BOOLEAN           isSwRetire;
-    NTSTATUS          st;
     KIRQL             oldIrql;
 
     if (!adapter || !pSubmit) {
@@ -774,37 +1126,55 @@ static NTSTATUS APIENTRY MagiWddmSubmitCommandVirtual(
     jcVa = (pSubmit->DmaBufferSize > 0u) ? pSubmit->DmaBufferVirtualAddress : 0ULL;
     ctx  = (PMAGI_CONTEXT_CTX)pSubmit->hContext;
 
-    /* System/paging contexts without a bound user process AS1..AS7 software-retire in strict FIFO order. */
-    isSwRetire = (!adapter->MaliMmioVa || !adapter->GpuPowered || jcVa == 0ULL || !ctx || !ctx->Process)
+    /* Software-retire paging/present/null/unaligned submissions or contexts without a programmed user root PT. */
+    isSwRetire = (!adapter->MaliMmioVa ||
+                  !adapter->MaliProbed ||
+                  !adapter->BoardEnv.pmu_allowed ||
+                  jcVa == 0ULL ||
+                  (jcVa & 0x3FULL) != 0ULL ||
+                  pSubmit->Flags.Paging ||
+                  pSubmit->Flags.Present ||
+                  pSubmit->Flags.NullRendering ||
+                  !ctx ||
+                  !ctx->Process)
                      ? TRUE
                      : FALSE;
 
     if (!isSwRetire) {
-        ULONG attempt;
-        for (attempt = 0u; attempt < 50u; attempt++) {
-            KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
-            asId = MagiWddmEnsureProcessAsLocked(adapter, ctx->Process);
-            if (asId >= 1u && asId < MAGI_MAX_AS_SLOTS) {
-                InterlockedIncrement(&adapter->AsActiveCount[asId]);
-                KeReleaseSpinLock(&adapter->AsLock, oldIrql);
-                break;
+        KeAcquireSpinLock(&adapter->AsLock, &oldIrql);
+        if (ctx->Process->RootPageTablePa == 0ULL) {
+            isSwRetire = TRUE;
+        } else {
+            procSeq = ctx->Process->ProcessSeq;
+            if (ctx->Process->BoundAsId >= 1u && ctx->Process->BoundAsId < MAGI_MAX_AS_SLOTS &&
+                adapter->AsSlotOwner[ctx->Process->BoundAsId] == ctx->Process) {
+                asId  = ctx->Process->BoundAsId;
+                asGen = adapter->AsGeneration[asId];
+            } else if ((adapter->UsedAsMask & 0xFEu) != 0xFEu) {
+                /* Free AS slot available: bind immediately for zero-DPC fast path without evicting anyone. */
+                asId = MagiWddmEnsureProcessAsLocked(adapter, ctx->Process);
+                if (asId >= 1u && asId < MAGI_MAX_AS_SLOTS) {
+                    asGen = adapter->AsGeneration[asId];
+                }
+            } else {
+                /* >7 concurrent processes: pass AsId=0 hint so DPC binds strictly at FIFO head without eviction thrash. */
+                asId  = 0u;
+                asGen = 0u;
             }
-            KeReleaseSpinLock(&adapter->AsLock, oldIrql);
-            KeStallExecutionProcessor(10u);
         }
-
-        if (asId >= 1u && asId < MAGI_MAX_AS_SLOTS) {
-            st = MagiJmSubmitWddmFifo(adapter, node, asId, jcVa, pSubmit->SubmissionFenceId, FALSE);
-            if (!NT_SUCCESS(st)) {
-                InterlockedDecrement(&adapter->AsActiveCount[asId]);
-            }
-            return st;
-        }
-        /* All 7 hardware AS slots saturated: queue software-retire in strict FIFO order without dropping fence. */
-        isSwRetire = TRUE;
+        KeReleaseSpinLock(&adapter->AsLock, oldIrql);
     }
 
-    return MagiJmSubmitWddmFifo(adapter, node, 0u, 0ULL, pSubmit->SubmissionFenceId, TRUE);
+    MagiJmSubmitWddmFifo(
+        adapter,
+        node,
+        asId,
+        asGen,
+        procSeq,
+        jcVa,
+        pSubmit->SubmissionFenceId,
+        isSwRetire);
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY MagiWddmPreemptCommand(
@@ -818,29 +1188,17 @@ static NTSTATUS APIENTRY MagiWddmPreemptCommand(
         return STATUS_INVALID_PARAMETER;
     }
     node = (pPreempt->NodeOrdinal < MAGI_NUM_GPU_NODES) ? pPreempt->NodeOrdinal : 0u;
-    MagiJmStopSlot(adapter, node, FALSE);
-
-    {
-        DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
-        RtlZeroMemory(&note, sizeof(note));
-        note.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
-        note.DmaPreempted.PreemptionFenceId    = pPreempt->PreemptionFenceId;
-        note.DmaPreempted.NodeOrdinal          = node;
-        note.DmaPreempted.EngineOrdinal        = 0u;
-        note.DmaPreempted.LastCompletedFenceId = adapter->JmSlots[node].LastCompletedFence;
-        MagiWddmNotifyInterruptSafe(adapter, &note);
-    }
+    /* Stop slot and notify DXGK_INTERRUPT_DMA_PREEMPTED atomically at DIRQL before clearing Stopping. */
+    MagiJmPreemptSlot(adapter, node, pPreempt->PreemptionFenceId);
     return STATUS_SUCCESS;
 }
 
 static NTSTATUS APIENTRY MagiWddmResetFromTimeout(_In_ CONST HANDLE hAdapter)
 {
     PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
-    if (adapter && adapter->MaliProbed && adapter->BoardEnv.pmu_allowed) {
-        if (MagiPowerUpMaliCores(adapter)) {
-            MagiMmuRestoreAllAs(adapter);
-            MagiJmInit(adapter);
-        }
+    if (adapter) {
+        /* Always cancel preemption timers and reset software/hardware JM state even when !MaliProbed || !pmu_allowed. */
+        MagiJmResetAfterTimeout(adapter);
     }
     return STATUS_SUCCESS;
 }
@@ -867,11 +1225,12 @@ static NTSTATUS APIENTRY MagiWddmQueryEngineStatus(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_QUERYENGINESTATUS * pArgs)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (!pArgs) {
+    PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
+    if (!adapter || !pArgs || pArgs->NodeOrdinal >= MAGI_NUM_GPU_NODES) {
         return STATUS_INVALID_PARAMETER;
     }
-    pArgs->EngineStatus.Responsive = 1u;
+    pArgs->EngineStatus.Value      = 0u;
+    pArgs->EngineStatus.Responsive = (adapter->GpuResetInProgress || MagiIsAdmittedHwUnpowered(adapter)) ? 0u : 1u;
     return STATUS_SUCCESS;
 }
 
@@ -880,13 +1239,14 @@ static NTSTATUS APIENTRY MagiWddmResetEngine(
     _Inout_ DXGKARG_RESETENGINE * pArgs)
 {
     PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
-    ULONG             node;
-    if (!adapter || !pArgs) {
+    ULONG             abortedFence = 0u;
+    NTSTATUS          st;
+    if (!adapter || !pArgs || pArgs->NodeOrdinal >= MAGI_NUM_GPU_NODES) {
         return STATUS_INVALID_PARAMETER;
     }
-    node = (pArgs->NodeOrdinal < MAGI_NUM_GPU_NODES) ? pArgs->NodeOrdinal : 0u;
-    pArgs->LastAbortedFenceId = MagiJmStopSlot(adapter, node, TRUE);
-    return STATUS_SUCCESS;
+    st = MagiJmStopSlot(adapter, pArgs->NodeOrdinal, TRUE, &abortedFence);
+    pArgs->LastAbortedFenceId = (UINT)abortedFence;
+    return st;
 }
 
 static VOID APIENTRY MagiWddmSetStablePowerState(
@@ -903,6 +1263,7 @@ static NTSTATUS APIENTRY MagiWddmCalibrateGpuClock(
     _In_ UINT32 EngineOrdinal,
     _Out_ DXGKARG_CALIBRATEGPUCLOCK * pClockCalibration)
 {
+    LARGE_INTEGER freq;
     LARGE_INTEGER qpc;
     UNREFERENCED_PARAMETER(hAdapter);
     UNREFERENCED_PARAMETER(NodeOrdinal);
@@ -910,7 +1271,10 @@ static NTSTATUS APIENTRY MagiWddmCalibrateGpuClock(
     if (!pClockCalibration) {
         return STATUS_INVALID_PARAMETER;
     }
-    qpc = KeQueryPerformanceCounter(NULL);
+    RtlZeroMemory(pClockCalibration, sizeof(*pClockCalibration));
+    freq.QuadPart = 0;
+    qpc           = KeQueryPerformanceCounter(&freq);
+    pClockCalibration->GpuFrequency    = (ULONGLONG)freq.QuadPart;
     pClockCalibration->GpuClockCounter = (ULONGLONG)qpc.QuadPart;
     pClockCalibration->CpuClockCounter = (ULONGLONG)qpc.QuadPart;
     return STATUS_SUCCESS;
@@ -1018,10 +1382,10 @@ static NTSTATUS APIENTRY MagiWddmQueryCurrentFence(
     _Inout_ DXGKARG_QUERYCURRENTFENCE * pCurrentFence)
 {
     PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
-    if (!adapter || !pCurrentFence) {
+    if (!adapter || !pCurrentFence || pCurrentFence->NodeOrdinal >= MAGI_NUM_GPU_NODES) {
         return STATUS_INVALID_PARAMETER;
     }
-    pCurrentFence->CurrentFence = adapter->JmSlots[0].LastCompletedFence;
+    pCurrentFence->CurrentFence = MagiJmReadCompletedWddmFence(adapter, pCurrentFence->NodeOrdinal);
     return STATUS_SUCCESS;
 }
 
@@ -1066,15 +1430,45 @@ static NTSTATUS APIENTRY MagiWddmCancelCommand(
     _In_ CONST HANDLE hAdapter,
     _In_ CONST DXGKARG_CANCELCOMMAND * pCancelCommand)
 {
-    PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
-    if (!adapter || !pCancelCommand) {
+    UINT startOff;
+    UINT endOff;
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (!pCancelCommand) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (pCancelCommand->hContext) {
-        PMAGI_CONTEXT_CTX ctx = (PMAGI_CONTEXT_CTX)pCancelCommand->hContext;
-        if (ctx->NodeOrdinal < MAGI_NUM_GPU_NODES) {
-            MagiJmStopSlot(adapter, ctx->NodeOrdinal, FALSE);
+    /* Per WDK DxgkDdiCancelCommand: patch cancelled DMA range with valid Bifrost v7 NULL jobs without aborting other contexts. */
+    startOff = pCancelCommand->DmaBufferSubmissionStartOffset;
+    endOff   = pCancelCommand->DmaBufferSubmissionEndOffset;
+    if (startOff > endOff || endOff > pCancelCommand->DmaBufferSize) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (endOff > startOff) {
+        UCHAR * buf;
+        UINT    span = endOff - startOff;
+        UINT    off;
+        UINT    jobIdx = 1u;
+        if (!pCancelCommand->pDmaBuffer) {
+            return STATUS_INVALID_PARAMETER;
         }
+        /* M4: Never clobber partial/unaligned job descriptors; Bifrost v7 headers are 64-byte aligned. */
+        if (span < 64u || (startOff & 0x3Fu) != 0u) {
+            return STATUS_SUCCESS;
+        }
+        buf = (UCHAR *)pCancelCommand->pDmaBuffer;
+        RtlZeroMemory(buf + startOff, (SIZE_T)span);
+        for (off = startOff; (endOff - off) >= 64u; off += 64u) {
+            mali_v7_pack_job_header(
+                (uint32_t *)(buf + off),
+                (uint8_t)MALI_V7_JOB_TYPE_NULL,
+                (uint16_t)jobIdx,
+                0u,
+                0u,
+                false,
+                false,
+                0ULL);
+            jobIdx = (jobIdx >= 0xFFFFu) ? 1u : (jobIdx + 1u);
+        }
+        MagiArm64CleanDcacheRange(buf + startOff, (SIZE_T)span);
     }
     return STATUS_SUCCESS;
 }

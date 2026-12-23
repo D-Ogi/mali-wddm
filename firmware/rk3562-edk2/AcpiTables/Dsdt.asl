@@ -56,10 +56,11 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         }
 
         /* Synopsys DWC3 USB DRD controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181).
-         * Keep board-specific _HID until DWC3 UFX PHY/clock handoff is validated after storage/GPU bring-up. */
+         * Expose ACPI\INT3445 _CID so Windows inbox ufxsynopsys.sys + genericusbfn.sys bind in Device mode. */
         Device (USB0)
         {
             Name (_HID, "RKCP0D10")
+            Name (_CID, "INT3445")
             Name (_UID, 0)
             Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
@@ -108,6 +109,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         {
             Name (_HID, "RKCP662B")
             Name (_UID, 0)
+            Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x00) }
             Name (_CRS, ResourceTemplate ()
             {
@@ -121,6 +123,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         {
             Name (_HID, "RKCP3673")
             Name (_UID, 0)
+            Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
@@ -134,6 +137,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         {
             Name (_HID, "RKCP0501")
             Name (_UID, 0)
+            Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
@@ -147,6 +151,7 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         {
             Name (_HID, "RKCP0200")
             Name (_UID, 0)
+            Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
             Name (_CRS, ResourceTemplate ()
             {
