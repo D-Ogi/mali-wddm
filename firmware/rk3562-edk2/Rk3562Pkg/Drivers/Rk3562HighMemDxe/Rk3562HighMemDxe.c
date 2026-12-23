@@ -7,6 +7,7 @@
 
 #include <Uefi.h>
 #include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DxeServicesTableLib.h>
 #include <Library/HobLib.h>
@@ -20,7 +21,73 @@
 #include <Rk3562Platform.h>
 
 STATIC
-VOID
+BOOLEAN
+IsRangeAlreadyReserved (
+  IN UINT64  Base,
+  IN UINT64  Size
+  )
+{
+  EFI_STATUS             Status;
+  UINTN                  MapSize;
+  UINTN                  MapKey;
+  UINTN                  DescSize;
+  UINT32                 DescVer;
+  EFI_MEMORY_DESCRIPTOR  *Map;
+  UINT8                  *Ptr;
+  UINT8                  *End;
+  UINT64                 NeedEnd;
+  UINT64                 Cursor;
+  BOOLEAN                Progress;
+  BOOLEAN                Covered;
+
+  if (Size == 0) {
+    return TRUE;
+  }
+
+  NeedEnd = Base + Size;
+  MapSize = 0;
+  Status  = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    return FALSE;
+  }
+
+  MapSize += 4 * DescSize;
+  Map      = NULL;
+  Status   = gBS->AllocatePool (EfiBootServicesData, MapSize, (VOID **)&Map);
+  if (EFI_ERROR (Status) || (Map == NULL)) {
+    return FALSE;
+  }
+
+  Covered = FALSE;
+  Status  = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer);
+  if (!EFI_ERROR (Status) && (DescSize >= sizeof (EFI_MEMORY_DESCRIPTOR))) {
+    Cursor = Base;
+    do {
+      Progress = FALSE;
+      Ptr      = (UINT8 *)Map;
+      End      = Ptr + MapSize;
+      while (Ptr < End) {
+        EFI_MEMORY_DESCRIPTOR  *D   = (EFI_MEMORY_DESCRIPTOR *)Ptr;
+        UINT64                 DEnd = D->PhysicalStart + EFI_PAGES_TO_SIZE ((UINTN)D->NumberOfPages);
+        if ((D->Type == EfiReservedMemoryType) && (D->PhysicalStart <= Cursor) && (DEnd > Cursor)) {
+          Cursor   = DEnd;
+          Progress = TRUE;
+          if (Cursor >= NeedEnd) {
+            Covered = TRUE;
+            break;
+          }
+        }
+        Ptr += DescSize;
+      }
+    } while (Progress && !Covered);
+  }
+
+  gBS->FreePool (Map);
+  return Covered;
+}
+
+STATIC
+EFI_STATUS
 AddRamRange (
   IN EFI_CPU_ARCH_PROTOCOL  *Cpu,
   IN UINT64                 Base,
@@ -33,25 +100,137 @@ AddRamRange (
   EFI_PHYSICAL_ADDRESS             Addr;
   UINT64                           Attr;
 
+  UINT64                           Cur;
+  UINT64                           End;
+
   if (Size == 0) {
-    return;
+    return EFI_SUCCESS;
   }
 
   Attr = ReservePages ? EFI_MEMORY_WC : EFI_MEMORY_WB;
-
-  Status = gDS->GetMemorySpaceDescriptor (Base, &Desc);
-  if (!EFI_ERROR (Status) && (Desc.GcdMemoryType == EfiGcdMemoryTypeNonExistent)) {
-    Status = gDS->AddMemorySpace (EfiGcdMemoryTypeSystemMemory, Base, Size, EFI_MEMORY_WB | EFI_MEMORY_WC);
-    if (!EFI_ERROR (Status)) {
-      gDS->SetMemorySpaceAttributes (Base, Size, Attr);
-      Cpu->SetMemoryAttributes (Cpu, Base, Size, Attr);
-    }
-  }
+  Cur  = Base;
+  End  = Base + Size;
 
   if (ReservePages) {
-    Addr = Base;
-    gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (Size), &Addr);
+    /* First pass: add any NonExistent chunks and IMMEDIATELY reserve every page
+     * as EfiReservedMemoryType BEFORE SetMemorySpaceAttributes(), so ArmMmuBaseLib
+     * block-descriptor splits can never allocate an L3 table inside the live framebuffer. */
+    while (Cur < End) {
+      UINT64  DescEnd;
+      UINT64  ChunkEnd;
+      UINT64  ChunkSize;
+
+      Status = gDS->GetMemorySpaceDescriptor (Cur, &Desc);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      DescEnd   = Desc.BaseAddress + Desc.Length;
+      ChunkEnd  = (DescEnd < End) ? DescEnd : End;
+      if (ChunkEnd <= Cur) {
+        return EFI_DEVICE_ERROR;
+      }
+      ChunkSize = ChunkEnd - Cur;
+
+      if (Desc.GcdMemoryType == EfiGcdMemoryTypeNonExistent) {
+        Status = gDS->AddMemorySpace (
+                        EfiGcdMemoryTypeSystemMemory,
+                        Cur,
+                        ChunkSize,
+                        EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_WB |
+                        EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_XP | EFI_MEMORY_RO
+                        );
+        if (EFI_ERROR (Status)) {
+          return Status;
+        }
+      }
+
+      if (Desc.GcdMemoryType != EfiGcdMemoryTypeReserved) {
+        Addr   = Cur;
+        Status = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType, EFI_SIZE_TO_PAGES (ChunkSize), &Addr);
+        if ((Status == EFI_NOT_FOUND) && IsRangeAlreadyReserved (Cur, ChunkSize)) {
+          Status = EFI_SUCCESS;
+        }
+        if (EFI_ERROR (Status)) {
+          return Status;
+        }
+      }
+
+      Cur = ChunkEnd;
+    }
+
+    /* Second pass: apply WC attributes now that all pages are reserved out of EfiConventionalMemory. */
+    Cur = Base;
+    while (Cur < End) {
+      UINT64  DescEnd;
+      UINT64  ChunkEnd;
+      UINT64  ChunkSize;
+
+      Status = gDS->GetMemorySpaceDescriptor (Cur, &Desc);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      DescEnd   = Desc.BaseAddress + Desc.Length;
+      ChunkEnd  = (DescEnd < End) ? DescEnd : End;
+      if (ChunkEnd <= Cur) {
+        return EFI_DEVICE_ERROR;
+      }
+      ChunkSize = ChunkEnd - Cur;
+
+      Status = gDS->SetMemorySpaceAttributes (Cur, ChunkSize, Attr);
+      if (!EFI_ERROR (Status)) {
+        Status = Cpu->SetMemoryAttributes (Cpu, Cur, ChunkSize, Attr);
+      }
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+
+      Cur = ChunkEnd;
+    }
+    return EFI_SUCCESS;
   }
+
+  while (Cur < End) {
+    UINT64  DescEnd;
+    UINT64  ChunkEnd;
+    UINT64  ChunkSize;
+
+    Status = gDS->GetMemorySpaceDescriptor (Cur, &Desc);
+    if (EFI_ERROR (Status)) {
+      return Status;
+    }
+
+    DescEnd   = Desc.BaseAddress + Desc.Length;
+    ChunkEnd  = (DescEnd < End) ? DescEnd : End;
+    if (ChunkEnd <= Cur) {
+      return EFI_DEVICE_ERROR;
+    }
+    ChunkSize = ChunkEnd - Cur;
+
+    if (Desc.GcdMemoryType == EfiGcdMemoryTypeNonExistent) {
+      Status = gDS->AddMemorySpace (
+                      EfiGcdMemoryTypeSystemMemory,
+                      Cur,
+                      ChunkSize,
+                      EFI_MEMORY_UC | EFI_MEMORY_WC | EFI_MEMORY_WT | EFI_MEMORY_WB |
+                      EFI_MEMORY_RP | EFI_MEMORY_WP | EFI_MEMORY_XP | EFI_MEMORY_RO
+                      );
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      Status = gDS->SetMemorySpaceAttributes (Cur, ChunkSize, Attr);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      Status = Cpu->SetMemoryAttributes (Cpu, Cur, ChunkSize, Attr);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
+
+    Cur = ChunkEnd;
+  }
+
+  return EFI_SUCCESS;
 }
 
 EFI_STATUS
@@ -91,14 +270,28 @@ Rk3562HighMemInitialize (
   }
 
   if ((Fdt != NULL) && (fdt_check_header (Fdt) == 0)) {
-    INT32         Node = fdt_path_offset (Fdt, RK3562_FDT_DRM_LOGO_PATH);
-    INT32         Len  = 0;
-    CONST UINT64  *Reg;
+    INT32       Node   = fdt_path_offset (Fdt, RK3562_FDT_DRM_LOGO_PATH);
+    INT32       Parent = (Node >= 0) ? fdt_parent_offset (Fdt, Node) : -1;
+    INT32       AddrC  = (Parent >= 0) ? fdt_address_cells (Fdt, Parent) : 2;
+    INT32       SizeC  = (Parent >= 0) ? fdt_size_cells (Fdt, Parent) : 2;
+    INT32       Len    = 0;
+    CONST VOID  *Reg;
     if (Node >= 0) {
-      Reg = (CONST UINT64 *)fdt_getprop (Fdt, Node, "reg", &Len);
-      if ((Reg != NULL) && (Len >= (INT32)(2 * sizeof (UINT64)))) {
-        UINT64  B = SwapBytes64 (Reg[0]);
-        UINT64  S = SwapBytes64 (Reg[1]);
+      Reg = fdt_getprop (Fdt, Node, "reg", &Len);
+      if (Reg != NULL) {
+        UINT64  B = 0;
+        UINT64  S = 0;
+        if ((AddrC == 2) && (SizeC == 2) && (Len >= (INT32)(2 * sizeof (UINT64)))) {
+          UINT64  Raw64[2];
+          CopyMem (Raw64, Reg, sizeof (Raw64));
+          B = SwapBytes64 (Raw64[0]);
+          S = SwapBytes64 (Raw64[1]);
+        } else if ((AddrC == 1) && (SizeC == 1) && (Len >= (INT32)(2 * sizeof (UINT32)))) {
+          UINT32  Raw32[2];
+          CopyMem (Raw32, Reg, sizeof (Raw32));
+          B = (UINT64)SwapBytes32 (Raw32[0]);
+          S = (UINT64)SwapBytes32 (Raw32[1]);
+        }
         if ((B != 0) && (S != 0)) {
           LogoBase = B;
           LogoSize = S;
@@ -107,21 +300,59 @@ Rk3562HighMemInitialize (
     }
   }
 
-  /* Page-align the drm-logo reservation window. */
-  LogoBase = LogoBase & ~(UINT64)EFI_PAGE_MASK;
-  LogoSize = EFI_PAGES_TO_SIZE (EFI_SIZE_TO_PAGES (LogoSize));
-  LogoEnd  = LogoBase + LogoSize;
+  /* Page-align the drm-logo reservation window without truncating its end. */
+  {
+    UINT64  OrigBase = LogoBase;
+    LogoBase = OrigBase & ~(UINT64)EFI_PAGE_MASK;
+    LogoSize = EFI_PAGES_TO_SIZE (EFI_SIZE_TO_PAGES (LogoSize + (OrigBase - LogoBase)));
+    LogoEnd  = LogoBase + LogoSize;
+  }
 
   Mem1Base = 0x08E00000ULL;
   Mem1End  = 0xFC000000ULL;
 
-  if ((LogoBase >= Mem1Base) && (LogoEnd <= Mem1End)) {
-    /* Split MEM1 cleanly around the live framebuffer and reserve drm-logo immediately. */
-    AddRamRange (Cpu, Mem1Base, LogoBase - Mem1Base, FALSE);
-    AddRamRange (Cpu, LogoBase, LogoSize, TRUE);
-    AddRamRange (Cpu, LogoEnd, Mem1End - LogoEnd, FALSE);
-  } else {
-    AddRamRange (Cpu, Mem1Base, Mem1End - Mem1Base, FALSE);
+  /* Carve out any portion of drm-logo overlapping MEM1 (full or partial overlap),
+   * and reserve any portion located outside MEM1 (e.g. inside MEM0). */
+  {
+    UINT64  CarveStart = (LogoBase > Mem1Base) ? LogoBase : Mem1Base;
+    UINT64  CarveEnd   = (LogoEnd < Mem1End) ? LogoEnd : Mem1End;
+    if (CarveStart < CarveEnd) {
+      /* Publish both non-framebuffer MEM1 halves first so DXE Core always has
+       * non-framebuffer EfiConventionalMemory available for any MMU page-table split. */
+      Status = AddRamRange (Cpu, Mem1Base, CarveStart - Mem1Base, FALSE);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      Status = AddRamRange (Cpu, CarveEnd, Mem1End - CarveEnd, FALSE);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      Status = AddRamRange (Cpu, CarveStart, CarveEnd - CarveStart, TRUE);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      if (LogoBase < CarveStart) {
+        Status = AddRamRange (Cpu, LogoBase, CarveStart - LogoBase, TRUE);
+        if (EFI_ERROR (Status)) {
+          return Status;
+        }
+      }
+      if (LogoEnd > CarveEnd) {
+        Status = AddRamRange (Cpu, CarveEnd, LogoEnd - CarveEnd, TRUE);
+        if (EFI_ERROR (Status)) {
+          return Status;
+        }
+      }
+    } else {
+      Status = AddRamRange (Cpu, Mem1Base, Mem1End - Mem1Base, FALSE);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+      Status = AddRamRange (Cpu, LogoBase, LogoSize, TRUE);
+      if (EFI_ERROR (Status)) {
+        return Status;
+      }
+    }
   }
 
   /* Signal PlatformHasAcpi so AcpiTableDxe and Rk3562AcpiDxe dispatch unconditionally. */

@@ -76,7 +76,8 @@ Rk3562GopQueryMode (
 {
   EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Copy;
 
-  if ((This == NULL) || (SizeOfInfo == NULL) || (Info == NULL) || (ModeNumber >= This->Mode->MaxMode)) {
+  if ((This == NULL) || (This->Mode == NULL) || (This->Mode->Info == NULL) ||
+      (SizeOfInfo == NULL) || (Info == NULL) || (ModeNumber >= This->Mode->MaxMode)) {
     return EFI_INVALID_PARAMETER;
   }
 
@@ -98,8 +99,22 @@ Rk3562GopSetMode (
   IN UINT32                        ModeNumber
   )
 {
-  if ((This == NULL) || (ModeNumber >= This->Mode->MaxMode)) {
+  UINTN  ClearBytes;
+
+  if ((This == NULL) || (This->Mode == NULL) || (This->Mode->Info == NULL)) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (ModeNumber >= This->Mode->MaxMode) {
     return EFI_UNSUPPORTED;
+  }
+  if (This->Mode->FrameBufferBase != 0) {
+    ClearBytes = (UINTN)This->Mode->Info->PixelsPerScanLine *
+                 (UINTN)This->Mode->Info->VerticalResolution *
+                 sizeof (UINT32);
+    if (ClearBytes <= This->Mode->FrameBufferSize) {
+      SetMem32 ((VOID *)(UINTN)This->Mode->FrameBufferBase, ClearBytes, 0x00000000U);
+      WriteBackDataCacheRange ((VOID *)(UINTN)This->Mode->FrameBufferBase, ClearBytes);
+    }
   }
   return EFI_SUCCESS;
 }
@@ -146,7 +161,8 @@ Rk3562GopBlt (
   UINTN   Col;
   UINT32  FillPixel;
 
-  if (This == NULL) {
+  if ((This == NULL) || (This->Mode == NULL) || (This->Mode->Info == NULL) ||
+      (BltOperation >= EfiGraphicsOutputBltOperationMax)) {
     return EFI_INVALID_PARAMETER;
   }
   if ((Width == 0) || (Height == 0)) {
@@ -161,17 +177,12 @@ Rk3562GopBlt (
     return EFI_DEVICE_ERROR;
   }
 
-  SrcStride = (Delta != 0) ? (Delta / sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)) : Width;
-
   switch (BltOperation) {
     case EfiBltVideoFill:
-      if ((BltBuffer == NULL) || (DestinationX + Width > ScreenW) || (DestinationY + Height > ScreenH)) {
+      if ((BltBuffer == NULL) ||
+          (DestinationX > ScreenW) || (Width > ScreenW - DestinationX) ||
+          (DestinationY > ScreenH) || (Height > ScreenH - DestinationY)) {
         return EFI_INVALID_PARAMETER;
-      }
-      /* Preserve lower-half bring-up diagnostic strip (y >= 696) when active. */
-      if ((*(volatile UINT32 *)(UINTN)(This->Mode->FrameBufferBase + 0x007C0000ULL) == 0x4D414749u) &&
-          (DestinationY < 696U) && (DestinationY + Height > 696U)) {
-        Height = 696U - DestinationY;
       }
       CopyMem (&FillPixel, BltBuffer, sizeof (FillPixel));
       for (Row = 0; Row < Height; Row++) {
@@ -184,35 +195,67 @@ Rk3562GopBlt (
       return EFI_SUCCESS;
 
     case EfiBltBufferToVideo:
-      if ((BltBuffer == NULL) || (DestinationX + Width > ScreenW) || (DestinationY + Height > ScreenH)) {
-        return EFI_INVALID_PARAMETER;
+      {
+        UINTN  BufX;
+        UINTN  BufY;
+
+        if ((Delta != 0) && ((Delta % sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)) != 0)) {
+          return EFI_INVALID_PARAMETER;
+        }
+        /* UEFI 2.7 §12.9.2.3: Delta == 0 means the entire Width * Height BltBuffer starting at (0,0). */
+        SrcStride = (Delta != 0) ? (Delta / sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)) : Width;
+        BufX      = (Delta != 0) ? SourceX : 0;
+        BufY      = (Delta != 0) ? SourceY : 0;
+        if ((BltBuffer == NULL) ||
+            (BufX > SrcStride) || (Width > SrcStride - BufX) ||
+            (DestinationX > ScreenW) || (Width > ScreenW - DestinationX) ||
+            (DestinationY > ScreenH) || (Height > ScreenH - DestinationY)) {
+          return EFI_INVALID_PARAMETER;
+        }
+        for (Row = 0; Row < Height; Row++) {
+          CopyMem (
+            Fb + (DestinationY + Row) * Pitch + DestinationX,
+            BltBuffer + (BufY + Row) * SrcStride + BufX,
+            Width * sizeof (UINT32)
+            );
+        }
+        CleanFbRows (Fb, Pitch, DestinationY, Height);
+        return EFI_SUCCESS;
       }
-      for (Row = 0; Row < Height; Row++) {
-        CopyMem (
-          Fb + (DestinationY + Row) * Pitch + DestinationX,
-          BltBuffer + (SourceY + Row) * SrcStride + SourceX,
-          Width * sizeof (UINT32)
-          );
-      }
-      CleanFbRows (Fb, Pitch, DestinationY, Height);
-      return EFI_SUCCESS;
 
     case EfiBltVideoToBltBuffer:
-      if ((BltBuffer == NULL) || (SourceX + Width > ScreenW) || (SourceY + Height > ScreenH)) {
-        return EFI_INVALID_PARAMETER;
+      {
+        UINTN  BufX;
+        UINTN  BufY;
+
+        if ((Delta != 0) && ((Delta % sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)) != 0)) {
+          return EFI_INVALID_PARAMETER;
+        }
+        /* UEFI 2.7 §12.9.2.3: Delta == 0 means the entire Width * Height BltBuffer starting at (0,0). */
+        SrcStride = (Delta != 0) ? (Delta / sizeof (EFI_GRAPHICS_OUTPUT_BLT_PIXEL)) : Width;
+        BufX      = (Delta != 0) ? DestinationX : 0;
+        BufY      = (Delta != 0) ? DestinationY : 0;
+        if ((BltBuffer == NULL) ||
+            (BufX > SrcStride) || (Width > SrcStride - BufX) ||
+            (SourceX > ScreenW) || (Width > ScreenW - SourceX) ||
+            (SourceY > ScreenH) || (Height > ScreenH - SourceY)) {
+          return EFI_INVALID_PARAMETER;
+        }
+        for (Row = 0; Row < Height; Row++) {
+          CopyMem (
+            BltBuffer + (BufY + Row) * SrcStride + BufX,
+            Fb + (SourceY + Row) * Pitch + SourceX,
+            Width * sizeof (UINT32)
+            );
+        }
+        return EFI_SUCCESS;
       }
-      for (Row = 0; Row < Height; Row++) {
-        CopyMem (
-          BltBuffer + (DestinationY + Row) * SrcStride + DestinationX,
-          Fb + (SourceY + Row) * Pitch + SourceX,
-          Width * sizeof (UINT32)
-          );
-      }
-      return EFI_SUCCESS;
 
     case EfiBltVideoToVideo:
-      if ((SourceX + Width > ScreenW) || (SourceY + Height > ScreenH) ||
-          (DestinationX + Width > ScreenW) || (DestinationY + Height > ScreenH)) {
+      if ((SourceX > ScreenW) || (Width > ScreenW - SourceX) ||
+          (SourceY > ScreenH) || (Height > ScreenH - SourceY) ||
+          (DestinationX > ScreenW) || (Width > ScreenW - DestinationX) ||
+          (DestinationY > ScreenH) || (Height > ScreenH - DestinationY)) {
         return EFI_INVALID_PARAMETER;
       }
       if (DestinationY > SourceY) {
@@ -250,9 +293,14 @@ LocateDrmLogoFromFdt (
   EFI_STATUS    Status;
   VOID          *Fdt;
   VOID          *Hob;
-  INT32         Node;
-  CONST UINT64  *Reg;
-  INT32         Len;
+  INT32       Node;
+  INT32       Parent;
+  INT32       AddrCells;
+  INT32       SizeCells;
+  CONST VOID  *Reg;
+  INT32       Len;
+  UINT64      Raw64[2];
+  UINT32      Raw32[2];
 
   Fdt = NULL;
   Status = EfiGetSystemConfigurationTable (&gFdtTableGuid, &Fdt);
@@ -272,14 +320,89 @@ LocateDrmLogoFromFdt (
     return FALSE;
   }
 
-  Reg = (CONST UINT64 *)fdt_getprop (Fdt, Node, "reg", &Len);
-  if ((Reg == NULL) || (Len < (INT32)(2 * sizeof (UINT64)))) {
+  Parent    = fdt_parent_offset (Fdt, Node);
+  AddrCells = (Parent >= 0) ? fdt_address_cells (Fdt, Parent) : 2;
+  SizeCells = (Parent >= 0) ? fdt_size_cells (Fdt, Parent) : 2;
+
+  Reg = fdt_getprop (Fdt, Node, "reg", &Len);
+  if (Reg == NULL) {
     return FALSE;
   }
 
-  *OutBase = (EFI_PHYSICAL_ADDRESS)SwapBytes64 (Reg[0]);
-  *OutSize = (UINTN)SwapBytes64 (Reg[1]);
+  if ((AddrCells == 2) && (SizeCells == 2) && (Len >= (INT32)sizeof (Raw64))) {
+    CopyMem (Raw64, Reg, sizeof (Raw64));
+    *OutBase = (EFI_PHYSICAL_ADDRESS)SwapBytes64 (Raw64[0]);
+    *OutSize = (UINTN)SwapBytes64 (Raw64[1]);
+  } else if ((AddrCells == 1) && (SizeCells == 1) && (Len >= (INT32)sizeof (Raw32))) {
+    CopyMem (Raw32, Reg, sizeof (Raw32));
+    *OutBase = (EFI_PHYSICAL_ADDRESS)SwapBytes32 (Raw32[0]);
+    *OutSize = (UINTN)SwapBytes32 (Raw32[1]);
+  } else {
+    return FALSE;
+  }
   return (*OutBase != 0) && (*OutSize != 0);
+}
+
+STATIC
+BOOLEAN
+IsRangeAlreadyReserved (
+  IN EFI_PHYSICAL_ADDRESS  Base,
+  IN UINTN                 Pages
+  )
+{
+  EFI_STATUS             Status;
+  UINTN                  MapSize;
+  UINTN                  MapKey;
+  UINTN                  DescSize;
+  UINT32                 DescVer;
+  EFI_MEMORY_DESCRIPTOR  *Map;
+  UINT8                  *Ptr;
+  UINT8                  *End;
+  UINT64                 NeedEnd;
+  BOOLEAN                Covered;
+
+  NeedEnd = Base + EFI_PAGES_TO_SIZE (Pages);
+  MapSize = 0;
+  Status  = gBS->GetMemoryMap (&MapSize, NULL, &MapKey, &DescSize, &DescVer);
+  if (Status != EFI_BUFFER_TOO_SMALL) {
+    return FALSE;
+  }
+
+  MapSize += 4 * DescSize;
+  Map      = AllocatePool (MapSize);
+  if (Map == NULL) {
+    return FALSE;
+  }
+
+  Covered = FALSE;
+  Status  = gBS->GetMemoryMap (&MapSize, Map, &MapKey, &DescSize, &DescVer);
+  if (!EFI_ERROR (Status) && (DescSize >= sizeof (EFI_MEMORY_DESCRIPTOR))) {
+    UINT64   Cursor = Base;
+    BOOLEAN  Progress;
+
+    /* Merge contiguous/adjacent EfiReservedMemoryType descriptors covering [Base, NeedEnd). */
+    do {
+      Progress = FALSE;
+      Ptr      = (UINT8 *)Map;
+      End      = Ptr + MapSize;
+      while (Ptr < End) {
+        EFI_MEMORY_DESCRIPTOR  *D   = (EFI_MEMORY_DESCRIPTOR *)Ptr;
+        UINT64                 DEnd = D->PhysicalStart + EFI_PAGES_TO_SIZE ((UINTN)D->NumberOfPages);
+        if ((D->Type == EfiReservedMemoryType) && (D->PhysicalStart <= Cursor) && (DEnd > Cursor)) {
+          Cursor   = DEnd;
+          Progress = TRUE;
+          if (Cursor >= NeedEnd) {
+            Covered = TRUE;
+            break;
+          }
+        }
+        Ptr += DescSize;
+      }
+    } while (Progress && !Covered);
+  }
+
+  FreePool (Map);
+  return Covered;
 }
 
 EFI_STATUS
@@ -316,14 +439,23 @@ FdtDrmLogoGopInitialize (
     return EFI_NOT_FOUND;
   }
 
-  /* Protect the live U-Boot scanout framebuffer from UEFI/OS DRAM allocations. */
+  /* Ensure the live U-Boot scanout framebuffer is reserved as EfiReservedMemoryType. */
   ReserveAddr = FbBase & ~(EFI_PHYSICAL_ADDRESS)EFI_PAGE_MASK;
-  gBS->AllocatePages (
-         AllocateAddress,
-         EfiReservedMemoryType,
-         EFI_SIZE_TO_PAGES (FbSize + (UINTN)(FbBase - ReserveAddr)),
-         &ReserveAddr
-         );
+  {
+    UINTN       ReservePages = EFI_SIZE_TO_PAGES (FbSize + (UINTN)(FbBase - ReserveAddr));
+    EFI_STATUS  AllocSt      = gBS->AllocatePages (
+                                      AllocateAddress,
+                                      EfiReservedMemoryType,
+                                      ReservePages,
+                                      &ReserveAddr
+                                      );
+    if (EFI_ERROR (AllocSt)) {
+      if ((AllocSt != EFI_NOT_FOUND) || !IsRangeAlreadyReserved (ReserveAddr, ReservePages)) {
+        DEBUG ((DEBUG_WARN, "FdtDrmLogoGopDxe: framebuffer 0x%lx (%u pages) not reserved (%r)\n", ReserveAddr, (UINT32)ReservePages, AllocSt));
+        return EFI_ACCESS_DENIED;
+      }
+    }
+  }
 
   ZeroMem (&mGopPrivate, sizeof (mGopPrivate));
   mGopPrivate.FbBase                      = FbBase;

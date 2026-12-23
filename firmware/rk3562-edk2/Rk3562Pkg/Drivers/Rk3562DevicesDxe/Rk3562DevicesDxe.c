@@ -3,15 +3,17 @@
  * Registers RK3562 non-discoverable MMIO storage controllers and installs
  * EDKII_SD_MMC_OVERRIDE for Rockchip Synopsys DW-MSHC SDHCI (0xFF870000) so
  * upstream SdMmcPciHcDxe + EmmcDxe + PartitionDxe + Fat.inf enumerate internal
- * eMMC partitions (and boot \EFI\BOOT\BOOTAA64.EFI).
+ * eMMC partitions (and boot \EFI\BOOT\BOOTAA64.EFI at TPL_APPLICATION via BDS).
  *
- * Strictly read-only enumeration; never writes to OTP or PMIC.
+ * Also runs live hardware probes, presents the graphical dual-boot picker
+ * (writing U-Boot AvbABData to misc + 0x800 on Android switch), and relays
+ * WinPE telemetry logs into console-ramoops-0. Never writes to OTP or PMIC.
  */
 
 #include <Uefi.h>
 #include <Library/BaseMemoryLib.h>
+#include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
-#include <Library/DevicePathLib.h>
 #include <Library/IoLib.h>
 #include <Library/NonDiscoverableDeviceRegistrationLib.h>
 #include <Library/MemoryAllocationLib.h>
@@ -20,6 +22,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/GraphicsOutput.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Protocol/SdMmcOverride.h>
 #include <Guid/EventGroup.h>
@@ -81,15 +84,26 @@
 STATIC UINT64      mEmmcBase          = 0;
 STATIC UINT32      mVendorBase        = 0x500U;
 STATIC EFI_HANDLE  mEmmcHandle        = NULL;
-STATIC EFI_HANDLE  mDriverImageHandle = NULL;
 STATIC BOOLEAN     mAutoBootAttempted = FALSE;
 
-/* Live silicon hardware constants from rk-kernel.dtb (NEVER touches OTP 0xFF930000 or PMIC). */
+/* Live silicon hardware constants from rk-kernel.dtb and tools/regcalc/mali_bifrost_regs.json.
+ * NEVER touches OTP 0xFF930000 or RK817 PMIC. */
 #define RK3562_PMU_GPU_BASE           0xFF258000ULL
+#define RK3562_PMU_BIU_IDLE_REQ       0x110U
+#define RK3562_PMU_BIU_IDLE_ACK       0x120U
+#define RK3562_PMU_BIU_IDLE_ST        0x128U
 #define RK3562_PMU_GPU_PWR_CON        0x210U
 #define RK3562_PMU_GPU_PWR_ST         0x230U
 #define RK3562_SARADC_BASE            0xFF730000ULL
-#define RK3562_SDIO_WIFI_BASE         0xFF890000ULL
+#define RK3562_CRU_CLK_SARADC_REG     0xFF1301B8ULL /* PERI_CRU_CLKSEL_CON(46): 24 MHz / (23+1) = 1 MHz */
+#define RK3562_CRU_SRST_SARADC_REG    0xFF130440ULL /* PERI_CRU_SOFTRST_CON(16): reset ID 0xC0104 bit 4 */
+
+/* Canonical Arm Mali-G52 Bifrost GPU control registers (matching mali_bifrost_regs.json). */
+#define MALI_REG_GPU_ID               0x000U
+#define MALI_REG_L2_FEATURES          0x004U
+#define MALI_REG_MMU_FEATURES         0x014U
+#define MALI_REG_JS_PRESENT           0x01CU
+#define MALI_REG_SHADER_PRESENT_LO    0x100U
 
 /* Compact 5x7 uppercase glyph table for graphical dual-boot menu. */
 STATIC CONST UINT8  mMenuFont[39][5] = {
@@ -145,6 +159,7 @@ FbFillRect (
   IN UINT32  *Fb,
   IN UINT32  ScreenW,
   IN UINT32  ScreenH,
+  IN UINT32  Stride,
   IN UINT32  X,
   IN UINT32  Y,
   IN UINT32  W,
@@ -156,7 +171,7 @@ FbFillRect (
   UINT32  Col;
 
   for (Row = Y; (Row < Y + H) && (Row < ScreenH); Row++) {
-    UINT32  *Dst = Fb + Row * ScreenW;
+    UINT32  *Dst = Fb + (UINTN)Row * (UINTN)Stride;
     for (Col = X; (Col < X + W) && (Col < ScreenW); Col++) {
       Dst[Col] = Color;
     }
@@ -169,6 +184,7 @@ FbDrawText (
   IN UINT32       *Fb,
   IN UINT32       ScreenW,
   IN UINT32       ScreenH,
+  IN UINT32       Stride,
   IN UINT32       X,
   IN UINT32       Y,
   IN UINT32       Scale,
@@ -187,7 +203,7 @@ FbDrawText (
     for (Cy = 0; Cy < 7U; Cy++) {
       for (Cx = 0; Cx < 5U; Cx++) {
         if (((mMenuFont[G][Cx] >> Cy) & 1U) != 0U) {
-          FbFillRect (Fb, ScreenW, ScreenH, CurX + Cx * Scale, Y + Cy * Scale, Scale, Scale, FgColor);
+          FbFillRect (Fb, ScreenW, ScreenH, Stride, CurX + Cx * Scale, Y + Cy * Scale, Scale, Scale, FgColor);
         }
       }
     }
@@ -195,27 +211,44 @@ FbDrawText (
   }
 }
 
-/* Read RK3562 v2 SARADC channel 1 (adc-keys: Vol+ < 800, Vol- 1800..3500, None > 3600). */
+/* Read RK3562 v2 10-bit SARADC channel 1 (proven from stock u-boot.elf rockchip_saradc_v2).
+ * adc-keys on DOOGEE U10: keyup ~1023 (1.80V), Vol- ~767 (1.35V), Vol+ ~1 (1.75mV).
+ * Returns 0xFFFFU on timeout so an unclocked/busy SARADC never triggers a false Vol+ press. */
 STATIC
 UINT32
 ReadRk3562SaradcCh1 (
   VOID
   )
 {
-  UINTN   T;
-  UINT32  Val;
+  UINTN    T;
+  UINT32   Val;
+  BOOLEAN  Done;
 
-  /* Clear pending END_INT, trigger single-shot conversion on CH1 (write-masked CONV_CON @ 0x000). */
-  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x018U), 0x1U);
-  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x000U), 0x003F0031U);
+  Done = FALSE;
+  /* Configure 1 MHz clk_saradc + pulse APB soft-reset (matches u-boot.elf 0x2610a4). */
+  MmioWrite32 ((UINTN)RK3562_CRU_CLK_SARADC_REG, 0x0FFF0017U);
+  MmioWrite32 ((UINTN)RK3562_CRU_SRST_SARADC_REG, 0x00100010U);
+  MicroSecondDelay (10);
+  MmioWrite32 ((UINTN)RK3562_CRU_SRST_SARADC_REG, 0x00100000U);
+
+  /* Program SARADC v2 timing, unmask END_INT (+0x104), trigger single-shot CH1 (+0x000). */
+  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x004U), 0x20U);
+  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x00CU), 0x0CU);
+  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x104U), 0x00010001U);
+  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x000U), 0x00310031U);
+  MicroSecondDelay (100);
   for (T = 0; T < 2000U; T++) {
-    if ((MmioRead32 ((UINTN)(RK3562_SARADC_BASE + 0x014U)) & 0x1U) != 0U) {
+    if ((MmioRead32 ((UINTN)(RK3562_SARADC_BASE + 0x110U)) & 0x1U) != 0U) {
+      Done = TRUE;
       break;
     }
     MicroSecondDelay (5);
   }
-  Val = MmioRead32 ((UINTN)(RK3562_SARADC_BASE + 0x104U)) & 0x0FFFU;
-  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x018U), 0x1U);
+  if (!Done) {
+    return 0xFFFFU;
+  }
+  MmioWrite32 ((UINTN)(RK3562_SARADC_BASE + 0x110U), 0x1U); /* W1C END_INT_ST */
+  Val = MmioRead32 ((UINTN)(RK3562_SARADC_BASE + 0x124U)) & 0x03FFU; /* 10-bit DATA1 */
   return Val;
 }
 
@@ -245,7 +278,40 @@ MagiBcbCrc32 (
   return Crc ^ 0xFFFFFFFFU;
 }
 
-/* Switch AOSP misc partition BCB (offset 0x800) to slot _a (Android 13) and cold-reset. */
+/* Helper: allocate an IoAlign-compliant buffer (EFI_BLOCK_IO_MEDIA.IoAlign contract). */
+STATIC
+VOID *
+AllocAlignedIoBuffer (
+  IN  UINTN  Size,
+  IN  UINT32 IoAlign,
+  OUT VOID   **RawBase
+  )
+{
+  UINTN  Align;
+  UINTN  Addr;
+  VOID   *Buf;
+
+  Align = (IoAlign > 16U) ? (UINTN)IoAlign : 16U;
+  /* Round Align up to a power of two if needed. */
+  if ((Align & (Align - 1U)) != 0U) {
+    UINTN  P2 = 16U;
+    while ((P2 < Align) && (P2 < 4096U)) {
+      P2 <<= 1;
+    }
+    Align = P2;
+  }
+
+  Buf = AllocateZeroPool (Size + Align);
+  if (Buf == NULL) {
+    *RawBase = NULL;
+    return NULL;
+  }
+  *RawBase = Buf;
+  Addr     = ((UINTN)Buf + (Align - 1U)) & ~(Align - 1U);
+  return (VOID *)Addr;
+}
+
+/* Switch U-Boot libavb_ab AvbABData ("\0AB0", big-endian CRC32) at misc + 0x800 to slot _a (Android 13) and cold-reset. */
 STATIC
 BOOLEAN
 SwitchMiscToAndroidAndReboot (
@@ -257,94 +323,167 @@ SwitchMiscToAndroidAndReboot (
   UINTN                  Count;
   UINTN                  Idx;
   EFI_BLOCK_IO_PROTOCOL  *RawDisk;
-  UINT8                  HdrSec[512];
-  UINT8                  EntBuf[512 * 16];
-  UINT8                  MiscSec[512];
+  VOID                   *HdrRaw;
+  VOID                   *EntRaw;
+  VOID                   *MiscRaw;
+  UINT8                  *HdrSec;
+  UINT8                  *EntBuf;
+  UINT8                  *MiscSec;
+  UINT32                 HdrSz;
+  UINT32                 HdrCrcStored;
+  UINT32                 HdrCrcCalc;
   UINT64                 PartLba;
   UINT32                 NumParts;
   UINT32                 PartSz;
   UINT64                 MiscStartLba;
+  UINT64                 MiscEndLba;
   UINT32                 i;
+  UINT32                 b;
+  BOOLEAN                NonZeroGuid;
+  UINT8                  HdrCopy[92];
 
   Handles      = NULL;
   Count        = 0;
   RawDisk      = NULL;
   MiscStartLba = 0;
+  MiscEndLba   = 0;
 
   Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
   if (EFI_ERROR (Status) || (Handles == NULL)) {
     return FALSE;
   }
 
+  /* Scan ALL non-logical 512B disks (>512 MB), full 128-entry GPT (32 sectors = 16 KB),
+   * using IoAlign-aligned buffers and validating GPT Header CRC32 + TypeGUID + EndLba. */
   for (Idx = 0; Idx < Count; Idx++) {
     EFI_BLOCK_IO_PROTOCOL  *Blk = NULL;
-    if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) &&
-        (Blk != NULL) && (Blk->Media != NULL) &&
-        !Blk->Media->LogicalPartition && (Blk->Media->BlockSize == 512U) &&
-        (Blk->Media->LastBlock > 1000000ULL)) {
-      RawDisk = Blk;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiBlockIoProtocolGuid, (VOID **)&Blk)) ||
+        (Blk == NULL) || (Blk->Media == NULL) ||
+        !Blk->Media->MediaPresent || Blk->Media->ReadOnly ||
+        Blk->Media->LogicalPartition || (Blk->Media->BlockSize != 512U) ||
+        (Blk->Media->LastBlock <= 1000000ULL)) {
+      continue;
+    }
+
+    HdrRaw = NULL;
+    EntRaw = NULL;
+    HdrSec = (UINT8 *)AllocAlignedIoBuffer (512U, Blk->Media->IoAlign, &HdrRaw);
+    EntBuf = (UINT8 *)AllocAlignedIoBuffer (512U * 32U, Blk->Media->IoAlign, &EntRaw);
+    if ((HdrSec == NULL) || (EntBuf == NULL)) {
+      if (HdrRaw != NULL) { FreePool (HdrRaw); }
+      if (EntRaw != NULL) { FreePool (EntRaw); }
+      continue;
+    }
+
+    Status = Blk->ReadBlocks (Blk, Blk->Media->MediaId, 1ULL, 512U, HdrSec);
+    if (EFI_ERROR (Status) || (CompareMem (HdrSec, "EFI PART", 8) != 0)) {
+      FreePool (HdrRaw);
+      FreePool (EntRaw);
+      continue;
+    }
+
+    UINT32  PartArrayCrcStored;
+
+    CopyMem (&HdrSz, HdrSec + 12, sizeof (HdrSz));
+    CopyMem (&HdrCrcStored, HdrSec + 16, sizeof (HdrCrcStored));
+    CopyMem (&PartLba, HdrSec + 72, sizeof (PartLba));
+    CopyMem (&NumParts, HdrSec + 80, sizeof (NumParts));
+    CopyMem (&PartSz, HdrSec + 84, sizeof (PartSz));
+    CopyMem (&PartArrayCrcStored, HdrSec + 88, sizeof (PartArrayCrcStored));
+    if ((HdrSz != 92U) || (PartLba != 2ULL) || (PartSz != 128U) || (NumParts == 0U) || (NumParts > 128U)) {
+      FreePool (HdrRaw);
+      FreePool (EntRaw);
+      continue;
+    }
+
+    CopyMem (HdrCopy, HdrSec, 92U);
+    ZeroMem (HdrCopy + 16, 4U);
+    HdrCrcCalc = MagiBcbCrc32 (HdrCopy, 92U);
+    if (HdrCrcCalc != HdrCrcStored) {
+      FreePool (HdrRaw);
+      FreePool (EntRaw);
+      continue;
+    }
+
+    Status = Blk->ReadBlocks (Blk, Blk->Media->MediaId, PartLba, 512U * 32U, EntBuf);
+    if (EFI_ERROR (Status) || (MagiBcbCrc32 (EntBuf, (UINTN)NumParts * (UINTN)PartSz) != PartArrayCrcStored)) {
+      FreePool (HdrRaw);
+      FreePool (EntRaw);
+      continue;
+    }
+
+    for (i = 0; i < NumParts; i++) {
+      CONST UINT8   *Ent  = EntBuf + i * 128U;
+      CONST CHAR16  *Name = (CONST CHAR16 *)(Ent + 56U);
+      NonZeroGuid = FALSE;
+      for (b = 0; b < 16U; b++) {
+        if (Ent[b] != 0U) {
+          NonZeroGuid = TRUE;
+          break;
+        }
+      }
+      if (!NonZeroGuid) {
+        continue;
+      }
+      if ((Name[0] == L'm') && (Name[1] == L'i') && (Name[2] == L's') &&
+          (Name[3] == L'c') && (Name[4] == L'\0')) {
+        CopyMem (&MiscStartLba, Ent + 32U, sizeof (MiscStartLba));
+        CopyMem (&MiscEndLba, Ent + 40U, sizeof (MiscEndLba));
+        if ((MiscStartLba != 0ULL) &&
+            (Blk->Media->LastBlock >= 4ULL) &&
+            (MiscStartLba <= Blk->Media->LastBlock - 4ULL) &&
+            (MiscEndLba >= MiscStartLba + 4ULL) &&
+            (MiscEndLba <= Blk->Media->LastBlock)) {
+          RawDisk = Blk;
+        }
+        break;
+      }
+    }
+
+    FreePool (HdrRaw);
+    FreePool (EntRaw);
+    if (RawDisk != NULL) {
       break;
     }
   }
   FreePool (Handles);
 
-  if (RawDisk == NULL) {
+  if ((RawDisk == NULL) || (MiscStartLba == 0ULL)) {
     return FALSE;
   }
 
-  Status = RawDisk->ReadBlocks (RawDisk, RawDisk->Media->MediaId, 1ULL, sizeof (HdrSec), HdrSec);
-  if (EFI_ERROR (Status) || (CompareMem (HdrSec, "EFI PART", 8) != 0)) {
+  MiscRaw = NULL;
+  MiscSec = (UINT8 *)AllocAlignedIoBuffer (512U, RawDisk->Media->IoAlign, &MiscRaw);
+  if (MiscSec == NULL) {
     return FALSE;
   }
 
-  CopyMem (&PartLba, HdrSec + 72, sizeof (PartLba));
-  CopyMem (&NumParts, HdrSec + 80, sizeof (NumParts));
-  CopyMem (&PartSz, HdrSec + 84, sizeof (PartSz));
-  if ((PartSz != 128U) || (NumParts == 0U)) {
-    return FALSE;
-  }
-
-  Status = RawDisk->ReadBlocks (RawDisk, RawDisk->Media->MediaId, PartLba, sizeof (EntBuf), EntBuf);
+  /* Read misc + 4 sectors (offset 0x800 = libavb_ab AvbABData verified in DOOGEE U10 u-boot.elf). */
+  Status = RawDisk->ReadBlocks (RawDisk, RawDisk->Media->MediaId, MiscStartLba + 4ULL, 512U, MiscSec);
   if (EFI_ERROR (Status)) {
+    FreePool (MiscRaw);
     return FALSE;
   }
 
-  if (NumParts > (sizeof (EntBuf) / 128U)) {
-    NumParts = (UINT32)(sizeof (EntBuf) / 128U);
-  }
-  for (i = 0; i < NumParts; i++) {
-    CONST CHAR16  *Name = (CONST CHAR16 *)(EntBuf + i * 128U + 56U);
-    if ((Name[0] == L'm') && (Name[1] == L'i') && (Name[2] == L's') &&
-        (Name[3] == L'c') && (Name[4] == L'\0')) {
-      CopyMem (&MiscStartLba, EntBuf + i * 128U + 32U, sizeof (MiscStartLba));
-      break;
-    }
-  }
-  if (MiscStartLba == 0) {
-    return FALSE;
-  }
-
-  /* Read misc + 4 sectors (offset 0x800 = bootloader_control v1). */
-  Status = RawDisk->ReadBlocks (RawDisk, RawDisk->Media->MediaId, MiscStartLba + 4ULL, sizeof (MiscSec), MiscSec);
-  if (EFI_ERROR (Status)) {
-    return FALSE;
-  }
-
-  /* Write clean AOSP v1 BCB activating slot _a (priority 15) while keeping _b bootable (priority 14). */
+  /* Write exact libavb_ab AvbABData ("\0AB0", big-endian CRC32):
+   * u-boot.elf slot_normalize() zeros any slot where BOTH tries_remaining > 0 AND successful_boot != 0!
+   * Therefore verified bootable slots MUST use (tries_remaining=0, successful_boot=1). */
   ZeroMem (MiscSec, 32U);
-  MiscSec[0]  = '_';
-  MiscSec[1]  = 'a';
-  MiscSec[4]  = 0x42U; MiscSec[5] = 0x43U; MiscSec[6] = 0x41U; MiscSec[7] = 0x42U; /* 0x42414342 'BCAB' */
-  MiscSec[8]  = 1U;    /* version */
-  MiscSec[9]  = 2U;    /* nb_slot */
-  MiscSec[12] = 15U; MiscSec[13] = 7U; MiscSec[14] = 1U; /* slot_a: prio=15 tries=7 successful=1 */
-  MiscSec[16] = 14U; MiscSec[17] = 7U; MiscSec[18] = 1U; /* slot_b: prio=14 tries=7 successful=1 */
+  MiscSec[0]  = 0x00U; MiscSec[1] = 'A'; MiscSec[2] = 'B'; MiscSec[3] = '0'; /* "\0AB0" magic */
+  MiscSec[4]  = 1U;    /* version_major = 1 */
+  MiscSec[5]  = 0U;    /* version_minor = 0 */
+  MiscSec[8]  = 15U; MiscSec[9]  = 0U; MiscSec[10] = 1U; MiscSec[11] = 0U;   /* slots[0] (_a): prio=15 tries=0 ok=1 */
+  MiscSec[12] = 14U; MiscSec[13] = 0U; MiscSec[14] = 1U; MiscSec[15] = 0U;   /* slots[1] (_b): prio=14 tries=0 ok=1 */
   {
     UINT32  Crc = MagiBcbCrc32 (MiscSec, 28U);
-    CopyMem (MiscSec + 28U, &Crc, sizeof (Crc));
+    MiscSec[28] = (UINT8)((Crc >> 24) & 0xFFU);
+    MiscSec[29] = (UINT8)((Crc >> 16) & 0xFFU);
+    MiscSec[30] = (UINT8)((Crc >>  8) & 0xFFU);
+    MiscSec[31] = (UINT8)( Crc        & 0xFFU);
   }
 
-  Status = RawDisk->WriteBlocks (RawDisk, RawDisk->Media->MediaId, MiscStartLba + 4ULL, sizeof (MiscSec), MiscSec);
+  Status = RawDisk->WriteBlocks (RawDisk, RawDisk->Media->MediaId, MiscStartLba + 4ULL, 512U, MiscSec);
+  FreePool (MiscRaw);
   if (EFI_ERROR (Status)) {
     return FALSE;
   }
@@ -352,10 +491,46 @@ SwitchMiscToAndroidAndReboot (
     (VOID)RawDisk->FlushBlocks (RawDisk);
   }
 
-  DEBUG ((DEBUG_WARN, "MAGI_DUALBOOT: switched misc BCB -> slot _a (Android 13); resetting...\n"));
+  DEBUG ((DEBUG_WARN, "MAGI_DUALBOOT: switched misc AvbABData -> slot _a (Android 13); resetting...\n"));
   gBS->Stall (250000);
   gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
   return TRUE;
+}
+
+/* Query active framebuffer geometry via GOP, falling back to platform PCDs only if GOP is absent. */
+STATIC
+VOID
+GetActiveFramebuffer (
+  OUT UINT64  *OutFbBase,
+  OUT UINTN   *OutFbSize,
+  OUT UINT32  *OutW,
+  OUT UINT32  *OutH,
+  OUT UINT32  *OutStride
+  )
+{
+  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop = NULL;
+
+  *OutFbBase = FixedPcdGet64 (PcdRk3562DisplayFallbackFbBase);
+  *OutFbSize = RK3562_DRM_LOGO_LIVE_SIZE;
+  *OutW      = FixedPcdGet32 (PcdRk3562DisplayWidth);
+  *OutH      = FixedPcdGet32 (PcdRk3562DisplayHeight);
+  *OutStride = *OutW;
+
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiGraphicsOutputProtocolGuid, NULL, (VOID **)&Gop)) &&
+      (Gop != NULL) && (Gop->Mode != NULL) && (Gop->Mode->Info != NULL) &&
+      (Gop->Mode->Info->PixelFormat != PixelBltOnly) &&
+      (Gop->Mode->FrameBufferBase != 0ULL) &&
+      (Gop->Mode->Info->HorizontalResolution > 0U) &&
+      (Gop->Mode->Info->VerticalResolution > 0U) &&
+      (Gop->Mode->Info->PixelsPerScanLine >= Gop->Mode->Info->HorizontalResolution) &&
+      ((UINT64)Gop->Mode->Info->PixelsPerScanLine * (UINT64)Gop->Mode->Info->VerticalResolution * 4ULL <=
+       (UINT64)Gop->Mode->FrameBufferSize)) {
+    *OutFbBase = (UINT64)Gop->Mode->FrameBufferBase;
+    *OutFbSize = Gop->Mode->FrameBufferSize;
+    *OutW      = Gop->Mode->Info->HorizontalResolution;
+    *OutH      = Gop->Mode->Info->VerticalResolution;
+    *OutStride = Gop->Mode->Info->PixelsPerScanLine;
+  }
 }
 
 /* Non-destructive live silicon probe logged to console-ramoops-0 (zero photos needed). */
@@ -365,56 +540,97 @@ ProbeRk3562Hardware (
   VOID
   )
 {
-  UINTN   T;
-  UINT32  PmuSt;
-  UINT32  GpuId;
-  UINT32  L2Feat;
-  UINT32  MmuFeat;
-  UINT32  ShaderLo;
-  UINT32  FbLo;
-  UINT32  Off;
-  UINT32  VopHitOff;
-  UINT32  SdioCap0;
-  UINT32  AdcCh1;
+  UINTN    T;
+  UINT32   PmuSt;
+  UINT32   IdleAck;
+  UINT32   IdleSt;
+  BOOLEAN  PmuPowered;
+  BOOLEAN  GpuUnidled;
+  UINT32   GpuId;
+  UINT32   L2Feat;
+  UINT32   MmuFeat;
+  UINT32   JsPres;
+  UINT32   ShaderLo;
+  UINT64   FbBase;
+  UINTN    FbSize;
+  UINT32   FbW;
+  UINT32   FbH;
+  UINT32   FbLo;
+  UINT32   Off;
+  UINT32   VopHitOff;
+  UINT32   AdcCh1;
 
-  /* 1. Power on PMU pd_gpu@8 (0xFF258000, write-masked BIT0=0) and read live Mali-G52 IDs. */
+  PmuSt      = 0xFFFFFFFFU;
+  PmuPowered = FALSE;
+  GpuUnidled = FALSE;
+  GpuId      = 0U;
+  L2Feat     = 0U;
+  MmuFeat    = 0U;
+  JsPres     = 0U;
+  ShaderLo   = 0U;
+
+  /* 1. Power on PMU pd_gpu@8 (0xFF258000, +0x210 BIT0=0) and clear GPU BIU idle (+0x110 BIT1=0)
+   *    before touching Mali-G52 MMIO (0xFF320000). Never read 0xFF320000 if power/BIU handshake fails. */
   MmioWrite32 ((UINTN)(RK3562_PMU_GPU_BASE + RK3562_PMU_GPU_PWR_CON), 0x00010000U);
   for (T = 0; T < 5000U; T++) {
     PmuSt = MmioRead32 ((UINTN)(RK3562_PMU_GPU_BASE + RK3562_PMU_GPU_PWR_ST));
     if ((PmuSt & 1U) == 0U) {
+      PmuPowered = TRUE;
       break;
     }
     MicroSecondDelay (2);
   }
-  GpuId    = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + 0x000U));
-  L2Feat   = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + 0x004U));
-  MmuFeat  = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + 0x01CU));
-  ShaderLo = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + 0x100U));
 
-  /* 2. Scan RK3562 VOP2 (0xFF400000) window registers for live drm-logo base 0xF9E00000. */
-  FbLo      = (UINT32)FixedPcdGet64 (PcdRk3562DisplayFallbackFbBase);
+  if (PmuPowered) {
+    MmioWrite32 ((UINTN)(RK3562_PMU_GPU_BASE + RK3562_PMU_BIU_IDLE_REQ), 0x00020000U);
+    for (T = 0; T < 5000U; T++) {
+      IdleAck = MmioRead32 ((UINTN)(RK3562_PMU_GPU_BASE + RK3562_PMU_BIU_IDLE_ACK));
+      IdleSt  = MmioRead32 ((UINTN)(RK3562_PMU_GPU_BASE + RK3562_PMU_BIU_IDLE_ST));
+      if (((IdleAck & 2U) == 0U) && ((IdleSt & 2U) == 0U)) {
+        GpuUnidled = TRUE;
+        break;
+      }
+      MicroSecondDelay (2);
+    }
+  }
+
+  if (PmuPowered && GpuUnidled) {
+    GpuId    = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + MALI_REG_GPU_ID));
+    L2Feat   = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + MALI_REG_L2_FEATURES));
+    MmuFeat  = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + MALI_REG_MMU_FEATURES));
+    JsPres   = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + MALI_REG_JS_PRESENT));
+    ShaderLo = MmioRead32 ((UINTN)(RK3562_MALI_GPU_BASE + MALI_REG_SHADER_PRESENT_LO));
+  }
+
+  /* 2. Scan RK3562 VOP2 (0xFF400000, +0x1000..+0x1FFC inclusive) for active GOP framebuffer base. */
+  {
+    UINT32  FbStride;
+    GetActiveFramebuffer (&FbBase, &FbSize, &FbW, &FbH, &FbStride);
+    (VOID)FbStride;
+  }
+  FbLo      = (UINT32)FbBase;
   VopHitOff = 0U;
-  for (Off = 0x1000U; Off < 0x1FFCU; Off += 4U) {
+  for (Off = 0x1000U; Off <= 0x1FFCU; Off += 4U) {
     if (MmioRead32 ((UINTN)(RK3562_VOP_BASE + Off)) == FbLo) {
       VopHitOff = Off;
       break;
     }
   }
 
-  /* 3. Read SDIO Wi-Fi controller capabilities & SARADC Volume key baseline. */
-  SdioCap0 = MmioRead32 ((UINTN)(RK3562_SDIO_WIFI_BASE + 0x040U));
-  AdcCh1   = ReadRk3562SaradcCh1 ();
+  /* 3. Read 10-bit SARADC v2 Volume key baseline (skip clock-gated DW-MMC SDIO 0xFF890000). */
+  AdcCh1 = ReadRk3562SaradcCh1 ();
 
   DEBUG ((
     DEBUG_WARN,
-    "MAGI_PROBE: PMU_ST=%08x GPU_ID=%08x L2=%08x MMU=%08x SHADER=%08x VOP_MST=+0x%x SDIO_CAP0=%08x ADC1=%u\n",
+    "MAGI_PROBE: PMU_ST=%08x GPU_RDY=%u GPU_ID=%08x L2=%08x MMU=%08x JS=%08x SHADER=%08x VOP_MST=+0x%x ADC1=%u\n",
     PmuSt,
+    (PmuPowered && GpuUnidled) ? 1U : 0U,
     GpuId,
     L2Feat,
     MmuFeat,
+    JsPres,
     ShaderLo,
     VopHitOff,
-    SdioCap0,
     AdcCh1
     ));
 }
@@ -425,7 +641,8 @@ VOID
 RunDualBootPicker (
   IN UINT64  FbBase,
   IN UINT32  W,
-  IN UINT32  H
+  IN UINT32  H,
+  IN UINT32  Stride
   )
 {
   UINT32  *Fb;
@@ -436,45 +653,80 @@ RunDualBootPicker (
   TotalTicks = 30U; /* 3.0 seconds @ 100 ms per tick */
 
   /* Deep slate background + top accent strip */
-  FbFillRect (Fb, W, H, 0, 0, W, H, 0xFF0D1117U);
-  FbFillRect (Fb, W, H, 0, 0, W, 8U, 0xFF38BDF8U);
+  FbFillRect (Fb, W, H, Stride, 0, 0, W, H, 0xFF0D1117U);
+  FbFillRect (Fb, W, H, Stride, 0, 0, W, 8U, 0xFF38BDF8U);
 
   /* Header */
-  FbDrawText (Fb, W, H, 76U, 120U, 4U, 0xFFF8FAFCU, "MAGI DUAL-BOOT");
-  FbDrawText (Fb, W, H, 150U, 175U, 3U, 0xFF94A3B8U, "DOOGEE U10 RK3562");
+  FbDrawText (Fb, W, H, Stride, 76U, 120U, 4U, 0xFFF8FAFCU, "MAGI DUAL-BOOT");
+  FbDrawText (Fb, W, H, Stride, 150U, 175U, 3U, 0xFF94A3B8U, "DOOGEE U10 RK3562");
 
   /* Card 1: Windows 11 ARM64 (default selected) */
-  FbFillRect (Fb, W, H, 60U, 310U, 680U, 190U, 0xFF1E293BU);
-  FbFillRect (Fb, W, H, 60U, 310U, 10U, 190U, 0xFF38BDF8U);
-  FbDrawText (Fb, W, H, 100U, 355U, 4U, 0xFFFFFFFFU, "WINDOWS 11 ARM64");
-  FbDrawText (Fb, W, H, 100U, 425U, 3U, 0xFF38BDF8U, "VOL+ OR WAIT TO BOOT");
+  FbFillRect (Fb, W, H, Stride, 60U, 310U, 680U, 190U, 0xFF1E293BU);
+  FbFillRect (Fb, W, H, Stride, 60U, 310U, 10U, 190U, 0xFF38BDF8U);
+  FbDrawText (Fb, W, H, Stride, 100U, 355U, 4U, 0xFFFFFFFFU, "WINDOWS 11 ARM64");
+  FbDrawText (Fb, W, H, Stride, 100U, 425U, 3U, 0xFF38BDF8U, "VOL+ OR WAIT TO BOOT");
 
   /* Card 2: Android 13 */
-  FbFillRect (Fb, W, H, 60U, 540U, 680U, 190U, 0xFF161B22U);
-  FbFillRect (Fb, W, H, 60U, 540U, 10U, 190U, 0xFF22C55EU);
-  FbDrawText (Fb, W, H, 100U, 585U, 4U, 0xFFE2E8F0U, "ANDROID 13");
-  FbDrawText (Fb, W, H, 100U, 655U, 3U, 0xFF22C55EU, "HOLD VOL- TO SWITCH");
+  FbFillRect (Fb, W, H, Stride, 60U, 540U, 680U, 190U, 0xFF161B22U);
+  FbFillRect (Fb, W, H, Stride, 60U, 540U, 10U, 190U, 0xFF22C55EU);
+  FbDrawText (Fb, W, H, Stride, 100U, 585U, 4U, 0xFFE2E8F0U, "ANDROID 13");
+  FbDrawText (Fb, W, H, Stride, 100U, 655U, 3U, 0xFF22C55EU, "HOLD VOL- TO SWITCH");
 
   /* Progress bar frame */
-  FbFillRect (Fb, W, H, 60U, 790U, 680U, 14U, 0xFF1E293BU);
+  FbFillRect (Fb, W, H, Stride, 60U, 790U, 680U, 14U, 0xFF1E293BU);
+  WriteBackDataCacheRange (Fb, (UINTN)((UINT64)Stride * (UINT64)H * 4ULL));
 
-  for (Tick = 0; Tick < TotalTicks; Tick++) {
-    UINT32  Adc = ReadRk3562SaradcCh1 ();
-    UINT32  BarW = (680U * (Tick + 1U)) / TotalTicks;
-    FbFillRect (Fb, W, H, 60U, 790U, BarW, 14U, 0xFF38BDF8U);
+  {
+    UINT32  VolUpHits   = 0U;
+    UINT32  VolDownHits = 0U;
 
-    if ((Adc >= 1800U) && (Adc <= 3550U)) {
-      /* Volume Down pressed -> switch to Android 13 */
-      FbFillRect (Fb, W, H, 60U, 540U, 680U, 190U, 0xFF14532DU);
-      FbDrawText (Fb, W, H, 100U, 610U, 4U, 0xFFFFFFFFU, "SWITCHING TO ANDROID");
-      (VOID)SwitchMiscToAndroidAndReboot ();
-      break;
+    for (Tick = 0; Tick < TotalTicks; Tick++) {
+      UINT32  Adc = ReadRk3562SaradcCh1 ();
+      UINT32  BarW = (680U * (Tick + 1U)) / TotalTicks;
+      FbFillRect (Fb, W, H, Stride, 60U, 790U, BarW, 14U, 0xFF38BDF8U);
+      if (790U < H) {
+        UINT32  Rows = ((790U + 14U) <= H) ? 14U : (H - 790U);
+        WriteBackDataCacheRange (Fb + (UINTN)790U * (UINTN)Stride, (UINTN)Rows * (UINTN)Stride * 4U);
+      }
+
+      if ((Adc >= 550U) && (Adc <= 900U)) {
+        VolDownHits++;
+        VolUpHits = 0U;
+        if (VolDownHits >= 2U) {
+          /* Volume Down (~767 on 10-bit SARADC) -> switch to Android 13 */
+          FbFillRect (Fb, W, H, Stride, 60U, 540U, 680U, 190U, 0xFF14532DU);
+          FbDrawText (Fb, W, H, Stride, 100U, 610U, 4U, 0xFFFFFFFFU, "SWITCHING TO ANDROID");
+          if (540U < H) {
+            UINT32  Rows = ((540U + 190U) <= H) ? 190U : (H - 540U);
+            WriteBackDataCacheRange (Fb + (UINTN)540U * (UINTN)Stride, (UINTN)Rows * (UINTN)Stride * 4U);
+          }
+          if (SwitchMiscToAndroidAndReboot ()) {
+            break;
+          }
+          /* Switch failed: report visibly instead of silently claiming Android switch. */
+          FbFillRect (Fb, W, H, Stride, 60U, 540U, 680U, 190U, 0xFF7F1D1DU);
+          FbDrawText (Fb, W, H, Stride, 100U, 610U, 3U, 0xFFFFFFFFU, "ANDROID SWITCH FAILED");
+          if (540U < H) {
+            UINT32  Rows = ((540U + 190U) <= H) ? 190U : (H - 540U);
+            WriteBackDataCacheRange (Fb + (UINTN)540U * (UINTN)Stride, (UINTN)Rows * (UINTN)Stride * 4U);
+          }
+          DEBUG ((DEBUG_ERROR, "MAGI_DUALBOOT: SwitchMiscToAndroidAndReboot failed in picker\n"));
+          gBS->Stall (1500000);
+          VolDownHits = 0U;
+        }
+      } else if ((Adc < 250U) && (Tick >= 5U)) {
+        /* Volume Up (~1 on 10-bit SARADC): require 0.5s visible picker + 2 consecutive samples. */
+        VolUpHits++;
+        VolDownHits = 0U;
+        if (VolUpHits >= 2U) {
+          break;
+        }
+      } else {
+        VolUpHits   = 0U;
+        VolDownHits = 0U;
+      }
+      gBS->Stall (100000); /* 100 ms */
     }
-    if (Adc < 800U) {
-      /* Volume Up pressed -> boot Windows 11 immediately */
-      break;
-    }
-    gBS->Stall (100000); /* 100 ms */
   }
 }
 
@@ -522,8 +774,8 @@ Rk3562SdMmcCapability (
   if (SdMmcHcSlotCapability == NULL) {
     return EFI_INVALID_PARAMETER;
   }
-  if ((mEmmcHandle != NULL) && (ControllerHandle != mEmmcHandle)) {
-    return EFI_NOT_FOUND;
+  if ((mEmmcHandle == NULL) || (ControllerHandle != mEmmcHandle)) {
+    return EFI_SUCCESS;
   }
 
   CopyMem (&Cap, SdMmcHcSlotCapability, sizeof (Cap));
@@ -550,16 +802,17 @@ Rk3562SdMmcCapability (
 }
 
 STATIC
-VOID
+EFI_STATUS
 SetRockchipEmmcClock (
   IN UINT32  CruClkSelVal
   )
 {
-  UINTN   Timeout;
-  UINT16  Clk;
+  UINTN    Timeout;
+  UINT16   Clk;
+  BOOLEAN  Stable;
 
   if (mEmmcBase == 0) {
-    return;
+    return EFI_DEVICE_ERROR;
   }
 
   /* Stop SDHCI card clock and clear internal divider (CRU supplies exact cclk_emmc). */
@@ -569,16 +822,23 @@ SetRockchipEmmcClock (
 
   ConfigureRockchipDwcmshc ();
 
-  /* Enable internal clock with DIV=0, wait for stable, then enable SDCLK (matches U-Boot 0x267e4c). */
+  /* Enable internal clock with DIV=0, wait for stable, then enable SDCLK (SDHCI §3.2.1). */
   MmioWrite16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF), (UINT16)SDHCI_CLOCK_INT_EN);
+  Stable = FALSE;
   for (Timeout = 0; Timeout < 20000U; Timeout++) {
     Clk = MmioRead16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF));
     if ((Clk & SDHCI_CLOCK_INT_STABLE) != 0) {
+      Stable = TRUE;
       break;
     }
     MicroSecondDelay (1);
   }
+  if (!Stable) {
+    DEBUG ((DEBUG_ERROR, "Rk3562DevicesDxe: eMMC internal clock failed to stabilize (CRU=0x%x)\n", CruClkSelVal));
+    return EFI_TIMEOUT;
+  }
   MmioOr16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF), (UINT16)SDHCI_CLOCK_SDCLK_ENABLE);
+  return EFI_SUCCESS;
 }
 
 STATIC
@@ -615,11 +875,12 @@ Rk3562SdMmcNotifyPhase (
   )
 {
   EDKII_SD_MMC_OPERATING_PARAMETERS  *Op;
+  EFI_STATUS                         Status;
   UINT32                             CruBefore;
 
   (VOID)Slot;
 
-  if ((mEmmcHandle != NULL) && (ControllerHandle != mEmmcHandle)) {
+  if ((mEmmcHandle == NULL) || (ControllerHandle != mEmmcHandle)) {
     return EFI_SUCCESS;
   }
 
@@ -629,17 +890,28 @@ Rk3562SdMmcNotifyPhase (
       PulseEmmcHardwareReset ();
       return EFI_SUCCESS;
 
+    case EdkiiSdMmcInitHostPre:
+      /* Drop PERI_CRU cclk_emmc from U-Boot HS400 200 MHz down to 400 KHz BEFORE SdMmcHcInitHost
+       * enables SDCLK, so the freshly reset eMMC never receives a 200 MHz burst in DLL bypass. */
+      if (mEmmcBase != 0) {
+        MmioWrite16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF), 0U);
+        MmioWrite32 ((UINTN)RK3562_CRU_CCLK_EMMC_REG, RK3562_CRU_CCLK_EMMC_400KHZ);
+        MicroSecondDelay (20);
+      }
+      return EFI_SUCCESS;
+
     case EdkiiSdMmcInitHostPost:
       /*
        * On RK3562 DWCMSHC, cclk_emmc comes from PERI_CRU (0xFF130148), NOT the SDHCI
-       * 0x2C divider. U-Boot leaves cclk_emmc at 200 MHz (HS400); drop CRU to 400 KHz
-       * (24 MHz / 60), apply DLL bypass + RXCLK_ORI_GATE, and re-enable SDCLK with DIV=0.
+       * 0x2C divider. Ensure CRU is at 400 KHz (24 MHz / 60), DLL bypass + RXCLK_ORI_GATE
+       * are configured, and SDCLK is enabled with DIV=0 after clock-stable lock.
        */
       CruBefore = MmioRead32 ((UINTN)RK3562_CRU_CCLK_EMMC_REG);
-      SetRockchipEmmcClock (RK3562_CRU_CCLK_EMMC_400KHZ);
+      Status    = SetRockchipEmmcClock (RK3562_CRU_CCLK_EMMC_400KHZ);
       DEBUG ((
         DEBUG_WARN,
-        "INITHOSTPOST: CRU=%04x->%04x CLK=%04x PWR=%02x EMMC=%04x PRES=%08x\n",
+        "INITHOSTPOST: st=%r CRU=%04x->%04x CLK=%04x PWR=%02x EMMC=%04x PRES=%08x\n",
+        Status,
         CruBefore & 0xFFFFU,
         MmioRead32 ((UINTN)RK3562_CRU_CCLK_EMMC_REG) & 0xFFFFU,
         MmioRead16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF)),
@@ -647,18 +919,29 @@ Rk3562SdMmcNotifyPhase (
         MmioRead16 ((UINTN)(mEmmcBase + mVendorBase + DWCMSHC_EMMC_CTRL_OFF)),
         MmioRead32 ((UINTN)(mEmmcBase + 0x24U))
         ));
-      return EFI_SUCCESS;
+      return Status;
 
     case EdkiiSdMmcSwitchClockFreqPost:
-      /* After CMD0..CMD9 + EXT_CSD, step CRU cclk_emmc up to 24 MHz (24 MB/s in 8-bit SDR). */
-      SetRockchipEmmcClock (RK3562_CRU_CCLK_EMMC_24MHZ);
-      DEBUG ((
-        DEBUG_WARN,
-        "SWITCHCLKPOST: CRU=%04x CLK=%04x\n",
-        MmioRead32 ((UINTN)RK3562_CRU_CCLK_EMMC_REG) & 0xFFFFU,
-        MmioRead16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF))
-        ));
-      return EFI_SUCCESS;
+      /* Step CRU cclk_emmc according to requested bus mode (24 MHz for 8-bit Legacy/HS SDR). */
+      {
+        UINT32  TargetCru = RK3562_CRU_CCLK_EMMC_24MHZ;
+        if (PhaseData != NULL) {
+          SD_MMC_BUS_MODE  Mode = *(SD_MMC_BUS_MODE *)PhaseData;
+          if ((Mode != SdMmcMmcLegacy) && (Mode != SdMmcMmcHsSdr) && (Mode != SdMmcSdDs)) {
+            DEBUG ((DEBUG_WARN, "SWITCHCLKPOST: unsupported mode %u, staying at 400KHz\n", (UINT32)Mode));
+            TargetCru = RK3562_CRU_CCLK_EMMC_400KHZ;
+          }
+        }
+        Status = SetRockchipEmmcClock (TargetCru);
+        DEBUG ((
+          DEBUG_WARN,
+          "SWITCHCLKPOST: st=%r CRU=%04x CLK=%04x\n",
+          Status,
+          MmioRead32 ((UINTN)RK3562_CRU_CCLK_EMMC_REG) & 0xFFFFU,
+          MmioRead16 ((UINTN)(mEmmcBase + SDHCI_CLOCK_CTRL_OFF))
+          ));
+        return Status;
+      }
 
     case EdkiiSdMmcGetOperatingParam:
       if (PhaseData != NULL) {
@@ -710,6 +993,121 @@ FileExistsOnFs (
 }
 
 STATIC
+BOOLEAN
+DeleteFileOnFs (
+  IN EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs,
+  IN CHAR16                           *Path
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *Root;
+  EFI_FILE_PROTOCOL  *File;
+
+  Root   = NULL;
+  File   = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || (Root == NULL)) {
+    return FALSE;
+  }
+
+  Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+  if (!EFI_ERROR (Status) && (File != NULL)) {
+    (VOID)File->Delete (File);
+    Root->Close (Root);
+    return TRUE;
+  }
+
+  Root->Close (Root);
+  return FALSE;
+}
+
+STATIC
+BOOLEAN
+CreateFlagFileOnFs (
+  IN EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs,
+  IN CHAR16                           *Path
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *Root;
+  EFI_FILE_PROTOCOL  *File;
+  UINT8              Marker;
+  UINTN              Sz;
+
+  Root   = NULL;
+  File   = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || (Root == NULL)) {
+    return FALSE;
+  }
+
+  Status = Root->Open (
+             Root,
+             &File,
+             Path,
+             EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+             0
+             );
+  if (!EFI_ERROR (Status) && (File != NULL)) {
+    Marker = '1';
+    Sz     = 1;
+    (VOID)File->Write (File, &Sz, &Marker);
+    (VOID)File->Flush (File);
+    File->Close (File);
+    Root->Close (Root);
+    return TRUE;
+  }
+
+  Root->Close (Root);
+  return FALSE;
+}
+
+STATIC
+VOID
+DumpLogFileToRamoops (
+  IN EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs,
+  IN CHAR16                           *Path
+  )
+{
+  EFI_STATUS         Status;
+  EFI_FILE_PROTOCOL  *Root;
+  EFI_FILE_PROTOCOL  *File;
+  CHAR8              Chunk[201];
+  UINTN              Total;
+  UINTN              ReadSz;
+
+  Root   = NULL;
+  File   = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || (Root == NULL)) {
+    return;
+  }
+
+  Status = Root->Open (Root, &File, Path, EFI_FILE_MODE_READ, 0);
+  if (EFI_ERROR (Status) || (File == NULL)) {
+    DEBUG ((DEBUG_WARN, "MAGI_WINPE_LOG: %s not present on ESP\n", Path));
+    Root->Close (Root);
+    return;
+  }
+
+  DEBUG ((DEBUG_WARN, "=== MAGI_WINPE_LOG_BEGIN ===\n"));
+  Total = 0;
+  while (Total < 49152U) {
+    ReadSz = 200U;
+    Status = File->Read (File, &ReadSz, Chunk);
+    if (EFI_ERROR (Status) || (ReadSz == 0U)) {
+      break;
+    }
+    Chunk[ReadSz] = '\0';
+    DEBUG ((DEBUG_WARN, "%a", Chunk));
+    Total += ReadSz;
+  }
+  DEBUG ((DEBUG_WARN, "\n=== MAGI_WINPE_LOG_END (%u bytes) ===\n", (UINT32)Total));
+  File->Close (File);
+  Root->Close (Root);
+}
+
+STATIC
 VOID
 EFIAPI
 Rk3562ReadyToBootDiag (
@@ -724,11 +1122,9 @@ Rk3562ReadyToBootDiag (
   UINTN                            Idx;
   EFI_BLOCK_IO_PROTOCOL            *BlkIo;
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs;
-  EFI_DEVICE_PATH_PROTOCOL         *DevPath;
-  EFI_HANDLE                       BootHandle;
-  CHAR16                           *ChosenPath;
   EFI_HANDLE                       ChosenFs;
   UINT64                           FbBase;
+  UINTN                            FbSize;
   UINT32                           W;
   UINT32                           H;
 
@@ -760,25 +1156,22 @@ Rk3562ReadyToBootDiag (
     FreePool (Handles);
   }
 
-  FsCount    = 0;
-  Handles    = NULL;
-  ChosenFs   = NULL;
-  ChosenPath = NULL;
-  Status     = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &Handles);
+  FsCount  = 0;
+  Handles  = NULL;
+  ChosenFs = NULL;
+  Status   = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &FsCount, &Handles);
   DEBUG ((DEBUG_WARN, "MAGI_READY_TO_BOOT: SimpleFs=%u (%r)\n", (UINT32)FsCount, Status));
   if (!EFI_ERROR (Status) && (Handles != NULL)) {
     for (Idx = 0; Idx < FsCount; Idx++) {
       Fs = NULL;
       if (!EFI_ERROR (gBS->HandleProtocol (Handles[Idx], &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) && (Fs != NULL)) {
         if (FileExistsOnFs (Fs, L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi")) {
-          ChosenFs   = Handles[Idx];
-          ChosenPath = L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi";
+          ChosenFs = Handles[Idx];
           DEBUG ((DEBUG_WARN, "  FS[%u]: found \\EFI\\Microsoft\\Boot\\bootmgfw.efi\n", (UINT32)Idx));
           break;
         }
         if ((ChosenFs == NULL) && FileExistsOnFs (Fs, L"\\EFI\\BOOT\\BOOTAA64.EFI")) {
-          ChosenFs   = Handles[Idx];
-          ChosenPath = L"\\EFI\\BOOT\\BOOTAA64.EFI";
+          ChosenFs = Handles[Idx];
           DEBUG ((DEBUG_WARN, "  FS[%u]: found \\EFI\\BOOT\\BOOTAA64.EFI\n", (UINT32)Idx));
         }
       }
@@ -786,30 +1179,63 @@ Rk3562ReadyToBootDiag (
     FreePool (Handles);
   }
 
-  if ((ChosenFs != NULL) && (ChosenPath != NULL)) {
+  if (ChosenFs != NULL) {
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *ChosenFsProto = NULL;
+
     mAutoBootAttempted = TRUE;
-    DEBUG ((DEBUG_WARN, "MAGI_AUTOBOOT: silencing FB overlay and launching Windows Boot Manager...\n"));
-
-    /* Silence lower-half FB debug overlay and show graphical Dual-Boot Picker (3s -> Windows 11, Vol- -> Android 13). */
-    FbBase = FixedPcdGet64 (PcdRk3562DisplayFallbackFbBase);
-    W      = FixedPcdGet32 (PcdRk3562DisplayWidth);
-    H      = FixedPcdGet32 (PcdRk3562DisplayHeight);
-    *(volatile UINT32 *)(UINTN)(FbBase + 0x007C0000ULL) = 0x57494E31u;
-    RunDualBootPicker (FbBase, W, H);
-    SetMem32 ((VOID *)(UINTN)FbBase, (UINTN)W * (UINTN)H * 4U, 0xFF000000u);
-
-    DevPath = FileDevicePath (ChosenFs, ChosenPath);
-    if (DevPath != NULL) {
-      gBS->SetWatchdogTimer (0, 0, 0, NULL);
-      BootHandle = NULL;
-      Status     = gBS->LoadImage (TRUE, mDriverImageHandle, DevPath, NULL, 0, &BootHandle);
-      FreePool (DevPath);
-      DEBUG ((DEBUG_WARN, "MAGI_AUTOBOOT: LoadImage -> %r\n", Status));
-      if (!EFI_ERROR (Status)) {
-        Status = gBS->StartImage (BootHandle, NULL, NULL);
-        DEBUG ((DEBUG_WARN, "MAGI_AUTOBOOT: StartImage returned %r\n", Status));
+    if (!EFI_ERROR (gBS->HandleProtocol (ChosenFs, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&ChosenFsProto)) &&
+        (ChosenFsProto != NULL)) {
+      /* Echo any existing \magi_live_log.txt into ramoops once for zero-photo telemetry. */
+      if (FileExistsOnFs (ChosenFsProto, L"\\magi_live_log.txt")) {
+        DumpLogFileToRamoops (ChosenFsProto, L"\\magi_live_log.txt");
+      }
+      /* Zero-photo WinPE telemetry handoff: if previous WinPE run armed the dump flag,
+       * consume the flag and autonomously return to Android 13. If switch fails, fall through
+       * so FB overlay is still silenced and display is cleared cleanly before BDS boots. */
+      if (FileExistsOnFs (ChosenFsProto, L"\\magi_dump_and_android.flag")) {
+        (VOID)DeleteFileOnFs (ChosenFsProto, L"\\magi_dump_and_android.flag");
+        DEBUG ((DEBUG_WARN, "MAGI_TELEMETRY_DUMP_DONE: switching back to Android 13...\n"));
+        if (SwitchMiscToAndroidAndReboot ()) {
+          return;
+        }
+        DEBUG ((DEBUG_ERROR, "MAGI_TELEMETRY_DUMP_DONE: SwitchMiscToAndroidAndReboot failed; continuing boot\n"));
+      }
+      /* One-shot WinPE test arming: delete oneshot flag and pre-arm dump flag BEFORE WinPE boots,
+       * so even if WinPE storage fails to mount, wpeutil reboot cleanly returns to Android 13. */
+      if (FileExistsOnFs (ChosenFsProto, L"\\magi_oneshot_winpe.flag")) {
+        (VOID)DeleteFileOnFs (ChosenFsProto, L"\\magi_oneshot_winpe.flag");
+        (VOID)CreateFlagFileOnFs (ChosenFsProto, L"\\magi_dump_and_android.flag");
+        DEBUG ((DEBUG_WARN, "MAGI_ONESHOT: armed auto-return telemetry dump for next reboot\n"));
       }
     }
+    DEBUG ((DEBUG_WARN, "MAGI_AUTOBOOT: silencing FB overlay and handing off to BDS at TPL_APPLICATION...\n"));
+    {
+      EFI_GUID    LogGuid = { 0x4D414749U, 0x0000U, 0x0000U, { 0, 0, 0, 0, 0, 0, 0, 1 } };
+      CHAR8       Ping[12] = "MAGI_RT=OK\n";
+      UINT32      StBefore = *(volatile UINT32 *)(UINTN)0x00190004ULL;
+      EFI_STATUS  RtSt     = gRT->SetVariable (L"MagiLog", &LogGuid, 7U, 11U, Ping);
+      UINT32      StAfter  = *(volatile UINT32 *)(UINTN)0x00190004ULL;
+      DEBUG ((DEBUG_WARN, "MAGI_RT_SELFCHECK: SetVariable=%r fn=0x%lx st=%u->%u\n", RtSt, (UINT64)(UINTN)gRT->SetVariable, StBefore, StAfter));
+    }
+
+    /* Silence lower-half FB debug overlay (bounds-checked against active GOP FB) and show Dual-Boot Picker. */
+    {
+      UINT32  Stride;
+      UINT64  FbBytes;
+
+      GetActiveFramebuffer (&FbBase, &FbSize, &W, &H, &Stride);
+      FbBytes = (UINT64)Stride * (UINT64)H * 4ULL;
+      if ((FbBase != 0ULL) && (FbSize >= (0x007C0000U + sizeof (UINT32)))) {
+        *(volatile UINT32 *)(UINTN)(FbBase + 0x007C0000ULL) = 0x57494E31u;
+        WriteBackDataCacheRange ((VOID *)(UINTN)(FbBase + 0x007C0000ULL), sizeof (UINT32));
+      }
+      if ((FbBase != 0ULL) && (Stride >= W) && (W > 0U) && (H > 0U) && (FbBytes <= (UINT64)FbSize)) {
+        RunDualBootPicker (FbBase, W, H, Stride);
+        SetMem32 ((VOID *)(UINTN)FbBase, (UINTN)FbBytes, 0xFF000000u);
+        WriteBackDataCacheRange ((VOID *)(UINTN)FbBase, (UINTN)FbBytes);
+      }
+    }
+    /* Return cleanly so EfiBootManagerBoot() loads and starts \EFI\BOOT\BOOTAA64.EFI at TPL_APPLICATION. */
     return;
   }
 
@@ -820,9 +1246,11 @@ Rk3562ReadyToBootDiag (
    */
   if (FsCount == 0) {
     mAutoBootAttempted = TRUE;
-    DEBUG ((DEBUG_WARN, "MAGI_READY_TO_BOOT: no ESP yet -> warm reboot to Android/pstore in 2s...\n"));
+    DEBUG ((DEBUG_WARN, "MAGI_READY_TO_BOOT: no ESP yet -> switching to Android/pstore in 2s...\n"));
     gBS->Stall (2000000);
-    gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+    if (!SwitchMiscToAndroidAndReboot ()) {
+      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
+    }
   }
 }
 
@@ -838,8 +1266,8 @@ Rk3562DevicesInitialize (
   EFI_EVENT   ReadyEvent;
   UINT16      VendorPtr;
 
+  (VOID)ImageHandle;
   (VOID)SystemTable;
-  mDriverImageHandle = ImageHandle;
 
   /*
    * Cleanly disconnect U-Boot's fastboot USB peripheral session (DWC3 DCTL.RUN_STOP at
@@ -880,20 +1308,20 @@ Rk3562DevicesInitialize (
              mEmmcBase,
              (UINTN)RK3562_EMMC_SDHCI_SIZE
              );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Rk3562DevicesDxe: eMMC SDHCI registration returned %r\n", Status));
-  }
-
-  /* Install global SD/MMC override before SdMmcPciHcDxe binds the non-discoverable controller. */
-  OverrideHandle = NULL;
-  Status = gBS->InstallMultipleProtocolInterfaces (
-                  &OverrideHandle,
-                  &gEdkiiSdMmcOverrideProtocolGuid,
-                  &mRk3562SdMmcOverride,
-                  NULL
-                  );
-  if (EFI_ERROR (Status)) {
-    DEBUG ((DEBUG_ERROR, "Rk3562DevicesDxe: SdMmcOverride install failed: %r\n", Status));
+  if (EFI_ERROR (Status) || (mEmmcHandle == NULL)) {
+    DEBUG ((DEBUG_ERROR, "Rk3562DevicesDxe: eMMC SDHCI registration returned %r; skipping SdMmcOverride\n", Status));
+  } else {
+    /* Install global SD/MMC override only after eMMC handle is valid so we never hijack other controllers. */
+    OverrideHandle = NULL;
+    Status = gBS->InstallMultipleProtocolInterfaces (
+                    &OverrideHandle,
+                    &gEdkiiSdMmcOverrideProtocolGuid,
+                    &mRk3562SdMmcOverride,
+                    NULL
+                    );
+    if (EFI_ERROR (Status)) {
+      DEBUG ((DEBUG_ERROR, "Rk3562DevicesDxe: SdMmcOverride install failed: %r\n", Status));
+    }
   }
 
   ReadyEvent = NULL;

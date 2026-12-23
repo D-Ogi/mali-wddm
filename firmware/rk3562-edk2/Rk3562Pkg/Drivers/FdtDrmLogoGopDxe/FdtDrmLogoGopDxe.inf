@@ -18,6 +18,7 @@
   Rk3562Pkg/Rk3562Pkg.dec
 
 [LibraryClasses]
+  BaseLib
   BaseMemoryLib
   CacheMaintenanceLib
   DebugLib
@@ -36,6 +37,7 @@
 [Guids]
   gFdtTableGuid                   ## CONSUMES
   gFdtHobGuid                     ## CONSUMES
+  gEdkiiPlatformHasAcpiGuid       ## CONSUMES
 
 [FixedPcd]
   gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth
@@ -43,4 +45,4 @@
   gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase
 
 [Depex]
-  TRUE
+  gEdkiiPlatformHasAcpiGuid

@@ -23,7 +23,7 @@
   DEFINE NETWORK_ISCSI_ENABLE    = FALSE
   DEFINE TTY_TERMINAL            = TRUE
   DEFINE FD_SIZE_IN_MB           = 3
-  DEFINE MAGI_ACPI_DIR           = P:/mali-wddm/build/acpi-rk3562
+  DEFINE MAGI_ACPI_DIR           = P:/Magi/build/acpi-rk3562
 
 !include MdePkg/MdeLibs.dsc.inc
 !include ArmVirtPkg/ArmVirt.dsc.inc
@@ -149,7 +149,7 @@
   gArmTokenSpaceGuid.PcdFvBaseAddress|0x0
 
 [PcdsDynamicDefault.common]
-  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|5
+  gEfiMdePkgTokenSpaceGuid.PcdPlatformBootTimeOut|0
   gEfiMdeModulePkgTokenSpaceGuid.PcdVideoHorizontalResolution|800
   gEfiMdeModulePkgTokenSpaceGuid.PcdVideoVerticalResolution|1280
   gEfiMdeModulePkgTokenSpaceGuid.PcdSetupVideoHorizontalResolution|800
@@ -216,18 +216,29 @@
       DebugLib|Rk3562Pkg/Library/Rk3562FbDebugLib/Rk3562FbDebugLib.inf
 !endif
     <BuildOptions>
+!ifdef $(MAGI_PORTABLE_DEBUG)
+      GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+      CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+!else
       GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
       CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
+!endif
     <PcdsFixedAtBuild>
       gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
       gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000047
   }
+  Rk3562Pkg/Drivers/MagiRamoopsRtDxe/MagiRamoopsRtDxe.inf
   Rk3562Pkg/Drivers/Rk3562DevicesDxe/Rk3562DevicesDxe.inf {
     <LibraryClasses>
       DebugLib|Rk3562Pkg/Library/Rk3562FbDebugLib/Rk3562FbDebugLib.inf
     <BuildOptions>
+!ifdef $(MAGI_PORTABLE_DEBUG)
+      GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+      CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+!else
       GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
       CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
+!endif
     <PcdsFixedAtBuild>
       gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
       gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000047
@@ -245,8 +256,13 @@
     <LibraryClasses>
       DebugLib|Rk3562Pkg/Library/Rk3562FbDebugLib/Rk3562FbDebugLib.inf
     <BuildOptions>
+!ifdef $(MAGI_PORTABLE_DEBUG)
+      GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+      CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+!else
       GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
       CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
+!endif
     <PcdsFixedAtBuild>
       gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
       gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000047
@@ -255,8 +271,13 @@
     <LibraryClasses>
       DebugLib|Rk3562Pkg/Library/Rk3562FbDebugLib/Rk3562FbDebugLib.inf
     <BuildOptions>
+!ifdef $(MAGI_PORTABLE_DEBUG)
+      GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+      CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+!else
       GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
       CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
+!endif
     <PcdsFixedAtBuild>
       gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
       gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000047
@@ -265,8 +286,13 @@
     <LibraryClasses>
       DebugLib|Rk3562Pkg/Library/Rk3562FbDebugLib/Rk3562FbDebugLib.inf
     <BuildOptions>
+!ifdef $(MAGI_PORTABLE_DEBUG)
+      GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+      CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG -DMAGI_PORTABLE_DEBUG
+!else
       GCC:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
       CLANGDWARF:RELEASE_*_*_CC_FLAGS = -UMDEPKG_NDEBUG
+!endif
     <PcdsFixedAtBuild>
       gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x02
       gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000047

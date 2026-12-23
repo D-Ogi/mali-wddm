@@ -18,6 +18,7 @@
 
 [LibraryClasses]
   BaseMemoryLib
+  CacheMaintenanceLib
   DebugLib
   DevicePathLib
   IoLib
@@ -32,6 +33,7 @@
 [Protocols]
   gEdkiiSdMmcOverrideProtocolGuid
   gEfiBlockIoProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
 
 [Guids]
@@ -46,4 +48,4 @@
   gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight
 
 [Depex]
-  TRUE
+  gEfiGraphicsOutputProtocolGuid

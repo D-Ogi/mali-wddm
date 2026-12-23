@@ -21,6 +21,4 @@
   PcdLib
 
 [FixedPcd]
-  gRk3562TokenSpaceGuid.PcdRk3562DisplayFallbackFbBase
-  gRk3562TokenSpaceGuid.PcdRk3562DisplayWidth
-  gRk3562TokenSpaceGuid.PcdRk3562DisplayHeight
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel

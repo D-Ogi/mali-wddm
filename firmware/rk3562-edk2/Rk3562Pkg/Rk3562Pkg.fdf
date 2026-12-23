@@ -86,6 +86,7 @@ READ_LOCK_STATUS   = TRUE
   INF MdeModulePkg/Universal/Acpi/AcpiTableDxe/AcpiTableDxe.inf
   INF Rk3562Pkg/Drivers/Rk3562AcpiDxe/Rk3562AcpiDxe.inf
   INF Rk3562Pkg/Drivers/MagiArmv8CompatDxe/MagiArmv8CompatDxe.inf
+  INF Rk3562Pkg/Drivers/MagiRamoopsRtDxe/MagiRamoopsRtDxe.inf
   INF Rk3562Pkg/Drivers/Rk3562DevicesDxe/Rk3562DevicesDxe.inf
 
   FILE FREEFORM = 614D4731-3562-4E50-8A10-4D4147490002 {
