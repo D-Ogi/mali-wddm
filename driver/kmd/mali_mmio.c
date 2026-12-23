@@ -120,11 +120,19 @@ VOID MagiKmdRamoopsLog(_In_ PMAGI_ADAPTER_CTX Ctx, _In_z_ const char * Msg)
 
 static ULONG MagiReadReg32(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Offset)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || (Offset & 3u) != 0u || ((SIZE_T)Offset + 4u) > Ctx->MaliMmioBytes) {
+    volatile UCHAR * maliBase;
+    SIZE_T           maliBytes;
+
+    if (!Ctx || (Offset & 3u) != 0u) {
+        return 0u;
+    }
+    maliBase  = (volatile UCHAR *)ReadPointerAcquire((PVOID volatile *)&Ctx->MaliMmioVa);
+    maliBytes = Ctx->MaliMmioBytes;
+    if (!maliBase || Offset > maliBytes || (maliBytes - Offset) < 4u) {
         return 0u;
     }
     InterlockedIncrement64((volatile LONG64 *)&Ctx->MmIoReadCount);
-    return READ_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)Ctx->MaliMmioVa + Offset));
+    return READ_REGISTER_ULONG((volatile ULONG *)(maliBase + Offset));
 }
 
 static ULONGLONG MagiReadReg64(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG OffsetLo, _In_ ULONG OffsetHi)
@@ -169,56 +177,71 @@ NTSTATUS MagiMapResourcesAndPmu(
         return STATUS_SUCCESS;
     }
 
-    Ctx->InterruptCount = 0u;
-    foundBase.QuadPart  = 0;
-    for (i = 0u; i < TranslatedResources->Count; i++) {
-        PCM_FULL_RESOURCE_DESCRIPTOR full = &TranslatedResources->List[i];
-        for (j = 0u; j < full->PartialResourceList.Count; j++) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &full->PartialResourceList.PartialDescriptors[j];
-            if (desc->Type == CmResourceTypeMemory) {
-                if (memIdx == 0u && desc->u.Memory.Length >= 0x4000u && !Ctx->MaliMmioVa) {
-                    foundBase = desc->u.Memory.Start;
-                    foundLen  = desc->u.Memory.Length;
-                } else if (memIdx == 1u && desc->u.Memory.Length >= 0x2000u && !Ctx->VopMmioVa) {
-                    Ctx->VopMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
-                        desc->u.Memory.Start,
-                        desc->u.Memory.Length,
-                        PAGE_READWRITE | PAGE_NOCACHE);
-                    if (Ctx->VopMmioVa) {
-                        Ctx->VopMmioPhys  = desc->u.Memory.Start;
-                        Ctx->VopMmioBytes = desc->u.Memory.Length;
+    Ctx->IsMessageSignaled = FALSE;
+    Ctx->InterruptCount    = 0u;
+    foundBase.QuadPart     = 0;
+    {
+        PCM_FULL_RESOURCE_DESCRIPTOR full = &TranslatedResources->List[0];
+        for (i = 0u; i < TranslatedResources->Count; i++) {
+            SIZE_T devSpecBytes = 0u;
+            for (j = 0u; j < full->PartialResourceList.Count; j++) {
+                PCM_PARTIAL_RESOURCE_DESCRIPTOR desc = &full->PartialResourceList.PartialDescriptors[j];
+                if (desc->Type == CmResourceTypeMemory) {
+                    BOOLEAN validRange = (desc->u.Memory.Start.QuadPart > 0 &&
+                                          desc->u.Memory.Length > 0u &&
+                                          (ULONGLONG)desc->u.Memory.Start.QuadPart <=
+                                              ((ULONGLONG)MAXLONGLONG - (ULONGLONG)desc->u.Memory.Length));
+                    if (validRange && memIdx == 0u && desc->u.Memory.Length >= 0x4000u && !Ctx->MaliMmioVa) {
+                        foundBase = desc->u.Memory.Start;
+                        foundLen  = desc->u.Memory.Length;
+                    } else if (validRange && memIdx == 1u && desc->u.Memory.Length >= 0x2000u && !Ctx->VopMmioVa) {
+                        PVOID vopVa = MmMapIoSpaceEx(
+                            desc->u.Memory.Start,
+                            desc->u.Memory.Length,
+                            PAGE_READWRITE | PAGE_NOCACHE);
+                        if (vopVa) {
+                            Ctx->VopMmioPhys  = desc->u.Memory.Start;
+                            Ctx->VopMmioBytes = desc->u.Memory.Length;
+                            WritePointerRelease((PVOID volatile *)&Ctx->VopMmioVa, vopVa);
+                        }
+                    } else if (validRange && memIdx == 2u && desc->u.Memory.Length >= 0x1000u && !Ctx->PmuMmioVa) {
+                        PVOID pmuVa = MmMapIoSpaceEx(
+                            desc->u.Memory.Start,
+                            desc->u.Memory.Length,
+                            PAGE_READWRITE | PAGE_NOCACHE);
+                        if (pmuVa) {
+                            Ctx->PmuMmioPhys  = desc->u.Memory.Start;
+                            Ctx->PmuMmioBytes = desc->u.Memory.Length;
+                            WritePointerRelease((PVOID volatile *)&Ctx->PmuMmioVa, pmuVa);
+                        }
                     }
-                } else if (memIdx == 2u && desc->u.Memory.Length >= 0x1000u && !Ctx->PmuMmioVa) {
-                    Ctx->PmuMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
-                        desc->u.Memory.Start,
-                        desc->u.Memory.Length,
-                        PAGE_READWRITE | PAGE_NOCACHE);
-                    if (Ctx->PmuMmioVa) {
-                        Ctx->PmuMmioPhys  = desc->u.Memory.Start;
-                        Ctx->PmuMmioBytes = desc->u.Memory.Length;
+                    memIdx++;
+                } else if (desc->Type == CmResourceTypeInterrupt) {
+                    if ((desc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0u) {
+                        Ctx->IsMessageSignaled = TRUE;
                     }
+                    Ctx->InterruptCount++;
+                } else if (desc->Type == CmResourceTypeDeviceSpecific) {
+                    devSpecBytes += (SIZE_T)desc->u.DeviceSpecificData.DataSize;
                 }
-                memIdx++;
-            } else if (desc->Type == CmResourceTypeInterrupt) {
-                if ((desc->Flags & CM_RESOURCE_INTERRUPT_MESSAGE) != 0u) {
-                    Ctx->IsMessageSignaled = TRUE;
-                }
-                Ctx->InterruptCount++;
             }
+            full = (PCM_FULL_RESOURCE_DESCRIPTOR)(
+                (PUCHAR)&full->PartialResourceList.PartialDescriptors[full->PartialResourceList.Count] + devSpecBytes);
         }
     }
 
     if (foundLen > 0u && foundBase.QuadPart != 0 && !Ctx->MaliMmioVa) {
-        Ctx->MaliMmioVa = (volatile ULONG *)MmMapIoSpaceEx(
+        PVOID maliVa = MmMapIoSpaceEx(
             foundBase,
             foundLen,
             PAGE_READWRITE | PAGE_NOCACHE);
-        if (!Ctx->MaliMmioVa) {
+        if (!maliVa) {
             MagiUnmapMaliMmio(Ctx);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         Ctx->MaliMmioPhys  = foundBase;
         Ctx->MaliMmioBytes = foundLen;
+        WritePointerRelease((PVOID volatile *)&Ctx->MaliMmioVa, maliVa);
     }
 
     return STATUS_SUCCESS;
@@ -282,6 +305,12 @@ NTSTATUS MagiProbeMaliMmioReadOnly(
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN APIENTRY MagiUnmapDirqlBarrierRoutine(_In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(Context);
+    return TRUE;
+}
+
 VOID MagiUnmapMaliMmio(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
     PVOID  maliVa;
@@ -303,15 +332,29 @@ VOID MagiUnmapMaliMmio(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     vopBytes           = Ctx->VopMmioBytes;
     pmuVa              = (PVOID)Ctx->PmuMmioVa;
     pmuBytes           = Ctx->PmuMmioBytes;
-    Ctx->MaliMmioVa    = NULL;
-    Ctx->MaliMmioBytes = 0u;
-    Ctx->VopMmioVa     = NULL;
-    Ctx->VopMmioBytes  = 0u;
-    Ctx->PmuMmioVa     = NULL;
-    Ctx->PmuMmioBytes  = 0u;
+    WritePointerRelease((PVOID volatile *)&Ctx->MaliMmioVa, NULL);
+    WritePointerRelease((PVOID volatile *)&Ctx->VopMmioVa, NULL);
+    WritePointerRelease((PVOID volatile *)&Ctx->PmuMmioVa, NULL);
     Ctx->MaliProbed    = FALSE;
     Ctx->GpuPowered    = FALSE;
     KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+
+    /* Drain EVERY active interrupt vector (0..count-1) and IrqFallbackLock BEFORE zeroing sizes & unmapping VA. */
+    KeMemoryBarrier();
+    {
+        ULONG count = (Ctx->IsMessageSignaled && Ctx->InterruptCount > 0u)
+                          ? ((Ctx->InterruptCount > 64u) ? 64u : Ctx->InterruptCount)
+                          : 1u;
+        ULONG msg;
+        for (msg = 0u; msg < count; msg++) {
+            MagiSyncIrqMsg(Ctx, msg, MagiUnmapDirqlBarrierRoutine, NULL);
+        }
+        KeAcquireSpinLock(&Ctx->IrqFallbackLock, &oldIrql);
+        KeReleaseSpinLock(&Ctx->IrqFallbackLock, oldIrql);
+    }
+    Ctx->MaliMmioBytes = 0u;
+    Ctx->VopMmioBytes  = 0u;
+    Ctx->PmuMmioBytes  = 0u;
 
     if (maliVa && maliBytes > 0u) {
         MmUnmapIoSpace(maliVa, maliBytes);
@@ -543,18 +586,28 @@ NTSTATUS APIENTRY MagiEscape(
         case MAGI_ESC_OP_GET_VOP_INFO:
         {
             magi_vop_info_reply_t rep;
+            BOOLEAN               hwFlip;
             if (avail < sizeof(rep)) {
                 hdr->status = (int32_t)STATUS_BUFFER_TOO_SMALL;
                 return STATUS_BUFFER_TOO_SMALL;
             }
             RtlZeroMemory(&rep, sizeof(rep));
-            rep.active_fb_phys     = ctx->ActiveFbPhys ? ctx->ActiveFbPhys : (ULONGLONG)ctx->PostDisplay.PhysicAddress.QuadPart;
+            /* Acquire JmLock -> DisplayLock per global lock order so VOP2 teardown cannot tear fields. */
+            ExAcquireFastMutex(&ctx->JmLock);
+            ExAcquireFastMutex(&ctx->DisplayLock);
+            hwFlip                 = ReadBooleanAcquire(&ctx->VopHwFlipActive);
+            KeMemoryBarrier();
+            rep.active_fb_phys     = (hwFlip && ctx->ActiveFbPhys)
+                                         ? ctx->ActiveFbPhys
+                                         : (ctx->DisplayActive ? (ULONGLONG)ctx->PostDisplay.PhysicAddress.QuadPart : 0ULL);
             rep.width              = ctx->PostDisplay.Width;
             rep.height             = ctx->PostDisplay.Height;
             rep.pitch              = ctx->PostDisplay.Pitch;
-            rep.vop_hw_flip_active = ctx->VopHwFlipActive ? 1u : 0u;
-            rep.vop_win_mst_offset = ctx->VopWinMstOffset;
+            rep.vop_hw_flip_active = hwFlip ? 1u : 0u;
+            rep.vop_win_mst_offset = hwFlip ? ctx->VopWinMstOffset : 0u;
             rep.vsync_count        = ctx->VSyncCount;
+            ExReleaseFastMutex(&ctx->DisplayLock);
+            ExReleaseFastMutex(&ctx->JmLock);
             RtlCopyMemory(payload, &rep, sizeof(rep));
             hdr->payload_bytes = (uint32_t)sizeof(rep);
             hdr->status        = (int32_t)STATUS_SUCCESS;
@@ -598,12 +651,22 @@ NTSTATUS APIENTRY MagiEscape(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             req = (MAGI_LAB_MMIO_READ_REQ *)payload;
-            if (!ctx->MaliMmioVa || (req->Offset & 3u) != 0u ||
-                ((SIZE_T)req->Offset + 4u) > ctx->MaliMmioBytes) {
-                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
-                return STATUS_INVALID_PARAMETER;
+            ExAcquireFastMutex(&ctx->JmLock);
+            {
+                volatile UCHAR * maliBase  = (volatile UCHAR *)ReadPointerAcquire((PVOID volatile *)&ctx->MaliMmioVa);
+                SIZE_T           maliBytes = ctx->MaliMmioBytes;
+                if (!maliBase || !(ctx->PmuDomainPowered || ctx->GpuPowered) ||
+                    ctx->GpuResetInProgress || ctx->GpuHwResetActive ||
+                    (req->Offset & 3u) != 0u ||
+                    req->Offset > maliBytes || (maliBytes - req->Offset) < 4u) {
+                    ExReleaseFastMutex(&ctx->JmLock);
+                    hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
+                    return STATUS_INVALID_PARAMETER;
+                }
+                InterlockedIncrement64((volatile LONG64 *)&ctx->MmIoReadCount);
+                req->Value = READ_REGISTER_ULONG((volatile ULONG *)(maliBase + req->Offset));
             }
-            req->Value         = MagiReadReg32(ctx, req->Offset);
+            ExReleaseFastMutex(&ctx->JmLock);
             hdr->payload_bytes = (uint32_t)sizeof(MAGI_LAB_MMIO_READ_REQ);
             hdr->status        = (int32_t)STATUS_SUCCESS;
             return STATUS_SUCCESS;

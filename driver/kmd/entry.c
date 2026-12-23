@@ -124,7 +124,7 @@ static BOOLEAN APIENTRY MagiSyncDisarmIrqsRoutine(_In_opt_ PVOID Context)
     if (!ctx) {
         return FALSE;
     }
-    ctx->IrqsArmed = FALSE;
+    WriteBooleanRelease(&ctx->IrqsArmed, FALSE);
     KeMemoryBarrier();
     return TRUE;
 }
@@ -132,21 +132,24 @@ static BOOLEAN APIENTRY MagiSyncDisarmIrqsRoutine(_In_opt_ PVOID Context)
 static BOOLEAN APIENTRY MagiSyncMaskIrqsRoutine(_In_opt_ PVOID Context)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)Context;
+    volatile UCHAR *  maliBase;
+    SIZE_T            maliBytes;
+
     if (!ctx) {
         return FALSE;
     }
-    ctx->IrqsArmed = FALSE;
-    if (ctx->MaliMmioVa && ctx->MaliMmioBytes >= 0x2050u && (ctx->PmuDomainPowered || ctx->GpuPowered)) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_GPU_IRQ_MASK), 0u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_GPU_IRQ_CLEAR), 0xFFFFFFFFu);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_JOB_IRQ_MASK), 0u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_JOB_IRQ_CLEAR), 0xFFFFFFFFu);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_MMU_IRQ_MASK), 0u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->MaliMmioVa + MALI_REG_MMU_IRQ_CLEAR), 0xFFFFFFFFu);
-    }
-    if (ctx->BoardEnv.vop_flip_allowed && ctx->VopMmioVa && ctx->VopMmioBytes >= 0x100u) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->VopMmioVa + RK3562_VOP2_VP0_INTR_EN), 0xFFFF0000u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)((volatile UCHAR *)ctx->VopMmioVa + RK3562_VOP2_VP0_INTR_CLEAR), 0xFFFFFFFFu);
+    WriteBooleanRelease(&ctx->IrqsArmed, FALSE);
+    maliBase  = (volatile UCHAR *)ReadPointerAcquire((PVOID volatile *)&ctx->MaliMmioVa);
+    maliBytes = ctx->MaliMmioBytes;
+    if (maliBase && maliBytes >= 0x2050u && (ctx->PmuDomainPowered || ctx->GpuPowered)) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_GPU_IRQ_MASK), 0u);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_GPU_IRQ_CLEAR), 0xFFFFFFFFu);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_JOB_IRQ_MASK), 0u);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_JOB_IRQ_CLEAR), 0xFFFFFFFFu);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_MMU_IRQ_MASK), 0u);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_MMU_IRQ_CLEAR), 0xFFFFFFFFu);
+        (VOID)READ_REGISTER_ULONG((volatile ULONG *)(maliBase + MALI_REG_MMU_IRQ_MASK));
+        MagiArm64DsbSy();
     }
     return TRUE;
 }
@@ -183,7 +186,14 @@ VOID MagiSyncIrqMsg(
         return;
     }
     if (!Ctx->Dxgk.DxgkCbSynchronizeExecution || !Ctx->Dxgk.DeviceHandle || KeGetCurrentIrql() > DISPATCH_LEVEL) {
-        (VOID)Routine(Arg);
+        if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&Ctx->IrqFallbackLock, &oldIrql);
+            (VOID)Routine(Arg);
+            KeReleaseSpinLock(&Ctx->IrqFallbackLock, oldIrql);
+        } else {
+            (VOID)Routine(Arg);
+        }
         return;
     }
     msg = (Ctx->IsMessageSignaled && Ctx->InterruptCount > 0u && MessageNumber < Ctx->InterruptCount) ? MessageNumber : 0u;
@@ -202,8 +212,11 @@ VOID MagiSyncIrqMsg(
             &syncRes);
     }
     if (!NT_SUCCESS(st)) {
-        /* Fallback when dxgkrnl has no interrupt attached (e.g. display-only KMDOD). */
+        /* Fallback when dxgkrnl has no interrupt attached (e.g. display-only KMDOD): serialize via IrqFallbackLock. */
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ctx->IrqFallbackLock, &oldIrql);
         (VOID)Routine(Arg);
+        KeReleaseSpinLock(&Ctx->IrqFallbackLock, oldIrql);
     }
 }
 
@@ -229,7 +242,7 @@ static VOID MagiQuiesceAndMaskAllIrqsNoFlush(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     MagiSyncIrqMsg(Ctx, 0u, MagiSyncDisarmIrqsRoutine, Ctx);
     if (Ctx->IsMessageSignaled && Ctx->Dxgk.DxgkCbSynchronizeExecution &&
         Ctx->Dxgk.DeviceHandle && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        count = (Ctx->InterruptCount > 4u) ? 4u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
+        count = (Ctx->InterruptCount > 64u) ? 64u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
         for (msg = 1u; msg < count; msg++) {
             BOOLEAN syncRes = FALSE;
             (VOID)Ctx->Dxgk.DxgkCbSynchronizeExecution(
@@ -241,11 +254,13 @@ static VOID MagiQuiesceAndMaskAllIrqsNoFlush(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         }
     }
 
-    /* Step 2 - Mask and clear all hardware IRQ registers, then drain any in-flight ISRs on MSI vectors 1..count-1. */
+    /* Step 2 - Mask and clear all hardware IRQ registers (VOP2 exclusively on MagiJmIrqMessage),
+     * then drain any in-flight ISRs on MSI vectors 1..count-1. */
+    MagiVopQuiesceAtDirql(Ctx);
     MagiSyncIrqMsg(Ctx, 0u, MagiSyncMaskIrqsRoutine, Ctx);
     if (Ctx->IsMessageSignaled && Ctx->Dxgk.DxgkCbSynchronizeExecution &&
         Ctx->Dxgk.DeviceHandle && KeGetCurrentIrql() <= DISPATCH_LEVEL) {
-        count = (Ctx->InterruptCount > 4u) ? 4u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
+        count = (Ctx->InterruptCount > 64u) ? 64u : ((Ctx->InterruptCount > 0u) ? Ctx->InterruptCount : 1u);
         for (msg = 1u; msg < count; msg++) {
             BOOLEAN syncRes = FALSE;
             (VOID)Ctx->Dxgk.DxgkCbSynchronizeExecution(
@@ -267,11 +282,13 @@ VOID MagiTeardownAdapterHardware(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         return;
     }
 
-    /* Step 1 (under JmLock): stop all JM slots without GPU reset, mask IRQs, and disarm timers. */
+    /* Step 1 (under JmLock): stop all JM slots without GPU reset, quiesce VOP2 at DIRQL, mask IRQs, disarm timers. */
     ExAcquireFastMutex(&Ctx->JmLock);
+    ExAcquireFastMutex(&Ctx->DisplayLock);
     Ctx->SourceVisible  = FALSE;
     Ctx->VidPnCommitted = FALSE;
-    MagiVopSetVSyncEnable(Ctx, FALSE);
+    ExReleaseFastMutex(&Ctx->DisplayLock);
+    MagiVopQuiesceAtDirql(Ctx);
     MagiJmStopAllSlotsNoReset(Ctx);
     MagiQuiesceAndMaskAllIrqsNoFlush(Ctx);
     ExReleaseFastMutex(&Ctx->JmLock);
@@ -303,9 +320,7 @@ VOID MagiTeardownAdapterHardware(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     Ctx->PmuDomainPowered  = FALSE;
     Ctx->IsMessageSignaled = FALSE;
     Ctx->InterruptCount    = 0u;
-    Ctx->VopHwFlipActive   = FALSE;
-    Ctx->VopWinMstOffset = 0u;
-    Ctx->ActiveFbPhys    = 0ULL;
+    RtlZeroMemory(&Ctx->Dxgk, sizeof(Ctx->Dxgk));
     ExReleaseFastMutex(&Ctx->JmLock);
 }
 
@@ -371,9 +386,11 @@ NTSTATUS APIENTRY MagiAddDevice(
     ctx->FullWddmActive = g_MagiEnableFullWddm;
     KeInitializeSpinLock(&ctx->AsLock);
     KeInitializeSpinLock(&ctx->PreemptTimerLock);
+    KeInitializeSpinLock(&ctx->IrqFallbackLock);
     InitializeListHead(&ctx->ProcessList);
     ExInitializeFastMutex(&ctx->MmuLock);
     ExInitializeFastMutex(&ctx->JmLock);
+    ExInitializeFastMutex(&ctx->DisplayLock);
     ExInitializeFastMutex(&ctx->ScmiLock);
     for (s = 0u; s < MAGI_NUM_GPU_NODES; s++) {
         KeInitializeEvent(&ctx->JmFenceEvent[s], SynchronizationEvent, FALSE);
@@ -471,7 +488,10 @@ NTSTATUS APIENTRY MagiStartDevice(
     if (!NT_SUCCESS(status)) {
         MagiKmdRamoopsLog(ctx, "MAGIKMD: AcquirePostDisplay failed\n");
         MagiUnmapMaliMmio(ctx);
-        ctx->PmuDomainPowered = FALSE;
+        ctx->PmuDomainPowered  = FALSE;
+        ctx->IsMessageSignaled = FALSE;
+        ctx->InterruptCount    = 0u;
+        RtlZeroMemory(&ctx->Dxgk, sizeof(ctx->Dxgk));
         return status;
     }
 
@@ -481,8 +501,8 @@ NTSTATUS APIENTRY MagiStartDevice(
     }
 
     /* Arm ISR handling BEFORE unmasking Mali GPU/MMU/JOB IRQs so level-triggered GSIVs cannot storm. */
-    ctx->IrqsArmed = TRUE;
     KeMemoryBarrier();
+    WriteBooleanRelease(&ctx->IrqsArmed, TRUE);
 
     /* Power up Mali-G52 cores (only if PMU admitted), then init LPAE MMU and 3-engine JM
      * even in KMDOD mode (EnableFullWddm == 0) so GPU selftest and BO/JM escapes work. */
@@ -568,7 +588,7 @@ BOOLEAN APIENTRY MagiInterruptRoutine(
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
     BOOLEAN           handled = FALSE;
 
-    if (!ctx || !ctx->IrqsArmed) {
+    if (!ctx || !ReadBooleanAcquire(&ctx->IrqsArmed)) {
         return FALSE;
     }
 

@@ -137,6 +137,7 @@ typedef struct _MAGI_ADAPTER_CTX {
     ULONG                    InterruptCount;
     KSPIN_LOCK               AsLock;
     KSPIN_LOCK               PreemptTimerLock;
+    KSPIN_LOCK               IrqFallbackLock;
     ULONG                    UsedAsMask;
     PVOID                    AsSlotOwner[MAGI_MAX_AS_SLOTS];
     ULONGLONG                AsSlotRootPa[MAGI_MAX_AS_SLOTS];
@@ -146,9 +147,10 @@ typedef struct _MAGI_ADAPTER_CTX {
     volatile LONG64          NextProcessSeq;
     LIST_ENTRY               ProcessList;
     HANDLE                   ActiveEscapeOwnerPid;
-    /* Global lock order: g_MagiRegistryLock -> JmLock -> ScmiLock -> MmuLock -> AsLock -> PreemptTimerLock -> DIRQL ISR. */
+    /* Global lock order: g_MagiRegistryLock -> JmLock -> DisplayLock -> ScmiLock -> MmuLock -> AsLock -> PreemptTimerLock -> IrqFallbackLock -> DIRQL ISR. */
     FAST_MUTEX               MmuLock;
     FAST_MUTEX               JmLock;
+    FAST_MUTEX               DisplayLock;
     FAST_MUTEX               ScmiLock;
 
     /* UEFI GOP post-display handoff (Stage M3) + RK3562 VOP2 hardware flip */
@@ -159,8 +161,8 @@ typedef struct _MAGI_ADAPTER_CTX {
     BOOLEAN                  DisplayActive;
     BOOLEAN                  SourceVisible;
     BOOLEAN                  VidPnCommitted;
-    BOOLEAN                  LoggedVis;
-    BOOLEAN                  LoggedCommit;
+    volatile LONG            LoggedVis;
+    volatile LONG            LoggedCommit;
     volatile LONG            LoggedChildRel;
     volatile LONG            LoggedMonModes;
     volatile LONG            LoggedIsSupVidPn;
@@ -331,8 +333,10 @@ BOOLEAN  MagiMmuHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 /* Shared ARM64 cache-maintenance helpers using dynamic CTR_EL0.DminLine (never hardcoded 64 B). */
 static __inline VOID MagiArm64DsbSy(VOID)
 {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__clang__) || defined(__GNUC__))
     __asm__ __volatile__("dsb sy" ::: "memory");
+#elif defined(_M_ARM64)
+    __dsb(_ARM64_BARRIER_SY);
 #else
     KeMemoryBarrier();
 #endif
@@ -340,7 +344,7 @@ static __inline VOID MagiArm64DsbSy(VOID)
 
 static __inline ULONG_PTR MagiArm64DcacheLineSize(VOID)
 {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__clang__) || defined(__GNUC__))
     ULONGLONG ctr = 0ULL;
     ULONG     logWords;
     ULONG_PTR line;
@@ -351,6 +355,13 @@ static __inline ULONG_PTR MagiArm64DcacheLineSize(VOID)
     }
     line = (ULONG_PTR)4u << logWords;
     return line;
+#elif defined(_M_ARM64)
+    ULONGLONG ctr = (ULONGLONG)_ReadStatusReg(ARM64_CTR_EL0);
+    ULONG     logWords = (ULONG)((ctr >> 16) & 0xFu);
+    if (logWords > 6u) {
+        return 64u;
+    }
+    return (ULONG_PTR)4u << logWords;
 #else
     return 64u;
 #endif
@@ -358,41 +369,63 @@ static __inline ULONG_PTR MagiArm64DcacheLineSize(VOID)
 
 static __inline VOID MagiArm64CleanDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
 {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__clang__) || defined(__GNUC__))
     if (Va && Bytes > 0u) {
+        ULONG_PTR base = (ULONG_PTR)Va;
         ULONG_PTR line = MagiArm64DcacheLineSize();
-        ULONG_PTR p    = ((ULONG_PTR)Va) & ~(line - 1u);
-        ULONG_PTR end  = ((ULONG_PTR)Va) + Bytes;
-        while (p < end) {
+        ULONG_PTR p;
+        ULONG_PTR end;
+        if ((ULONG_PTR)Bytes > ((~(ULONG_PTR)0u) - base)) {
+            return;
+        }
+        p   = base & ~(line - 1u);
+        end = base + (ULONG_PTR)Bytes;
+        for (;;) {
             __asm__ __volatile__("dc cvac, %0" :: "r"(p) : "memory");
+            if ((end - p) <= line) {
+                break;
+            }
             p += line;
         }
-        __asm__ __volatile__("dsb sy" ::: "memory");
+        MagiArm64DsbSy();
     }
+#elif defined(_M_ARM64)
+#error "MSVC ARM64 requires explicit dc cvac implementation for non-coherent DMA"
 #else
     UNREFERENCED_PARAMETER(Va);
     UNREFERENCED_PARAMETER(Bytes);
-    KeMemoryBarrier();
+    MagiArm64DsbSy();
 #endif
 }
 
 static __inline VOID MagiArm64CleanInvDcacheRange(_In_opt_ const VOID * Va, _In_ SIZE_T Bytes)
 {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if (defined(__aarch64__) || defined(_M_ARM64)) && (defined(__clang__) || defined(__GNUC__))
     if (Va && Bytes > 0u) {
+        ULONG_PTR base = (ULONG_PTR)Va;
         ULONG_PTR line = MagiArm64DcacheLineSize();
-        ULONG_PTR p    = ((ULONG_PTR)Va) & ~(line - 1u);
-        ULONG_PTR end  = ((ULONG_PTR)Va) + Bytes;
-        while (p < end) {
+        ULONG_PTR p;
+        ULONG_PTR end;
+        if ((ULONG_PTR)Bytes > ((~(ULONG_PTR)0u) - base)) {
+            return;
+        }
+        p   = base & ~(line - 1u);
+        end = base + (ULONG_PTR)Bytes;
+        for (;;) {
             __asm__ __volatile__("dc civac, %0" :: "r"(p) : "memory");
+            if ((end - p) <= line) {
+                break;
+            }
             p += line;
         }
-        __asm__ __volatile__("dsb sy" ::: "memory");
+        MagiArm64DsbSy();
     }
+#elif defined(_M_ARM64)
+#error "MSVC ARM64 requires explicit dc civac implementation for non-coherent DMA"
 #else
     UNREFERENCED_PARAMETER(Va);
     UNREFERENCED_PARAMETER(Bytes);
-    KeMemoryBarrier();
+    MagiArm64DsbSy();
 #endif
 }
 
@@ -463,8 +496,11 @@ NTSTATUS MagiRunGpuHardwareSelftest(_Inout_ PMAGI_ADAPTER_CTX Ctx, _Out_ magi_gp
 BOOLEAN  MagiJmHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 
 /* vop_display.c */
+BOOLEAN  MagiVopFindLiveWindowOffset(_In_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG TargetPhys, _Out_ PULONG OutMstOffset);
 VOID     MagiVopProbeLiveWindow(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiVopQuiesceAtDirql(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 BOOLEAN  MagiVopFlipAddress(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG PhysAddr);
+BOOLEAN  MagiVopFlipAddressDirectNoSync(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG PhysAddr);
 VOID     MagiVopSetVSyncEnable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ BOOLEAN Enable);
 BOOLEAN  MagiVopHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 

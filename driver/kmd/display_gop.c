@@ -1,127 +1,253 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
- * Stage M3 Display-Only KMDOD callbacks: UEFI GOP framebuffer handoff, single-output VidPN
- * presentation, bounds-checked PresentDisplayOnly blitter, and bugcheck system display.
+ * Stage M3 Display-Only KMDOD callbacks: UEFI GOP framebuffer handoff (with ADR-0021
+ * RK3562 VOP2 live-scanout fallback), single-output VidPN validation & negotiation,
+ * DisplayLock-synchronized ARM64 device-safe PresentDisplayOnly blitter, and bugcheck
+ * system display.
  */
 
 #include "magikmd.h"
 
-static ULONG MagiFormatBpp(D3DDDIFORMAT fmt)
+#define MAGI_RK3562_GOP_FB_PHYS     0xF9E00000ULL
+#define MAGI_MAX_POST_PITCH         65536u
+#define MAGI_MAX_POST_FB_BYTES      (128ULL * 1024ULL * 1024ULL)
+
+static BOOLEAN MagiIsSupportedPixelFormat(_In_ D3DDDIFORMAT Fmt)
 {
-    switch (fmt) {
-        case D3DDDIFMT_A8R8G8B8:
-        case D3DDDIFMT_X8R8G8B8:
-        case D3DDDIFMT_A8B8G8R8:
-        case D3DDDIFMT_X8B8G8R8:
-            return 4u;
-        case D3DDDIFMT_R8G8B8:
-            return 3u;
-        case D3DDDIFMT_R5G6B5:
-            return 2u;
-        default:
-            return 0u;
-    }
+    return (Fmt == D3DDDIFMT_A8R8G8B8 || Fmt == D3DDDIFMT_X8R8G8B8) ? TRUE : FALSE;
 }
 
-static VOID MagiSetHeadlessFallbackDisplay(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+static ULONG MagiFormatBpp(_In_ D3DDDIFORMAT Fmt)
 {
+    return MagiIsSupportedPixelFormat(Fmt) ? 4u : 0u;
+}
+
+static BOOLEAN MagiIsAllowedScaling(_In_ D3DKMDT_VIDPN_PRESENT_PATH_SCALING Scaling, _In_ BOOLEAN AllowUnpinned)
+{
+    if (Scaling == D3DKMDT_VPPS_IDENTITY ||
+        Scaling == D3DKMDT_VPPS_NOTSPECIFIED) {
+        return TRUE;
+    }
+    return (AllowUnpinned &&
+            (Scaling == D3DKMDT_VPPS_UNPINNED || Scaling == D3DKMDT_VPPS_UNINITIALIZED))
+               ? TRUE
+               : FALSE;
+}
+
+static BOOLEAN MagiIsAllowedRotation(_In_ D3DKMDT_VIDPN_PRESENT_PATH_ROTATION Rotation, _In_ BOOLEAN AllowUnpinned)
+{
+    if (Rotation == D3DKMDT_VPPR_IDENTITY ||
+        Rotation == D3DKMDT_VPPR_NOTSPECIFIED) {
+        return TRUE;
+    }
+    return (AllowUnpinned &&
+            (Rotation == D3DKMDT_VPPR_UNPINNED || Rotation == D3DKMDT_VPPR_UNINITIALIZED))
+               ? TRUE
+               : FALSE;
+}
+
+static VOID MagiSetHeadlessFallbackDisplayLocked(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
+    /* Publish DisplayActive = FALSE with release barrier BEFORE clearing PostDisplay / Framebuffer* for HIGH_LEVEL bugcheck safety. */
+    WriteBooleanRelease(&Ctx->DisplayActive, FALSE);
+    KeMemoryBarrier();
+    Ctx->SourceVisible        = FALSE;
+    Ctx->FramebufferVa        = NULL;
+    Ctx->FramebufferBytes     = 0u;
+    Ctx->FramebufferNonCached = FALSE;
     RtlZeroMemory(&Ctx->PostDisplay, sizeof(Ctx->PostDisplay));
     Ctx->PostDisplay.Width       = MAGI_DEFAULT_WIDTH;
     Ctx->PostDisplay.Height      = MAGI_DEFAULT_HEIGHT;
     Ctx->PostDisplay.Pitch       = MAGI_DEFAULT_WIDTH * 4u;
     Ctx->PostDisplay.ColorFormat = D3DDDIFMT_A8R8G8B8;
     Ctx->PostDisplay.TargetId    = MAGI_VIDPN_TARGET_ID;
-    Ctx->DisplayActive           = FALSE;
+    KeMemoryBarrier();
+}
+
+static BOOLEAN MagiTryVop2FallbackPostDisplay(
+    _In_ PMAGI_ADAPTER_CTX Ctx,
+    _Out_ PDXGK_DISPLAY_INFORMATION OutDisplay)
+{
+    ULONG mstOff = 0u;
+
+    /* ADR-0021 fail-closed: only DOOGEE U10 (RK3562) has verified 800x1280 BGRA scanout at 0xF9E00000. */
+    if (!Ctx || !OutDisplay ||
+        Ctx->BoardEnv.board_id != MAGI_BOARD_RK3562_DOOGEE_U10 ||
+        !Ctx->BoardEnv.vop_flip_allowed) {
+        return FALSE;
+    }
+
+    /* Confirm an enabled RK3562 VOP2 primary window is actively scanning out 0xF9E00000 right now. */
+    if (!MagiVopFindLiveWindowOffset(Ctx, (ULONG)MAGI_RK3562_GOP_FB_PHYS, &mstOff)) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(OutDisplay, sizeof(*OutDisplay));
+    OutDisplay->PhysicAddress.QuadPart = (LONGLONG)MAGI_RK3562_GOP_FB_PHYS;
+    OutDisplay->Width                  = MAGI_DEFAULT_WIDTH;
+    OutDisplay->Height                 = MAGI_DEFAULT_HEIGHT;
+    OutDisplay->Pitch                  = MAGI_DEFAULT_WIDTH * 4u;
+    OutDisplay->ColorFormat            = D3DDDIFMT_A8R8G8B8;
+    OutDisplay->TargetId               = MAGI_VIDPN_TARGET_ID;
+    return TRUE;
 }
 
 NTSTATUS MagiAcquireAndMapPostDisplay(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
-    NTSTATUS status;
-    SIZE_T   fbBytes;
+    DXGK_DISPLAY_INFORMATION localPost;
+    NTSTATUS                 status;
+    SIZE_T                   fbBytes = 0u;
+    PVOID                    fbVa = NULL;
+    BOOLEAN                  nonCached = FALSE;
+    BOOLEAN                  postValid = FALSE;
+    BOOLEAN                  usedVopFallback = FALSE;
+    BOOLEAN                  allowVopFallback = FALSE;
+    PVOID                    oldVa = NULL;
+    SIZE_T                   oldBytes = 0u;
 
     if (!Ctx || !Ctx->Dxgk.DxgkCbAcquirePostDisplayOwnership) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    RtlZeroMemory(&Ctx->PostDisplay, sizeof(Ctx->PostDisplay));
+    /* Release any prior framebuffer mapping safely before acquiring new ownership. */
+    MagiUnmapPostDisplay(Ctx);
+
+    RtlZeroMemory(&localPost, sizeof(localPost));
     status = Ctx->Dxgk.DxgkCbAcquirePostDisplayOwnership(
         Ctx->Dxgk.DeviceHandle,
-        &Ctx->PostDisplay);
+        &localPost);
 
-    if (!NT_SUCCESS(status) ||
-        Ctx->PostDisplay.Width == 0u || Ctx->PostDisplay.Width > 16384u ||
-        Ctx->PostDisplay.Height == 0u || Ctx->PostDisplay.Height > 16384u) {
-        /* Fallback defaults allow headless/early bring-up without crashing StartDevice. */
-        MagiSetHeadlessFallbackDisplay(Ctx);
-        return STATUS_SUCCESS;
+    if (!NT_SUCCESS(status) || localPost.PhysicAddress.QuadPart == 0) {
+        allowVopFallback = TRUE;
     }
 
-    if (MagiFormatBpp(Ctx->PostDisplay.ColorFormat) != 4u) {
-        /* MagiPresentDisplayOnly and MagiPopulateNativeSourceModeSet operate exclusively on 32-bit RGB. */
-        if (Ctx->PostDisplay.Pitch != 0u) {
-            MagiSetHeadlessFallbackDisplay(Ctx);
+    if (NT_SUCCESS(status) &&
+        localPost.Width > 0u && localPost.Width <= 16384u &&
+        localPost.Height > 0u && localPost.Height <= 16384u &&
+        localPost.PhysicAddress.QuadPart > 0) {
+        BOOLEAN fmtOk = TRUE;
+
+        if (!MagiIsSupportedPixelFormat(localPost.ColorFormat)) {
+            /* Default ONLY when UEFI/dxgkrnl left both ColorFormat and Pitch unspecified. */
+            if (localPost.ColorFormat == D3DDDIFMT_UNKNOWN && localPost.Pitch == 0u) {
+                localPost.ColorFormat = D3DDDIFMT_A8R8G8B8;
+            } else {
+                fmtOk = FALSE;
+            }
+        }
+        if (fmtOk && localPost.Pitch == 0u) {
+            ULONGLONG pitch64 = (ULONGLONG)localPost.Width * 4ULL;
+            if (pitch64 == 0ULL || pitch64 > (ULONGLONG)MAGI_MAX_POST_PITCH) {
+                fmtOk = FALSE;
+            } else {
+                localPost.Pitch = (UINT)pitch64;
+            }
+        }
+        if (fmtOk &&
+            (localPost.Pitch & 3u) == 0u &&
+            localPost.Pitch <= MAGI_MAX_POST_PITCH &&
+            (ULONGLONG)localPost.Pitch >= (ULONGLONG)localPost.Width * 4ULL) {
+            ULONGLONG fbBytes64 = (ULONGLONG)localPost.Pitch * (ULONGLONG)localPost.Height;
+            ULONGLONG phys64    = (ULONGLONG)localPost.PhysicAddress.QuadPart;
+            if (fbBytes64 > 0ULL &&
+                fbBytes64 <= MAGI_MAX_POST_FB_BYTES &&
+                fbBytes64 / (ULONGLONG)localPost.Pitch == (ULONGLONG)localPost.Height &&
+                phys64 <= ((ULONGLONG)MAXLONGLONG - fbBytes64)) {
+                fbBytes   = (SIZE_T)fbBytes64;
+                postValid = TRUE;
+            }
+        }
+    }
+
+    if (!postValid) {
+        if (allowVopFallback && MagiTryVop2FallbackPostDisplay(Ctx, &localPost)) {
+            usedVopFallback = TRUE;
+            fbBytes         = (SIZE_T)localPost.Pitch * (SIZE_T)localPost.Height;
+        } else {
+            /* Fallback defaults allow headless/early bring-up without crashing StartDevice. */
+            ExAcquireFastMutex(&Ctx->DisplayLock);
+            MagiSetHeadlessFallbackDisplayLocked(Ctx);
+            ExReleaseFastMutex(&Ctx->DisplayLock);
+            MagiKmdRamoopsLog(Ctx, "MAGIKMD: PostDisplay headless fallback\n");
             return STATUS_SUCCESS;
         }
-        Ctx->PostDisplay.ColorFormat = D3DDDIFMT_A8R8G8B8;
     }
 
-    if (Ctx->PostDisplay.Pitch == 0u) {
-        ULONGLONG pitch64 = (ULONGLONG)Ctx->PostDisplay.Width * 4ULL;
-        if (pitch64 == 0ULL || pitch64 > (ULONGLONG)MAXULONG) {
-            MagiSetHeadlessFallbackDisplay(Ctx);
-            return STATUS_SUCCESS;
-        }
-        Ctx->PostDisplay.Pitch = (UINT)pitch64;
-    }
-
-    if ((ULONGLONG)Ctx->PostDisplay.Pitch < (ULONGLONG)Ctx->PostDisplay.Width * 4ULL) {
-        MagiSetHeadlessFallbackDisplay(Ctx);
-        return STATUS_SUCCESS;
-    }
-
-    fbBytes = (SIZE_T)Ctx->PostDisplay.Pitch * (SIZE_T)Ctx->PostDisplay.Height;
-    if (Ctx->PostDisplay.PhysicAddress.QuadPart == 0 || fbBytes == 0u ||
-        fbBytes / Ctx->PostDisplay.Pitch != Ctx->PostDisplay.Height) {
-        MagiSetHeadlessFallbackDisplay(Ctx);
-        return STATUS_SUCCESS;
-    }
-
-    Ctx->FramebufferNonCached = FALSE;
-    Ctx->FramebufferVa = MmMapIoSpaceEx(
-        Ctx->PostDisplay.PhysicAddress,
+    fbVa = MmMapIoSpaceEx(
+        localPost.PhysicAddress,
         fbBytes,
         PAGE_READWRITE | PAGE_WRITECOMBINE);
-    if (!Ctx->FramebufferVa) {
-        Ctx->FramebufferVa = MmMapIoSpaceEx(
-            Ctx->PostDisplay.PhysicAddress,
+    if (!fbVa) {
+        fbVa = MmMapIoSpaceEx(
+            localPost.PhysicAddress,
             fbBytes,
             PAGE_READWRITE | PAGE_NOCACHE);
-        if (Ctx->FramebufferVa) {
-            Ctx->FramebufferNonCached = TRUE;
+        if (fbVa) {
+            nonCached = TRUE;
         }
     }
-    if (!Ctx->FramebufferVa) {
+    if (!fbVa) {
+        ExAcquireFastMutex(&Ctx->DisplayLock);
+        MagiSetHeadlessFallbackDisplayLocked(Ctx);
+        ExReleaseFastMutex(&Ctx->DisplayLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    Ctx->PostDisplay.TargetId = MAGI_VIDPN_TARGET_ID;
+    localPost.TargetId = MAGI_VIDPN_TARGET_ID;
+
+    /* Commit geometry, cache mode, and VA with release barrier BEFORE publishing DisplayActive = TRUE.
+     * Clear DisplayActive first in case a concurrent entry left a live mapping so HIGH_LEVEL bugchecks never see torn state. */
+    ExAcquireFastMutex(&Ctx->DisplayLock);
+    WriteBooleanRelease(&Ctx->DisplayActive, FALSE);
+    KeMemoryBarrier();
+    oldVa                     = Ctx->FramebufferVa;
+    oldBytes                  = Ctx->FramebufferBytes;
+    Ctx->PostDisplay          = localPost;
+    Ctx->FramebufferNonCached = nonCached;
     Ctx->FramebufferBytes     = fbBytes;
-    Ctx->DisplayActive        = TRUE;
+    Ctx->FramebufferVa        = fbVa;
     Ctx->SourceVisible        = TRUE;
+    KeMemoryBarrier();
+    WriteBooleanRelease(&Ctx->DisplayActive, TRUE);
+    ExReleaseFastMutex(&Ctx->DisplayLock);
+
+    if (oldVa && oldBytes > 0u) {
+        MmUnmapIoSpace(oldVa, oldBytes);
+    }
+
+    MagiKmdRamoopsLog(
+        Ctx,
+        usedVopFallback ? "MAGIKMD: PostDisplay via VOP2 fallback\n" : "MAGIKMD: PostDisplay via GOP OK\n");
     return STATUS_SUCCESS;
 }
 
 VOID MagiUnmapPostDisplay(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 {
+    PVOID  va;
+    SIZE_T bytes;
+
     if (!Ctx) {
         return;
     }
-    if (Ctx->FramebufferVa && Ctx->FramebufferBytes > 0u) {
-        MmUnmapIoSpace(Ctx->FramebufferVa, Ctx->FramebufferBytes);
+
+    /* Synchronize with PresentDisplayOnly / SetVidPnSourceVisibility; publish DisplayActive = FALSE
+     * with a barrier BEFORE clearing FramebufferNonCached / FramebufferVa so HIGH_LEVEL bugchecks
+     * can never observe DisplayActive == TRUE with stale NonCached == FALSE. */
+    ExAcquireFastMutex(&Ctx->DisplayLock);
+    va    = Ctx->FramebufferVa;
+    bytes = Ctx->FramebufferBytes;
+    WriteBooleanRelease(&Ctx->DisplayActive, FALSE);
+    KeMemoryBarrier();
+    Ctx->SourceVisible        = FALSE;
+    Ctx->FramebufferVa        = NULL;
+    Ctx->FramebufferBytes     = 0u;
+    Ctx->FramebufferNonCached = FALSE;
+    KeMemoryBarrier();
+    ExReleaseFastMutex(&Ctx->DisplayLock);
+
+    if (va && bytes > 0u) {
+        MmUnmapIoSpace(va, bytes);
     }
-    Ctx->FramebufferVa    = NULL;
-    Ctx->FramebufferBytes = 0u;
-    Ctx->DisplayActive    = FALSE;
 }
 
 NTSTATUS APIENTRY MagiQueryChildRelations(
@@ -184,9 +310,12 @@ NTSTATUS APIENTRY MagiQueryDeviceDescriptor(
     _In_ ULONG ChildUid,
     _Inout_ PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor)
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
-    UNREFERENCED_PARAMETER(ChildUid);
-    UNREFERENCED_PARAMETER(DeviceDescriptor);
+    if (!MiniportDeviceContext || !DeviceDescriptor) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (ChildUid != MAGI_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
     return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
 }
 
@@ -203,9 +332,11 @@ NTSTATUS APIENTRY MagiSetPointerPosition(
     _In_ CONST HANDLE hAdapter,
     _In_ CONST DXGKARG_SETPOINTERPOSITION * pSetPointerPosition)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (!pSetPointerPosition) {
+    if (!hAdapter || !pSetPointerPosition) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (pSetPointerPosition->VidPnSourceId != MAGI_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
     return STATUS_SUCCESS;
 }
@@ -219,16 +350,163 @@ NTSTATUS APIENTRY MagiSetPointerShape(
     return STATUS_NOT_SUPPORTED;
 }
 
+/* Validate VidPN topology, identity/unspecified scaling & rotation, and any pinned source/target modes. */
+static NTSTATUS MagiValidateVidPn(
+    _In_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ D3DKMDT_HVIDPN hVidPn,
+    _In_ BOOLEAN RequirePinnedModes,
+    _Out_ PBOOLEAN OutSupported,
+    _Out_opt_ PBOOLEAN OutHasActivePath)
+{
+    CONST DXGK_VIDPN_INTERFACE *         vidPnIf = NULL;
+    D3DKMDT_HVIDPNTOPOLOGY               hTopo   = 0;
+    CONST DXGK_VIDPNTOPOLOGY_INTERFACE * topoIf  = NULL;
+    CONST D3DKMDT_VIDPN_PRESENT_PATH *   path    = NULL;
+    SIZE_T                               totalPaths = 0u;
+    NTSTATUS                             status;
+
+    *OutSupported = FALSE;
+    if (OutHasActivePath) {
+        *OutHasActivePath = FALSE;
+    }
+    if (hVidPn == 0) {
+        *OutSupported = TRUE;
+        return STATUS_SUCCESS;
+    }
+
+    status = Ctx->Dxgk.DxgkCbQueryVidPnInterface(
+        hVidPn,
+        DXGK_VIDPN_INTERFACE_VERSION_V1,
+        &vidPnIf);
+    if (!NT_SUCCESS(status) || !vidPnIf) {
+        return status;
+    }
+
+    status = vidPnIf->pfnGetTopology(hVidPn, &hTopo, &topoIf);
+    if (!NT_SUCCESS(status) || !topoIf) {
+        return status;
+    }
+
+    status = topoIf->pfnGetNumPaths(hTopo, &totalPaths);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (totalPaths == 0u) {
+        *OutSupported = TRUE;
+        return STATUS_SUCCESS;
+    }
+    if (totalPaths > 1u) {
+        *OutSupported = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    status = topoIf->pfnAcquireFirstPathInfo(hTopo, &path);
+    if (status == STATUS_GRAPHICS_DATASET_IS_EMPTY) {
+        *OutSupported = TRUE;
+        return STATUS_SUCCESS;
+    }
+    if (!NT_SUCCESS(status) || !path) {
+        return status;
+    }
+
+    if (path->VidPnSourceId != MAGI_VIDPN_SOURCE_ID ||
+        path->VidPnTargetId != MAGI_VIDPN_TARGET_ID) {
+        topoIf->pfnReleasePathInfo(hTopo, path);
+        *OutSupported = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    if (!MagiIsAllowedScaling(path->ContentTransformation.Scaling, !RequirePinnedModes) ||
+        !MagiIsAllowedRotation(path->ContentTransformation.Rotation, !RequirePinnedModes)) {
+        topoIf->pfnReleasePathInfo(hTopo, path);
+        *OutSupported = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    /* Validate pinned source mode if present (or required during CommitVidPn). */
+    {
+        D3DKMDT_HVIDPNSOURCEMODESET               hSrcSet = 0;
+        CONST DXGK_VIDPNSOURCEMODESET_INTERFACE * srcIf   = NULL;
+        CONST D3DKMDT_VIDPN_SOURCE_MODE *         srcMode = NULL;
+        BOOLEAN                                   ok      = TRUE;
+
+        status = vidPnIf->pfnAcquireSourceModeSet(hVidPn, MAGI_VIDPN_SOURCE_ID, &hSrcSet, &srcIf);
+        if (NT_SUCCESS(status) && srcIf) {
+            NTSTATUS pinSt = srcIf->pfnAcquirePinnedModeInfo(hSrcSet, &srcMode);
+            if (NT_SUCCESS(pinSt) && srcMode) {
+                ULONGLONG minStride = (ULONGLONG)Ctx->PostDisplay.Width * 4ULL;
+                if (srcMode->Type != D3DKMDT_RMT_GRAPHICS ||
+                    srcMode->Format.Graphics.PrimSurfSize.cx != Ctx->PostDisplay.Width ||
+                    srcMode->Format.Graphics.PrimSurfSize.cy != Ctx->PostDisplay.Height ||
+                    srcMode->Format.Graphics.VisibleRegionSize.cx != Ctx->PostDisplay.Width ||
+                    srcMode->Format.Graphics.VisibleRegionSize.cy != Ctx->PostDisplay.Height ||
+                    srcMode->Format.Graphics.PixelValueAccessMode != D3DKMDT_PVAM_DIRECT ||
+                    (srcMode->Format.Graphics.Stride & 3u) != 0u ||
+                    srcMode->Format.Graphics.Stride > MAGI_MAX_POST_PITCH ||
+                    (ULONGLONG)srcMode->Format.Graphics.Stride < minStride ||
+                    !MagiIsSupportedPixelFormat(srcMode->Format.Graphics.PixelFormat)) {
+                    ok = FALSE;
+                }
+                srcIf->pfnReleaseModeInfo(hSrcSet, srcMode);
+            } else if (RequirePinnedModes) {
+                ok = FALSE;
+            }
+            vidPnIf->pfnReleaseSourceModeSet(hVidPn, hSrcSet);
+        } else if (RequirePinnedModes) {
+            ok = FALSE;
+        }
+        if (!ok) {
+            topoIf->pfnReleasePathInfo(hTopo, path);
+            *OutSupported = FALSE;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    /* Validate pinned target mode if present (or required during CommitVidPn). */
+    {
+        D3DKMDT_HVIDPNTARGETMODESET               hTgtSet = 0;
+        CONST DXGK_VIDPNTARGETMODESET_INTERFACE * tgtIf   = NULL;
+        CONST D3DKMDT_VIDPN_TARGET_MODE *         tgtMode = NULL;
+        BOOLEAN                                   ok      = TRUE;
+
+        status = vidPnIf->pfnAcquireTargetModeSet(hVidPn, MAGI_VIDPN_TARGET_ID, &hTgtSet, &tgtIf);
+        if (NT_SUCCESS(status) && tgtIf) {
+            NTSTATUS pinSt = tgtIf->pfnAcquirePinnedModeInfo(hTgtSet, &tgtMode);
+            if (NT_SUCCESS(pinSt) && tgtMode) {
+                if (tgtMode->VideoSignalInfo.ActiveSize.cx != Ctx->PostDisplay.Width ||
+                    tgtMode->VideoSignalInfo.ActiveSize.cy != Ctx->PostDisplay.Height) {
+                    ok = FALSE;
+                }
+                tgtIf->pfnReleaseModeInfo(hTgtSet, tgtMode);
+            } else if (RequirePinnedModes) {
+                ok = FALSE;
+            }
+            vidPnIf->pfnReleaseTargetModeSet(hVidPn, hTgtSet);
+        } else if (RequirePinnedModes) {
+            ok = FALSE;
+        }
+        if (!ok) {
+            topoIf->pfnReleasePathInfo(hTopo, path);
+            *OutSupported = FALSE;
+            return STATUS_SUCCESS;
+        }
+    }
+
+    topoIf->pfnReleasePathInfo(hTopo, path);
+    if (OutHasActivePath) {
+        *OutHasActivePath = TRUE;
+    }
+    *OutSupported = TRUE;
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS APIENTRY MagiIsSupportedVidPn(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_ISSUPPORTEDVIDPN * pIsSupportedVidPn)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)hAdapter;
-    CONST DXGK_VIDPN_INTERFACE * vidPnIf = NULL;
-    D3DKMDT_HVIDPNTOPOLOGY       hTopo = 0;
-    CONST DXGK_VIDPNTOPOLOGY_INTERFACE * topoIf = NULL;
-    SIZE_T                       numPaths = 0;
-    NTSTATUS                     status;
+    BOOLEAN           supported = FALSE;
+    NTSTATUS          status;
 
     if (!ctx || !pIsSupportedVidPn) {
         return STATUS_INVALID_PARAMETER;
@@ -239,34 +517,11 @@ NTSTATUS APIENTRY MagiIsSupportedVidPn(
     }
 
     pIsSupportedVidPn->IsVidPnSupported = FALSE;
-    if (pIsSupportedVidPn->hDesiredVidPn == 0) {
-        pIsSupportedVidPn->IsVidPnSupported = TRUE;
-        return STATUS_SUCCESS;
-    }
-
-    status = ctx->Dxgk.DxgkCbQueryVidPnInterface(
-        pIsSupportedVidPn->hDesiredVidPn,
-        DXGK_VIDPN_INTERFACE_VERSION_V1,
-        &vidPnIf);
-    if (!NT_SUCCESS(status) || !vidPnIf) {
-        return status;
-    }
-
-    status = vidPnIf->pfnGetTopology(pIsSupportedVidPn->hDesiredVidPn, &hTopo, &topoIf);
-    if (!NT_SUCCESS(status) || !topoIf) {
-        return status;
-    }
-
-    status = topoIf->pfnGetNumPathsFromSource(hTopo, MAGI_VIDPN_SOURCE_ID, &numPaths);
-    if (status == STATUS_GRAPHICS_SOURCE_NOT_IN_TOPOLOGY) {
-        pIsSupportedVidPn->IsVidPnSupported = TRUE;
-        return STATUS_SUCCESS;
-    }
+    status = MagiValidateVidPn(ctx, pIsSupportedVidPn->hDesiredVidPn, FALSE, &supported, NULL);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-
-    pIsSupportedVidPn->IsVidPnSupported = (numPaths <= 1u) ? TRUE : FALSE;
+    pIsSupportedVidPn->IsVidPnSupported = supported;
     return STATUS_SUCCESS;
 }
 
@@ -279,16 +534,15 @@ static NTSTATUS MagiPopulateNativeSourceModeSet(
     CONST DXGK_VIDPNSOURCEMODESET_INTERFACE *   srcIf = NULL;
     D3DKMDT_VIDPN_SOURCE_MODE *                 srcMode = NULL;
     D3DDDIFORMAT                                fmts[2];
-    ULONG                                       fmtCount = 1u;
+    ULONG                                       fmtCount = 2u;
     ULONG                                       f;
     NTSTATUS                                    status;
     UINT                                        w = Ctx->PostDisplay.Width;
     UINT                                        h = Ctx->PostDisplay.Height;
 
     /* Advertise exclusively 32-bit RGB modes (A8R8G8B8 preferred, X8R8G8B8 fallback) matching PresentDisplayOnly 4 Bpp. */
-    fmts[0]  = D3DDDIFMT_A8R8G8B8;
-    fmts[1]  = D3DDDIFMT_X8R8G8B8;
-    fmtCount = 2u;
+    fmts[0] = D3DDDIFMT_A8R8G8B8;
+    fmts[1] = D3DDDIFMT_X8R8G8B8;
 
     status = VidPnIf->pfnCreateNewSourceModeSet(hVidPn, MAGI_VIDPN_SOURCE_ID, &hSrcSet, &srcIf);
     if (!NT_SUCCESS(status)) {
@@ -309,7 +563,7 @@ static NTSTATUS MagiPopulateNativeSourceModeSet(
         srcMode->Format.Graphics.VisibleRegionSize    = srcMode->Format.Graphics.PrimSurfSize;
         srcMode->Format.Graphics.Stride               = Ctx->PostDisplay.Pitch;
         srcMode->Format.Graphics.PixelFormat          = fmts[f];
-        srcMode->Format.Graphics.ColorBasis           = D3DKMDT_CB_SCRGB;
+        srcMode->Format.Graphics.ColorBasis           = D3DKMDT_CB_SRGB;
         srcMode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
 
         status = srcIf->pfnAddMode(hSrcSet, srcMode);
@@ -434,27 +688,37 @@ NTSTATUS APIENTRY MagiEnumVidPnCofuncModality(
 
     while (path) {
         CONST D3DKMDT_VIDPN_PRESENT_PATH * nextPath = NULL;
-        BOOLEAN needSrc = (path->VidPnSourceId == MAGI_VIDPN_SOURCE_ID) &&
+        BOOLEAN validPath = (path->VidPnSourceId == MAGI_VIDPN_SOURCE_ID &&
+                             path->VidPnTargetId == MAGI_VIDPN_TARGET_ID &&
+                             MagiIsAllowedScaling(path->ContentTransformation.Scaling, TRUE) &&
+                             MagiIsAllowedRotation(path->ContentTransformation.Rotation, TRUE));
+        BOOLEAN isScalePivot = (pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_SCALING &&
+                                pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+                                pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
+        BOOLEAN isRotPivot   = (pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_ROTATION &&
+                                pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
+                                pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
+        BOOLEAN needSrc = validPath &&
                           !(pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_VIDPNSOURCE &&
                             pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId);
-        BOOLEAN needTgt = (path->VidPnTargetId == MAGI_VIDPN_TARGET_ID) &&
+        BOOLEAN needTgt = validPath &&
                           !(pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_VIDPNTARGET &&
                             pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
-        BOOLEAN updScale = (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED) &&
-                           !(pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_SCALING &&
-                             pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
-                             pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
-        BOOLEAN updRot   = (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED) &&
-                           !(pEnumCofuncModality->EnumPivotType == D3DKMDT_EPT_ROTATION &&
-                             pEnumCofuncModality->EnumPivot.VidPnSourceId == path->VidPnSourceId &&
-                             pEnumCofuncModality->EnumPivot.VidPnTargetId == path->VidPnTargetId);
+        BOOLEAN updScale = validPath && !isScalePivot &&
+                           (path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNPINNED ||
+                            path->ContentTransformation.Scaling == D3DKMDT_VPPS_NOTSPECIFIED ||
+                            path->ContentTransformation.Scaling == D3DKMDT_VPPS_UNINITIALIZED);
+        BOOLEAN updRot   = validPath && !isRotPivot &&
+                           (path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNPINNED ||
+                            path->ContentTransformation.Rotation == D3DKMDT_VPPR_NOTSPECIFIED ||
+                            path->ContentTransformation.Rotation == D3DKMDT_VPPR_UNINITIALIZED);
 
         if (needSrc) {
             D3DKMDT_HVIDPNSOURCEMODESET hCurSrc = 0;
             CONST DXGK_VIDPNSOURCEMODESET_INTERFACE * curSrcIf = NULL;
             if (NT_SUCCESS(vidPnIf->pfnAcquireSourceModeSet(hVidPn, path->VidPnSourceId, &hCurSrc, &curSrcIf))) {
                 CONST D3DKMDT_VIDPN_SOURCE_MODE * pinnedSrc = NULL;
-                if (NT_SUCCESS(curSrcIf->pfnAcquirePinnedModeInfo(hCurSrc, &pinnedSrc)) && pinnedSrc) {
+                if (curSrcIf && NT_SUCCESS(curSrcIf->pfnAcquirePinnedModeInfo(hCurSrc, &pinnedSrc)) && pinnedSrc) {
                     curSrcIf->pfnReleaseModeInfo(hCurSrc, pinnedSrc);
                     needSrc = FALSE;
                 }
@@ -474,7 +738,7 @@ NTSTATUS APIENTRY MagiEnumVidPnCofuncModality(
             CONST DXGK_VIDPNTARGETMODESET_INTERFACE * curTgtIf = NULL;
             if (NT_SUCCESS(vidPnIf->pfnAcquireTargetModeSet(hVidPn, path->VidPnTargetId, &hCurTgt, &curTgtIf))) {
                 CONST D3DKMDT_VIDPN_TARGET_MODE * pinnedTgt = NULL;
-                if (NT_SUCCESS(curTgtIf->pfnAcquirePinnedModeInfo(hCurTgt, &pinnedTgt)) && pinnedTgt) {
+                if (curTgtIf && NT_SUCCESS(curTgtIf->pfnAcquirePinnedModeInfo(hCurTgt, &pinnedTgt)) && pinnedTgt) {
                     curTgtIf->pfnReleaseModeInfo(hCurTgt, pinnedTgt);
                     needTgt = FALSE;
                 }
@@ -491,12 +755,15 @@ NTSTATUS APIENTRY MagiEnumVidPnCofuncModality(
 
         if (updScale || updRot) {
             D3DKMDT_VIDPN_PRESENT_PATH upd = *path;
-            /* Always populate BOTH ScalingSupport and RotationSupport on every pfnUpdatePathSupportInfo
-             * call so dxgkrnl never rejects a zeroed support mask when only one field was unpinned. */
-            RtlZeroMemory(&upd.ContentTransformation.ScalingSupport, sizeof(upd.ContentTransformation.ScalingSupport));
-            upd.ContentTransformation.ScalingSupport.Identity = 1u;
-            RtlZeroMemory(&upd.ContentTransformation.RotationSupport, sizeof(upd.ContentTransformation.RotationSupport));
-            upd.ContentTransformation.RotationSupport.Identity = 1u;
+            /* Never overwrite the enumeration pivot's support mask per WDK EnumVidPnCofuncModality rules. */
+            if (updScale) {
+                RtlZeroMemory(&upd.ContentTransformation.ScalingSupport, sizeof(upd.ContentTransformation.ScalingSupport));
+                upd.ContentTransformation.ScalingSupport.Identity = 1u;
+            }
+            if (updRot) {
+                RtlZeroMemory(&upd.ContentTransformation.RotationSupport, sizeof(upd.ContentTransformation.RotationSupport));
+                upd.ContentTransformation.RotationSupport.Identity = 1u;
+            }
             status = topoIf->pfnUpdatePathSupportInfo(hTopo, &upd);
             if (!NT_SUCCESS(status)) {
                 topoIf->pfnReleasePathInfo(hTopo, path);
@@ -518,49 +785,64 @@ NTSTATUS APIENTRY MagiEnumVidPnCofuncModality(
     return STATUS_SUCCESS;
 }
 
-static VOID MagiZeroFramebuffer(_In_ PMAGI_ADAPTER_CTX Ctx)
+/* ARM64 device-memory-safe framebuffer zeroing: never uses RtlZeroMemory (dc zva) on MmMapIoSpaceEx mappings. */
+static VOID MagiZeroFramebufferBuffer(
+    _In_ UCHAR * FbBase,
+    _In_ SIZE_T FbBytes,
+    _In_ BOOLEAN NonCached)
 {
-    if (!Ctx || !Ctx->FramebufferVa || Ctx->FramebufferBytes == 0u) {
+    SIZE_T off = 0u;
+
+    if (!FbBase || FbBytes == 0u) {
         return;
     }
-    if (!Ctx->FramebufferNonCached) {
-        RtlZeroMemory(Ctx->FramebufferVa, Ctx->FramebufferBytes);
-    } else {
-        /* Avoid RtlZeroMemory (dc zva) on ARM64 Device-nGnRnE (PAGE_NOCACHE) memory. */
-        SIZE_T           words = Ctx->FramebufferBytes / sizeof(ULONG);
-        SIZE_T           tail  = words * sizeof(ULONG);
-        SIZE_T           i;
-        volatile ULONG * dst   = (volatile ULONG *)Ctx->FramebufferVa;
-        volatile UCHAR * dstB  = (volatile UCHAR *)Ctx->FramebufferVa;
-        for (i = 0u; i < words; i++) {
-            WRITE_REGISTER_ULONG(&dst[i], 0u);
+
+    if (NonCached) {
+        while (off < FbBytes && ((((ULONG_PTR)(FbBase + off)) & 3u) != 0u)) {
+            WRITE_REGISTER_UCHAR((volatile UCHAR *)(FbBase + off), 0u);
+            off++;
         }
-        while (tail < Ctx->FramebufferBytes) {
-            WRITE_REGISTER_UCHAR(&dstB[tail], 0u);
-            tail++;
+        while (off + sizeof(ULONG) <= FbBytes) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(FbBase + off), 0u);
+            off += sizeof(ULONG);
+        }
+        while (off < FbBytes) {
+            WRITE_REGISTER_UCHAR((volatile UCHAR *)(FbBase + off), 0u);
+            off++;
+        }
+    } else {
+        while (off < FbBytes && ((((ULONG_PTR)(FbBase + off)) & 7u) != 0u)) {
+            *(volatile UCHAR *)(FbBase + off) = 0u;
+            off++;
+        }
+        while (off + sizeof(ULONGLONG) <= FbBytes) {
+            *(volatile ULONGLONG *)(FbBase + off) = 0ULL;
+            off += sizeof(ULONGLONG);
+        }
+        while (off + sizeof(ULONG) <= FbBytes) {
+            *(volatile ULONG *)(FbBase + off) = 0u;
+            off += sizeof(ULONG);
+        }
+        while (off < FbBytes) {
+            *(volatile UCHAR *)(FbBase + off) = 0u;
+            off++;
         }
     }
-#if defined(__aarch64__) || defined(_M_ARM64)
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    KeMemoryBarrier();
-#endif
+    MagiArm64DsbSy();
 }
 
-static VOID MagiCopyToFramebuffer(
-    _In_ PMAGI_ADAPTER_CTX Ctx,
+/* ARM64 device-memory-safe framebuffer copy: strictly naturally aligned stores (no unaligned wide stores). */
+static VOID MagiCopyToFramebufferBuffer(
+    _In_ UCHAR * FbBase,
+    _In_ BOOLEAN NonCached,
     _In_ SIZE_T DstOff,
     _In_ const UCHAR * Src,
     _In_ SIZE_T Len)
 {
-    UCHAR * dst = (UCHAR *)Ctx->FramebufferVa + DstOff;
-    if (!Ctx->FramebufferNonCached) {
-        RtlCopyMemory(dst, Src, Len);
-        return;
-    }
-    /* Handle arbitrary alignment + trailing bytes safely on ARM64 Device-nGnRnE memory. */
-    {
-        SIZE_T off = 0u;
+    UCHAR * dst = FbBase + DstOff;
+    SIZE_T  off = 0u;
+
+    if (NonCached) {
         while (off < Len && ((((ULONG_PTR)(dst + off)) & 3u) != 0u)) {
             WRITE_REGISTER_UCHAR((volatile UCHAR *)(dst + off), Src[off]);
             off++;
@@ -575,6 +857,27 @@ static VOID MagiCopyToFramebuffer(
             WRITE_REGISTER_UCHAR((volatile UCHAR *)(dst + off), Src[off]);
             off++;
         }
+    } else {
+        while (off < Len && ((((ULONG_PTR)(dst + off)) & 7u) != 0u)) {
+            *(volatile UCHAR *)(dst + off) = Src[off];
+            off++;
+        }
+        while (off + sizeof(ULONGLONG) <= Len) {
+            ULONGLONG val64;
+            RtlCopyMemory(&val64, Src + off, sizeof(ULONGLONG));
+            *(volatile ULONGLONG *)(dst + off) = val64;
+            off += sizeof(ULONGLONG);
+        }
+        while (off + sizeof(ULONG) <= Len) {
+            ULONG val32;
+            RtlCopyMemory(&val32, Src + off, sizeof(ULONG));
+            *(volatile ULONG *)(dst + off) = val32;
+            off += sizeof(ULONG);
+        }
+        while (off < Len) {
+            *(volatile UCHAR *)(dst + off) = Src[off];
+            off++;
+        }
     }
 }
 
@@ -583,18 +886,32 @@ NTSTATUS APIENTRY MagiSetVidPnSourceVisibility(
     _In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY * pSetVidPnSourceVisibility)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)hAdapter;
+    BOOLEAN           vis;
+
     if (!ctx || !pSetVidPnSourceVisibility) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    /* SetVidPnSourceVisibility: preserve UEFI GOP framebuffer until first PresentDisplayOnly arrives. */
-    ctx->SourceVisible = pSetVidPnSourceVisibility->Visible;
-    if (!ctx->SourceVisible && ctx->PresentCount > 0ULL && ctx->FramebufferVa && ctx->FramebufferBytes > 0u) {
-        MagiZeroFramebuffer(ctx);
+    if (pSetVidPnSourceVisibility->VidPnSourceId != MAGI_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
-    if (!ctx->LoggedVis) {
-        ctx->LoggedVis = TRUE;
-        MagiKmdRamoopsLog(ctx, ctx->SourceVisible ? "MAGIKMD: Vis=1\n" : "MAGIKMD: Vis=0\n");
+
+    vis = pSetVidPnSourceVisibility->Visible;
+
+    /* Serialize visibility + blanking against PresentDisplayOnly and MagiUnmapPostDisplay. */
+    ExAcquireFastMutex(&ctx->DisplayLock);
+    ctx->SourceVisible = vis;
+    /* Preserve UEFI GOP framebuffer until first PresentDisplayOnly arrives. */
+    if (!vis && ctx->DisplayActive && ctx->PresentCount > 0ULL &&
+        ctx->FramebufferVa && ctx->FramebufferBytes > 0u) {
+        MagiZeroFramebufferBuffer(
+            (UCHAR *)ctx->FramebufferVa,
+            ctx->FramebufferBytes,
+            ctx->FramebufferNonCached);
+    }
+    ExReleaseFastMutex(&ctx->DisplayLock);
+
+    if (InterlockedExchange(&ctx->LoggedVis, 1) == 0) {
+        MagiKmdRamoopsLog(ctx, vis ? "MAGIKMD: Vis=1\n" : "MAGIKMD: Vis=0\n");
     }
     return STATUS_SUCCESS;
 }
@@ -604,13 +921,34 @@ NTSTATUS APIENTRY MagiCommitVidPn(
     _In_ CONST DXGKARG_COMMITVIDPN * CONST pCommitVidPn)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)hAdapter;
+    BOOLEAN           supported = FALSE;
+    BOOLEAN           hasActivePath = FALSE;
+    NTSTATUS          status;
+
     if (!ctx || !pCommitVidPn) {
         return STATUS_INVALID_PARAMETER;
     }
-    ctx->VidPnCommitted = TRUE;
-    if (!ctx->LoggedCommit) {
-        ctx->LoggedCommit = TRUE;
-        MagiKmdRamoopsLog(ctx, "MAGIKMD: CommitVidPn OK\n");
+    if (pCommitVidPn->AffectedVidPnSourceId != D3DDDI_ID_ALL &&
+        pCommitVidPn->AffectedVidPnSourceId != MAGI_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    }
+
+    status = MagiValidateVidPn(ctx, pCommitVidPn->hFunctionalVidPn, TRUE, &supported, &hasActivePath);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (!supported) {
+        return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
+    }
+
+    {
+        BOOLEAN committed = (pCommitVidPn->hFunctionalVidPn != 0 && hasActivePath) ? TRUE : FALSE;
+        ExAcquireFastMutex(&ctx->DisplayLock);
+        ctx->VidPnCommitted = committed;
+        ExReleaseFastMutex(&ctx->DisplayLock);
+        if (committed && InterlockedExchange(&ctx->LoggedCommit, 1) == 0) {
+            MagiKmdRamoopsLog(ctx, "MAGIKMD: CommitVidPn OK\n");
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -619,9 +957,20 @@ NTSTATUS APIENTRY MagiUpdateActiveVidPnPresentPath(
     _In_ CONST HANDLE hAdapter,
     _In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH * CONST pUpdateActiveVidPnPresentPath)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (!pUpdateActiveVidPnPresentPath) {
+    CONST D3DKMDT_VIDPN_PRESENT_PATH * path;
+
+    if (!hAdapter || !pUpdateActiveVidPnPresentPath) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    path = &pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo;
+    if (path->VidPnSourceId != MAGI_VIDPN_SOURCE_ID ||
+        path->VidPnTargetId != MAGI_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+    }
+    if (!MagiIsAllowedScaling(path->ContentTransformation.Scaling, FALSE) ||
+        !MagiIsAllowedRotation(path->ContentTransformation.Rotation, FALSE)) {
+        return STATUS_GRAPHICS_PATH_CONTENT_GEOMETRY_TRANSFORMATION_NOT_SUPPORTED;
     }
     return STATUS_SUCCESS;
 }
@@ -638,6 +987,9 @@ NTSTATUS APIENTRY MagiRecommendMonitorModes(
 
     if (!ctx || !pRecommendMonitorModes || !pRecommendMonitorModes->pMonitorSourceModeSetInterface) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (pRecommendMonitorModes->VideoPresentTargetId != MAGI_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
     }
 
     w = ctx->PostDisplay.Width;
@@ -665,7 +1017,7 @@ NTSTATUS APIENTRY MagiRecommendMonitorModes(
     mode->ColorCoeffDynamicRanges.FirstChannel  = 8u;
     mode->ColorCoeffDynamicRanges.SecondChannel = 8u;
     mode->ColorCoeffDynamicRanges.ThirdChannel  = 8u;
-    mode->ColorCoeffDynamicRanges.FourthChannel = 8u;
+    mode->ColorCoeffDynamicRanges.FourthChannel = 0u;
     mode->Origin                                = D3DKMDT_MCO_DRIVER;
     mode->Preference                            = D3DKMDT_MP_PREFERRED;
 
@@ -689,7 +1041,12 @@ NTSTATUS APIENTRY MagiRecommendMonitorModes(
 }
 
 static VOID MagiBlitRectChecked(
-    _In_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ UCHAR * FbBase,
+    _In_ SIZE_T FbBytes,
+    _In_ BOOLEAN NonCached,
+    _In_ UINT Width,
+    _In_ UINT Height,
+    _In_ SIZE_T DstPitch,
     _In_ const UCHAR * SrcBase,
     _In_ LONG SrcPitch,
     _In_ ULONG Bpp,
@@ -701,16 +1058,15 @@ static VOID MagiBlitRectChecked(
     LONG    bottom;
     LONG    y;
     SIZE_T  rowBytes;
-    SIZE_T  dstPitch = (SIZE_T)Ctx->PostDisplay.Pitch;
 
-    if (!Ctx->FramebufferVa || !SrcBase || SrcPitch <= 0 || Bpp != 4u) {
+    if (!FbBase || !SrcBase || SrcPitch <= 0 || Bpp != 4u) {
         return;
     }
 
     left   = (R->left   < 0) ? 0 : R->left;
     top    = (R->top    < 0) ? 0 : R->top;
-    right  = (R->right  > (LONG)Ctx->PostDisplay.Width)  ? (LONG)Ctx->PostDisplay.Width  : R->right;
-    bottom = (R->bottom > (LONG)Ctx->PostDisplay.Height) ? (LONG)Ctx->PostDisplay.Height : R->bottom;
+    right  = (R->right  > (LONG)Width)  ? (LONG)Width  : R->right;
+    bottom = (R->bottom > (LONG)Height) ? (LONG)Height : R->bottom;
     /* Check left < right BEFORE casting right to SIZE_T so negative R->right never wraps around. */
     if (left >= right || top >= bottom) {
         return;
@@ -724,12 +1080,12 @@ static VOID MagiBlitRectChecked(
 
     rowBytes = (SIZE_T)(right - left) * (SIZE_T)Bpp;
     for (y = top; y < bottom; y++) {
-        SIZE_T dstOff = (SIZE_T)y * dstPitch + (SIZE_T)left * (SIZE_T)Bpp;
+        SIZE_T dstOff = (SIZE_T)y * DstPitch + (SIZE_T)left * (SIZE_T)Bpp;
         SIZE_T srcOff = (SIZE_T)y * (SIZE_T)SrcPitch + (SIZE_T)left * (SIZE_T)Bpp;
-        if (dstOff + rowBytes > Ctx->FramebufferBytes) {
+        if (dstOff + rowBytes > FbBytes) {
             break;
         }
-        MagiCopyToFramebuffer(Ctx, dstOff, SrcBase + srcOff, rowBytes);
+        MagiCopyToFramebufferBuffer(FbBase, NonCached, dstOff, SrcBase + srcOff, rowBytes);
     }
 }
 
@@ -739,30 +1095,41 @@ NTSTATUS APIENTRY MagiPresentDisplayOnly(
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)hAdapter;
     ULONG             i;
+    BOOLEAN           didBlit = FALSE;
+    BOOLEAN           firstPresent = FALSE;
 
     if (!ctx || !pPresentDisplayOnly) {
         return STATUS_INVALID_PARAMETER;
     }
-
-    if (InterlockedIncrement64((volatile LONG64 *)&ctx->PresentCount) == 1LL) {
-        MagiKmdRamoopsLog(ctx, "MAGIKMD: FirstPresent OK\n");
+    if (pPresentDisplayOnly->VidPnSourceId != MAGI_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
     }
-    if (!ctx->DisplayActive || !ctx->SourceVisible || !ctx->FramebufferVa || !pPresentDisplayOnly->pSource) {
-        if (InterlockedExchange(&ctx->LoggedPresentSkip, 1) == 0) {
-            MagiKmdRamoopsLog(ctx, "MAGIKMD: PresentSkip (inactive/hidden/null)\n");
-        }
-        return STATUS_SUCCESS;
+    if (pPresentDisplayOnly->Flags.Rotate) {
+        return STATUS_NOT_SUPPORTED;
     }
     if (pPresentDisplayOnly->BytesPerPixel != 4u || pPresentDisplayOnly->Pitch <= 0) {
-        if (InterlockedExchange(&ctx->LoggedPresentSkip, 1) == 0) {
-            MagiKmdRamoopsLog(ctx, "MAGIKMD: PresentSkip (bpp/pitch)\n");
-        }
-        return STATUS_SUCCESS;
+        return STATUS_INVALID_PARAMETER;
+    }
+    if ((pPresentDisplayOnly->NumMoves > 0u && !pPresentDisplayOnly->pMoves) ||
+        (pPresentDisplayOnly->NumDirtyRects > 0u && !pPresentDisplayOnly->pDirtyRect)) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    {
-        BOOLEAN hasMoves = (pPresentDisplayOnly->NumMoves > 0u && pPresentDisplayOnly->pMoves != NULL);
-        BOOLEAN hasDirty = (pPresentDisplayOnly->NumDirtyRects > 0u && pPresentDisplayOnly->pDirtyRect != NULL);
+    /* Hold DisplayLock across the entire framebuffer blit so MagiUnmapPostDisplay cannot unmap VA mid-copy.
+     * Per WDK KMDOD (BDD::PresentDisplayOnly), do NOT skip when SourceVisible == FALSE because dxgkrnl
+     * submits the initial/wake full frame before SetVidPnSourceVisibility(TRUE) and sends only incremental
+     * dirty/move deltas afterward. */
+    ExAcquireFastMutex(&ctx->DisplayLock);
+    if (ctx->DisplayActive && ctx->FramebufferVa &&
+        ctx->FramebufferBytes > 0u && pPresentDisplayOnly->pSource) {
+        UCHAR * fbBase    = (UCHAR *)ctx->FramebufferVa;
+        SIZE_T  fbBytes   = ctx->FramebufferBytes;
+        BOOLEAN nonCached = ctx->FramebufferNonCached;
+        UINT    w         = ctx->PostDisplay.Width;
+        UINT    h         = ctx->PostDisplay.Height;
+        SIZE_T  dstPitch  = (SIZE_T)ctx->PostDisplay.Pitch;
+        BOOLEAN hasMoves  = (pPresentDisplayOnly->NumMoves > 0u);
+        BOOLEAN hasDirty  = (pPresentDisplayOnly->NumDirtyRects > 0u);
 
         if (hasMoves || hasDirty) {
             /* Per WDK DXGKDDI_PRESENTDISPLAYONLY, process all Move dest rects before Dirty rects;
@@ -770,7 +1137,7 @@ NTSTATUS APIENTRY MagiPresentDisplayOnly(
             if (hasMoves) {
                 for (i = 0u; i < pPresentDisplayOnly->NumMoves; i++) {
                     MagiBlitRectChecked(
-                        ctx,
+                        fbBase, fbBytes, nonCached, w, h, dstPitch,
                         (const UCHAR *)pPresentDisplayOnly->pSource,
                         pPresentDisplayOnly->Pitch,
                         pPresentDisplayOnly->BytesPerPixel,
@@ -780,7 +1147,7 @@ NTSTATUS APIENTRY MagiPresentDisplayOnly(
             if (hasDirty) {
                 for (i = 0u; i < pPresentDisplayOnly->NumDirtyRects; i++) {
                     MagiBlitRectChecked(
-                        ctx,
+                        fbBase, fbBytes, nonCached, w, h, dstPitch,
                         (const UCHAR *)pPresentDisplayOnly->pSource,
                         pPresentDisplayOnly->Pitch,
                         pPresentDisplayOnly->BytesPerPixel,
@@ -791,24 +1158,32 @@ NTSTATUS APIENTRY MagiPresentDisplayOnly(
             RECT full;
             full.left   = 0;
             full.top    = 0;
-            full.right  = (LONG)ctx->PostDisplay.Width;
-            full.bottom = (LONG)ctx->PostDisplay.Height;
+            full.right  = (LONG)w;
+            full.bottom = (LONG)h;
             MagiBlitRectChecked(
-                ctx,
+                fbBase, fbBytes, nonCached, w, h, dstPitch,
                 (const UCHAR *)pPresentDisplayOnly->pSource,
                 pPresentDisplayOnly->Pitch,
                 pPresentDisplayOnly->BytesPerPixel,
                 &full);
         }
+
+        /* Drain ARM64 Normal Non-Cacheable / WC store buffer to DRAM so VOP2 DMA sees fresh pixels. */
+        MagiArm64DsbSy();
+        didBlit = TRUE;
+        if (InterlockedIncrement64((volatile LONG64 *)&ctx->PresentCount) == 1LL) {
+            firstPresent = TRUE;
+        }
     }
+    ExReleaseFastMutex(&ctx->DisplayLock);
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-    /* Drain ARM64 Normal Non-Cacheable / WC store buffer to DRAM so VOP2 DMA sees fresh pixels. */
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    KeMemoryBarrier();
-#endif
-
+    if (!didBlit) {
+        if (InterlockedExchange(&ctx->LoggedPresentSkip, 1) == 0) {
+            MagiKmdRamoopsLog(ctx, "MAGIKMD: PresentSkip (inactive/null)\n");
+        }
+    } else if (firstPresent) {
+        MagiKmdRamoopsLog(ctx, "MAGIKMD: FirstPresent OK\n");
+    }
     return STATUS_SUCCESS;
 }
 
@@ -816,9 +1191,14 @@ NTSTATUS APIENTRY MagiQueryVidPnHWCapability(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY * pVidPnHWCaps)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (!pVidPnHWCaps) {
+    if (!hAdapter || !pVidPnHWCaps) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (pVidPnHWCaps->SourceId != MAGI_VIDPN_SOURCE_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE;
+    }
+    if (pVidPnHWCaps->TargetId != MAGI_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
     }
     RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps, sizeof(pVidPnHWCaps->VidPnHWCaps));
     return STATUS_SUCCESS;
@@ -829,18 +1209,32 @@ NTSTATUS APIENTRY MagiStopDeviceAndReleasePostDisplayOwnership(
     _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
     _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo)
 {
-    PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
+    PMAGI_ADAPTER_CTX        ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
+    DXGK_DISPLAY_INFORMATION savedPost;
+    BOOLEAN                  active = FALSE;
 
     if (!ctx || !DisplayInfo) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (TargetId != MAGI_VIDPN_TARGET_ID && TargetId != D3DDDI_ID_UNINITIALIZED) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
 
-    if (ctx->DisplayActive) {
-        *DisplayInfo = ctx->PostDisplay;
+    ExAcquireFastMutex(&ctx->DisplayLock);
+    active    = ctx->DisplayActive;
+    savedPost = ctx->PostDisplay;
+    ExReleaseFastMutex(&ctx->DisplayLock);
+
+    if (active) {
+        /* Unconditionally restore VOP2 scanout to PostDisplay.PhysicAddress (idempotent) before release. */
+        if (ReadBooleanAcquire(&ctx->VopHwFlipActive) && savedPost.PhysicAddress.QuadPart > 0) {
+            (VOID)MagiVopFlipAddress(ctx, (ULONGLONG)savedPost.PhysicAddress.QuadPart);
+        }
+        *DisplayInfo = savedPost;
     } else {
         RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
     }
-    DisplayInfo->TargetId = TargetId;
+    DisplayInfo->TargetId = (TargetId == D3DDDI_ID_UNINITIALIZED) ? MAGI_VIDPN_TARGET_ID : TargetId;
     DisplayInfo->AcpiId   = 0u;
     MagiTeardownAdapterHardware(ctx);
     return STATUS_SUCCESS;
@@ -855,19 +1249,39 @@ NTSTATUS APIENTRY MagiSystemDisplayEnable(
     _Out_ D3DDDIFORMAT * ColorFormat)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
+    PVOID             fbVa;
+    SIZE_T            fbBytes;
+    ULONGLONG         physAddr;
 
-    UNREFERENCED_PARAMETER(TargetId);
     UNREFERENCED_PARAMETER(Flags);
     if (!ctx || !Width || !Height || !ColorFormat) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!ctx->DisplayActive || !ctx->FramebufferVa) {
+    if (TargetId != MAGI_VIDPN_TARGET_ID && TargetId != D3DDDI_ID_UNINITIALIZED) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+    if (!ReadBooleanAcquire(&ctx->DisplayActive)) {
+        return STATUS_UNSUCCESSFUL;
+    }
+    KeMemoryBarrier();
+    fbVa     = ctx->FramebufferVa;
+    fbBytes  = ctx->FramebufferBytes;
+    physAddr = (ctx->PostDisplay.PhysicAddress.QuadPart > 0)
+                   ? (ULONGLONG)ctx->PostDisplay.PhysicAddress.QuadPart
+                   : 0ULL;
+    if (!fbVa || fbBytes == 0u) {
         return STATUS_UNSUCCESSFUL;
     }
 
+    /* Unconditionally restore VOP2 scanout to PostDisplay.PhysicAddress at HIGH_LEVEL so BSOD pixels are visible. */
+    if (ReadBooleanAcquire(&ctx->VopHwFlipActive) && physAddr > 0ULL) {
+        (VOID)MagiVopFlipAddressDirectNoSync(ctx, physAddr);
+    }
+    ctx->SourceVisible = TRUE;
+
     *Width       = ctx->PostDisplay.Width;
     *Height      = ctx->PostDisplay.Height;
-    *ColorFormat = ctx->PostDisplay.ColorFormat;
+    *ColorFormat = D3DDDIFMT_A8R8G8B8;
     return STATUS_SUCCESS;
 }
 
@@ -881,45 +1295,61 @@ VOID APIENTRY MagiSystemDisplayWrite(
     _In_ UINT PositionY)
 {
     PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)MiniportDeviceContext;
+    UCHAR *           fbBase;
+    SIZE_T            fbBytes;
+    BOOLEAN           nonCached;
+    UINT              width;
+    UINT              height;
+    SIZE_T            dstPitch;
+    D3DDDIFORMAT      fmt;
     UINT              row;
     ULONG             bpp;
     SIZE_T            copyBytes;
     const UCHAR *     src = (const UCHAR *)Source;
 
-    if (!ctx || !ctx->DisplayActive || !ctx->FramebufferVa || !src) {
+    if (!ctx || !src || !ReadBooleanAcquire(&ctx->DisplayActive)) {
         return;
     }
-    bpp = MagiFormatBpp(ctx->PostDisplay.ColorFormat);
-    if (bpp == 0u) {
+    /* Acquire-barrier snapshot at HIGH_LEVEL (mutex cannot be acquired during bugcheck). */
+    KeMemoryBarrier();
+    fbBase    = (UCHAR *)ctx->FramebufferVa;
+    fbBytes   = ctx->FramebufferBytes;
+    nonCached = ctx->FramebufferNonCached;
+    width     = ctx->PostDisplay.Width;
+    height    = ctx->PostDisplay.Height;
+    dstPitch  = (SIZE_T)ctx->PostDisplay.Pitch;
+    fmt       = ctx->PostDisplay.ColorFormat;
+
+    if (!fbBase || fbBytes == 0u) {
         return;
     }
-    if (PositionX >= ctx->PostDisplay.Width || PositionY >= ctx->PostDisplay.Height) {
+    bpp = MagiFormatBpp(fmt);
+    if (bpp == 0u || PositionX >= width || PositionY >= height) {
         return;
     }
 
-    if (SourceWidth > ctx->PostDisplay.Width - PositionX) {
-        SourceWidth = ctx->PostDisplay.Width - PositionX;
+    if (SourceWidth > width - PositionX) {
+        SourceWidth = width - PositionX;
     }
-    if (SourceHeight > ctx->PostDisplay.Height - PositionY) {
-        SourceHeight = ctx->PostDisplay.Height - PositionY;
+    if (SourceHeight > height - PositionY) {
+        SourceHeight = height - PositionY;
     }
 
     copyBytes = (SIZE_T)SourceWidth * (SIZE_T)bpp;
     if (copyBytes > SourceStride) {
         copyBytes = SourceStride;
     }
+    if (copyBytes == 0u || SourceHeight == 0u) {
+        return;
+    }
 
     for (row = 0u; row < SourceHeight; row++) {
-        SIZE_T dstOff = (SIZE_T)(PositionY + row) * (SIZE_T)ctx->PostDisplay.Pitch
+        SIZE_T dstOff = (SIZE_T)(PositionY + row) * dstPitch
                       + (SIZE_T)PositionX * (SIZE_T)bpp;
-        if (dstOff + copyBytes > ctx->FramebufferBytes) {
+        if (dstOff + copyBytes > fbBytes) {
             break;
         }
-        MagiCopyToFramebuffer(ctx, dstOff, src + (SIZE_T)row * (SIZE_T)SourceStride, copyBytes);
+        MagiCopyToFramebufferBuffer(fbBase, nonCached, dstOff, src + (SIZE_T)row * (SIZE_T)SourceStride, copyBytes);
     }
-#if defined(__aarch64__) || defined(_M_ARM64)
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    KeMemoryBarrier();
-#endif
+    MagiArm64DsbSy();
 }
