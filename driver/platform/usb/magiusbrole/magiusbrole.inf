@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 KMDF 1.33 + UrsCx 1.0 USB Role-Switch Driver for Rockchip RK3562
+; Synopsys DWC3 Dual-Role Controller (DOOGEE U10, ACPI\RKCP0D10).
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USB
+ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
+Provider    = %MagiMfg%
+CatalogFile = magiusbrole.cat
+DriverVer   = 12/24/2026,0.1.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+magiusbrole.sys = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%MagiUsbRole.DeviceDesc% = MagiUsbRole_Inst, ACPI\RKCP0D10
+
+[MagiUsbRole_Inst.NTARM64]
+CopyFiles = MagiUsbRole_CopyFiles
+
+[MagiUsbRole_CopyFiles]
+magiusbrole.sys
+
+[MagiUsbRole_Inst.NTARM64.Services]
+AddService = magiusbrole, 0x00000002, MagiUsbRole_Service_Inst
+
+[MagiUsbRole_Service_Inst]
+DisplayName    = %MagiUsbRole.ServiceDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\magiusbrole.sys
+LoadOrderGroup = Base
+Dependencies   = urscx01000
+
+[MagiUsbRole_Inst.NTARM64.Wdf]
+KmdfService = magiusbrole, MagiUsbRole_WdfSect
+
+[MagiUsbRole_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+MagiMfg                 = "Magi (mali-wddm)"
+DiskName                = "Magi ARM64 USB Role-Switch Driver Media"
+MagiUsbRole.DeviceDesc  = "Magi Rockchip RK3562 USB Dual-Role Controller"
+MagiUsbRole.ServiceDesc = "Magi Rockchip RK3562 KMDF/UrsCx USB Role-Switch Driver"

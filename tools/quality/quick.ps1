@@ -141,8 +141,15 @@ $tests = @(
     @{
         Name = "magiwifi_test"
         Src  = @(
-            "driver\platform\net\magiwifi\magiwifi_sdio.c",
+            "driver\platform\net\magiwifi\magiwifi_proto.c",
             "driver\platform\net\magiwifi\test\magiwifi_test.c"
+        )
+    },
+    @{
+        Name = "magiusbrole_test"
+        Src  = @(
+            "driver\platform\usb\magiusbrole\magiusbrole_logic.c",
+            "driver\platform\usb\magiusbrole\test\magiusbrole_test.c"
         )
     },
     @{

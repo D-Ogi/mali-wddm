@@ -66,7 +66,7 @@ $panth  = Join-Path $OutDir "panther"
 if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
 New-Item -ItemType Directory -Force -Path `
     "$drvOut\rk3562emmc", "$drvOut\magikmd", "$drvOut\magitouch", `
-    "$drvOut\magisdio", "$drvOut\magiwifi", "$drvOut\magibt", $sys32, $panth | Out-Null
+    "$drvOut\magisdio", "$drvOut\magiwifi", "$drvOut\magibt", "$drvOut\magiusbrole", "$drvOut\magiusbfn", $sys32, $panth | Out-Null
 
 # 1. Boot-start eMMC storage driver
 Copy-Item "$BuildRoot\storage-arm64\package\*" "$drvOut\rk3562emmc\" -Force
@@ -98,11 +98,13 @@ if (Test-Path $panvkSmoke) {
     Copy-Item $panvkSmoke "$sys32\magi_vk_smoke.exe" -Force
 }
 
-# 3. Touch, Shared SDIO Bus, Wi-Fi, Bluetooth drivers
-Copy-Item "$BuildRoot\touch-arm64\package\*" "$drvOut\magitouch\" -Force
-Copy-Item "$BuildRoot\sdio-arm64\package\*"  "$drvOut\magisdio\" -Force
-Copy-Item "$BuildRoot\wifi-arm64\package\*"  "$drvOut\magiwifi\" -Force
-Copy-Item "$BuildRoot\bt-arm64\package\*"    "$drvOut\magibt\" -Force
+# 3. Touch, Shared SDIO Bus, Wi-Fi, Bluetooth, USB Role-Switch drivers
+Copy-Item "$BuildRoot\touch-arm64\package\*"   "$drvOut\magitouch\" -Force
+Copy-Item "$BuildRoot\sdio-arm64\package\*"    "$drvOut\magisdio\" -Force
+Copy-Item "$BuildRoot\wifi-arm64\package\*"    "$drvOut\magiwifi\" -Force
+Copy-Item "$BuildRoot\bt-arm64\package\*"      "$drvOut\magibt\" -Force
+Copy-Item "$BuildRoot\usbrole-arm64\package\*"    "$drvOut\magiusbrole\" -Force
+Copy-Item "$BuildRoot\usbrole-arm64\package-fn\*" "$drvOut\magiusbfn\" -Force
 
 # 4. Dual-boot switcher, GPU diagnostics CLI, test-signing cert, offline Unattend.xml, and local vendor firmware blobs
 Copy-Item "$BuildRoot\dualboot-arm64\MagiBootSwitch.exe" "$sys32\" -Force
@@ -136,7 +138,7 @@ foreach ($f in $binTargets) {
 }
 
 # 2. Generate .cat catalogs via WDK Inf2Cat.exe over the embedded-signed driver packages
-foreach ($pkg in @("rk3562emmc", "magikmd", "magitouch", "magisdio", "magiwifi", "magibt")) {
+foreach ($pkg in @("rk3562emmc", "magikmd", "magitouch", "magisdio", "magiwifi", "magibt", "magiusbrole", "magiusbfn")) {
     $pkgPath = Join-Path $drvOut $pkg
     Write-Host "==> Running Inf2Cat on $pkg..."
     $osArg = "/os:10_VB_ARM64,10_GE_ARM64"

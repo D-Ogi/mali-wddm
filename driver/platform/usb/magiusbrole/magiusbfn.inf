@@ -1,0 +1,35 @@
+; SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+;
+; Magi ARM64 USB Function Controller INF for Rockchip RK3562 Synopsys DWC3
+; (URS\RKCP0D10&FUNCTION). Delegates to inbox Microsoft ufxsynopsys.inf.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBFunctionController
+ClassGuid   = {bbbe8734-08fa-4966-b6a6-4e5ad010cdd7}
+Provider    = %MagiMfg%
+CatalogFile = magiusbfn.cat
+DriverVer   = 12/24/2026,0.1.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%MagiMfg% = Standard,NTARM64.10.0...22000
+
+[Standard.NTARM64.10.0...22000]
+%MagiUsbFn.DeviceDesc% = MagiUsbFn_Inst, URS\RKCP0D10&FUNCTION
+
+[MagiUsbFn_Inst.NTARM64]
+Include = ufxsynopsys.inf
+Needs   = ufxsynopsys.Install.NT
+
+[MagiUsbFn_Inst.NTARM64.HW]
+Include = ufxsynopsys.inf
+Needs   = ufxsynopsys.Install.NT.HW
+
+[MagiUsbFn_Inst.NTARM64.Services]
+Include = ufxsynopsys.inf
+Needs   = ufxsynopsys.Install.NT.Services
+
+[Strings]
+MagiMfg              = "Magi (mali-wddm)"
+MagiUsbFn.DeviceDesc = "Magi Rockchip RK3562 USB Function Controller (Synopsys DWC3)"

@@ -108,9 +108,19 @@ jobs:
           ./build/host-tests/magibt_test
 
           gcc -std=c11 -Wall -Wextra -Werror -pedantic \
-            driver/platform/net/magiwifi/magiwifi_sdio.c driver/platform/net/magiwifi/test/magiwifi_test.c \
+            driver/platform/bus/magisdio/magisdio_proto.c driver/platform/bus/magisdio/test/magisdio_test.c \
+            -o build/host-tests/magisdio_test
+          ./build/host-tests/magisdio_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/net/magiwifi/magiwifi_proto.c driver/platform/net/magiwifi/test/magiwifi_test.c \
             -o build/host-tests/magiwifi_test
           ./build/host-tests/magiwifi_test
+
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic \
+            driver/platform/usb/magiusbrole/magiusbrole_logic.c driver/platform/usb/magiusbrole/test/magiusbrole_test.c \
+            -o build/host-tests/magiusbrole_test
+          ./build/host-tests/magiusbrole_test
 
           gcc -std=c11 -Wall -Wextra -Werror -pedantic \
             driver/platform/dualboot/android_bcb.c driver/platform/dualboot/test/android_bcb_test.c \

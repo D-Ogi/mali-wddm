@@ -56,11 +56,13 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
         }
 
         /* Synopsys DWC3 USB DRD controller (0xfe500000, 4 MB, SPI 149 -> GSIV 181).
-         * Expose ACPI\INT3445 _CID so Windows inbox ufxsynopsys.sys + genericusbfn.sys bind in Device mode. */
+         * Binds magiusbrole.sys (UrsCx 1.0) exclusively on ACPI\RKCP0D10 (no _CID PNP0CA1
+         * so inbox urssynopsys.inf cannot outrank test-signed magiusbrole.inf). UrsCx spawns
+         * ACPI\PNP0D15 for Host (inbox USBXHCI.SYS) and URS\RKCP0D10&FUNCTION for Device
+         * (magiusbfn.inf delegating to inbox ufxsynopsys.sys). */
         Device (USB0)
         {
             Name (_HID, "RKCP0D10")
-            Name (_CID, "INT3445")
             Name (_UID, 0)
             Name (_CCA, 0)
             Method (_STA, 0, NotSerialized) { Return (0x0F) }
