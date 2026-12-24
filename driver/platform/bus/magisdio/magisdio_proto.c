@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
- * Pure-C11 SDIO CMD52/CMD53 encoder, CIS MANFID parser, SeekWave SWT6621S packet
- * framing/demux, port-mask isolation, and CP service ref-counting logic.
+ * Pure-C11 SDIO CMD52/CMD53 encoder, CIS MANFID parser, SeekWave SWT6621S (SV6160LITE)
+ * SDIO2 packet framing/demux, port-mask isolation, and CP service ref-counting logic.
  */
 #include "magisdio.h"
 
@@ -58,7 +58,7 @@ bool magisdio_parse_cis_manfid(const uint8_t * cis, uint32_t cis_len, uint16_t *
             continue;
         }
         link = cis[pos + 1u];
-        if ((uint32_t)link > cis_len - (pos + 2u)) {
+        if (link == 0xFFu || (uint32_t)link > cis_len - (pos + 2u)) {
             break;
         }
         if (code == 0x20u && link >= 4u) { /* CISTPL_MANFID */
@@ -79,6 +79,54 @@ bool magisdio_port_allowed(uint32_t allowed_mask, uint8_t port)
     return ((allowed_mask & (1u << port)) != 0u);
 }
 
+bool magisdio_is_ucom_port(uint8_t port)
+{
+    return (port == MAGI_SDIO_PORT_LOOPCHECK ||
+            port == MAGI_SDIO_PORT_BT_CMD ||
+            port == MAGI_SDIO_PORT_BT_AUDIO ||
+            port == MAGI_SDIO_PORT_BT_ISOC ||
+            port == MAGI_SDIO_PORT_BT_DATA);
+}
+
+bool magisdio_rx_slot_is_eof(const uint8_t * slot, uint32_t slot_len)
+{
+    if (!slot || slot_len < MAGI_SDIO_PKT_HDR_BYTES) {
+        return true;
+    }
+    return ((slot[2] & MAGI_SDIO_PKT_FLAG_EOF) != 0u);
+}
+
+uint32_t magisdio_rx_batch_bytes(uint32_t pkt_count)
+{
+    uint32_t clamped = pkt_count;
+    uint32_t raw_bytes;
+    if (clamped == 0u) {
+        clamped = 1u;
+    } else if (clamped > MAGI_SDIO_MAX_RX_BATCH) {
+        clamped = MAGI_SDIO_MAX_RX_BATCH;
+    }
+    raw_bytes = (clamped * MAGI_SDIO_SDIO2_SLOT_BYTES) + MAGI_SDIO_BLOCK_BYTES;
+    return (raw_bytes + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u);
+}
+
+uint32_t magisdio_rx_batch_next_count(const uint8_t * buf, uint32_t read_bytes)
+{
+    uint32_t off;
+    if (!buf || read_bytes < 4u) {
+        return 0u;
+    }
+    off = read_bytes - 4u;
+    return (uint32_t)buf[off] |
+           ((uint32_t)buf[off + 1u] << 8) |
+           ((uint32_t)buf[off + 2u] << 16) |
+           ((uint32_t)buf[off + 3u] << 24);
+}
+
+bool magisdio_rx_next_count_valid(uint32_t next_count)
+{
+    return (next_count <= MAGI_SDIO_MAX_RX_HINT);
+}
+
 uint32_t magisdio_frame_encode(
     uint8_t port,
     uint8_t flags,
@@ -88,33 +136,53 @@ uint32_t magisdio_frame_encode(
     uint32_t out_cap,
     bool pad_block_512)
 {
-    uint32_t raw_len;
-    uint32_t aligned_len;
+    uint32_t aligned_payload;
+    uint32_t frame_bytes;
+    uint32_t total_bytes;
 
     if (!payload || !out_buf || port >= MAGI_SDIO_MAX_PORTS ||
+        (flags & MAGI_SDIO_PKT_FLAG_EOF) != 0u ||
         payload_len == 0u || payload_len > MAGI_SDIO_MAX_PACKET_BYTES) {
         return 0u;
     }
 
-    raw_len = MAGI_SDIO_PKT_HDR_BYTES + payload_len;
+    aligned_payload = (payload_len + 3u) & ~3u;
+    frame_bytes     = MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + MAGI_SDIO_PKT_EOF_BYTES;
     if (pad_block_512) {
-        aligned_len = (raw_len + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u);
+        total_bytes = (frame_bytes + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u);
     } else {
-        aligned_len = (raw_len + 3u) & ~3u;
+        total_bytes = frame_bytes;
     }
-    if (aligned_len > out_cap || aligned_len > MAGI_SDIO_MAX_FRAME_BYTES) {
+    if (total_bytes > out_cap || total_bytes > MAGI_SDIO_MAX_FRAME_BYTES) {
         return 0u;
     }
 
-    out_buf[0] = (uint8_t)(payload_len & 0xFFu);
-    out_buf[1] = (uint8_t)((payload_len >> 8) & 0xFFu);
-    out_buf[2] = port;
-    out_buf[3] = flags;
+    /*
+     * SDIO2 TX 4-byte LE header: [aligned_len_lo, aligned_len_hi, flags, port].
+     * SeekWave SV6160LITE CP SDIO2 DMA advances by header.len from offset +4 to find the
+     * 4-byte EOF word (0x00800000), so header.len MUST be 4-byte aligned (upper-layer
+     * BT H4, Wi-Fi skw_msg, and Wi-Fi skw_tx_desc headers carry exact payload lengths).
+     */
+    out_buf[0] = (uint8_t)(aligned_payload & 0xFFu);
+    out_buf[1] = (uint8_t)((aligned_payload >> 8) & 0xFFu);
+    out_buf[2] = flags;
+    out_buf[3] = port;
+
     memcpy(out_buf + MAGI_SDIO_PKT_HDR_BYTES, payload, payload_len);
-    if (aligned_len > raw_len) {
-        memset(out_buf + raw_len, 0, aligned_len - raw_len);
+    if (aligned_payload > payload_len) {
+        memset(out_buf + MAGI_SDIO_PKT_HDR_BYTES + payload_len, 0, aligned_payload - payload_len);
     }
-    return aligned_len;
+
+    /* SDIO2 4-byte EOF trailer word: 0x00800000 LE = {0x00, 0x00, 0x80, 0x00}. */
+    out_buf[MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + 0u] = 0x00u;
+    out_buf[MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + 1u] = 0x00u;
+    out_buf[MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + 2u] = MAGI_SDIO_PKT_FLAG_EOF;
+    out_buf[MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + 3u] = 0x00u;
+
+    if (total_bytes > frame_bytes) {
+        memset(out_buf + frame_bytes, 0, total_bytes - frame_bytes);
+    }
+    return total_bytes;
 }
 
 bool magisdio_frame_decode(
@@ -125,30 +193,42 @@ bool magisdio_frame_decode(
     const uint8_t ** out_payload,
     uint32_t * out_payload_len)
 {
-    uint16_t payload_len;
-    uint8_t  port;
+    uint16_t raw_len;
     uint8_t  flags;
+    uint8_t  port;
 
     if (!frame || !out_port || !out_flags || !out_payload || !out_payload_len ||
         frame_len < MAGI_SDIO_PKT_HDR_BYTES) {
         return false;
     }
 
-    payload_len = (uint16_t)((uint16_t)frame[0] | ((uint16_t)frame[1] << 8));
-    port        = frame[2];
-    flags       = frame[3];
+    raw_len = (uint16_t)((uint16_t)frame[0] | ((uint16_t)frame[1] << 8));
+    flags   = frame[2];
+    port    = frame[3];
 
-    if (port >= MAGI_SDIO_MAX_PORTS ||
-        payload_len == 0u ||
-        (uint32_t)payload_len > MAGI_SDIO_MAX_PACKET_BYTES ||
-        (uint32_t)payload_len > (frame_len - MAGI_SDIO_PKT_HDR_BYTES)) {
+    if ((flags & MAGI_SDIO_PKT_FLAG_EOF) != 0u ||
+        port >= MAGI_SDIO_MAX_PORTS ||
+        raw_len == 0u ||
+        (uint32_t)raw_len > MAGI_SDIO_MAX_PACKET_BYTES ||
+        (uint32_t)raw_len > (frame_len - MAGI_SDIO_PKT_HDR_BYTES)) {
         return false;
+    }
+
+    if (magisdio_is_ucom_port(port)) {
+        if ((uint32_t)raw_len < MAGI_SDIO_UCOM_HDR_BYTES) {
+            return false;
+        }
+        *out_port        = port;
+        *out_flags       = flags;
+        *out_payload     = frame + MAGI_SDIO_PKT_HDR_BYTES + MAGI_SDIO_UCOM_HDR_BYTES;
+        *out_payload_len = (uint32_t)raw_len - MAGI_SDIO_UCOM_HDR_BYTES;
+        return true;
     }
 
     *out_port        = port;
     *out_flags       = flags;
     *out_payload     = frame + MAGI_SDIO_PKT_HDR_BYTES;
-    *out_payload_len = (uint32_t)payload_len;
+    *out_payload_len = (uint32_t)raw_len;
     return true;
 }
 
@@ -191,6 +271,27 @@ bool magisdio_svc_update(
         *out_hw_enabled = false;
     }
     return true;
+}
+
+uint8_t magisdio_svc_cmd_byte(MAGI_SDIO_SERVICE service, bool enable)
+{
+    uint32_t cmd;
+    if (service != MagiSdioServiceWifi && service != MagiSdioServiceBt) {
+        return 0u;
+    }
+    cmd = enable ? 0u : 1u;
+    return (uint8_t)(1u << (((uint32_t)service << 1) | cmd));
+}
+
+uint8_t magisdio_svc_mem_sel(MAGI_SDIO_SERVICE service)
+{
+    if (service == MagiSdioServiceWifi) {
+        return SKW_CP_MEM_SEL_WIFI;
+    }
+    if (service == MagiSdioServiceBt) {
+        return SKW_CP_MEM_SEL_BT;
+    }
+    return 0u;
 }
 
 uint8_t magisdio_svc_mask(const magisdio_svc_state_t * state)

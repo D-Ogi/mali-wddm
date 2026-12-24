@@ -7,8 +7,8 @@
  * Owns DW-MSHC MMIO, GSIV 89, RK3562 PERICRU/GPIO1_IOC/GPIO0 power-on, SWT6621S
  * firmware download (IRAM/DRAM/optional NV), CP service ref-counting, and CMD52/CMD53
  * logical-port mux/demux. Enumerates two dynamic child PDOs:
- *   - MAGISDIO\SKW6621_WIFI (ports 1, 4, 6; service 0)
- *   - MAGISDIO\SKW6621_BT   (ports 2, 3, 5; service 1)
+ *   - MAGISDIO\SKW6621_WIFI (ports 6, 7, 8; service 0)
+ *   - MAGISDIO\SKW6621_BT   (ports 2, 3, 4, 5; service 1)
  */
 
 #define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
@@ -18,10 +18,11 @@
 
 #include "magisdio.h"
 
-#define MAGI_SDIO_POOL_TAG       ((ULONG)'DSGM')
-#define MAGI_SDIO_TX_RING_SLOTS  16u
-#define MAGI_SDIO_CHILD_WIFI     0u
-#define MAGI_SDIO_CHILD_BT       1u
+#define MAGI_SDIO_POOL_TAG          ((ULONG)'DSGM')
+#define MAGI_SDIO_TX_RING_SLOTS     16u
+#define MAGI_SDIO_CHILD_WIFI        0u
+#define MAGI_SDIO_CHILD_BT          1u
+#define MAGI_SDIO_MS_TO_100NS(ms)   ((ULONGLONG)(ms) * 10000ULL)
 
 /* Dedicated 16 KB ramoops slice (0x0018C000..0x00190000, "KLGW") inside Android console-ramoops-0. */
 #define MAGI_SDIO_RAMOOPS_BASE   0x0018C000ULL
@@ -83,11 +84,16 @@ typedef struct _MAGI_SDIO_FDO_CTX {
     SIZE_T                SdioLen;
     volatile UCHAR *      Gpio0Base;
     SIZE_T                Gpio0Len;
+    volatile MAGI_SDIO_PRAM * RamoopsBase;
     BOOLEAN               IsRk3562Hw;
     BOOLEAN               HasInterruptResource;
+    BOOLEAN               NeedHardwareReinit;
     BOOLEAN               SdioDetected;
     BOOLEAN               FirmwareLoaded;
+    volatile LONG         CpReady;
     BOOLEAN               ChildrenEnumerated;
+    volatile LONG         RxIrqPending;
+    ULONG                 RxNextPktNum;
     USHORT                SdioVid;
     USHORT                SdioPid;
     ULONG                 ClockKhz;
@@ -99,6 +105,12 @@ typedef struct _MAGI_SDIO_FDO_CTX {
     PUCHAR                TxFrameBuf;
     PUCHAR                RxFrameBuf;
     PUCHAR                TxDrainBuf;
+    PUCHAR                FwDramBuf;
+    ULONG                 FwDramLen;
+    ULONG                 FwDramPadded;
+    PUCHAR                FwIramBuf;
+    ULONG                 FwIramLen;
+    ULONG                 FwIramPadded;
 } MAGI_SDIO_FDO_CTX, *PMAGI_SDIO_FDO_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_SDIO_FDO_CTX, MagiSdioGetFdoCtx)
@@ -126,7 +138,6 @@ static VOID SdioSleepMs(_In_ ULONG Ms)
 
 static VOID SdioRamoopsLog(_In_opt_ PMAGI_SDIO_FDO_CTX Fdo, _In_z_ const char * Msg)
 {
-    PHYSICAL_ADDRESS phys;
     volatile MAGI_SDIO_PRAM * buf;
     KIRQL oldIrql;
     SIZE_T i;
@@ -134,14 +145,9 @@ static VOID SdioRamoopsLog(_In_opt_ PMAGI_SDIO_FDO_CTX Fdo, _In_z_ const char * 
     if (!Fdo || !Fdo->IsRk3562Hw || !Msg || KeGetCurrentIrql() > DISPATCH_LEVEL) {
         return;
     }
-    phys.QuadPart = (LONGLONG)MAGI_SDIO_RAMOOPS_BASE;
-    buf = (volatile MAGI_SDIO_PRAM *)MmMapIoSpaceEx(
-        phys, MAGI_SDIO_RAMOOPS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
-    if (!buf) {
-        return;
-    }
     KeAcquireSpinLock(&g_MagiSdioRamoopsLock, &oldIrql);
-    {
+    buf = Fdo->RamoopsBase;
+    if (buf) {
         ULONG sig   = READ_REGISTER_ULONG((volatile ULONG *)&buf->Sig);
         ULONG start = READ_REGISTER_ULONG((volatile ULONG *)&buf->Start);
         ULONG size  = READ_REGISTER_ULONG((volatile ULONG *)&buf->Size);
@@ -173,7 +179,6 @@ static VOID SdioRamoopsLog(_In_opt_ PMAGI_SDIO_FDO_CTX Fdo, _In_z_ const char * 
         WRITE_REGISTER_ULONG((volatile ULONG *)&buf->Start, start);
     }
     KeReleaseSpinLock(&g_MagiSdioRamoopsLock, oldIrql);
-    MmUnmapIoSpace((PVOID)buf, MAGI_SDIO_RAMOOPS_SIZE);
 }
 
 static VOID SdioLogHex32(_In_opt_ PMAGI_SDIO_FDO_CTX Fdo, _In_z_ const char * Prefix, _In_ ULONG Val)
@@ -202,21 +207,95 @@ static VOID SdioLogHex32(_In_opt_ PMAGI_SDIO_FDO_CTX Fdo, _In_z_ const char * Pr
 
 static VOID SdioSetGpio0(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ ULONG Pin, _In_ BOOLEAN High)
 {
-    ULONG bit  = 1u << (Pin & 15u);
-    ULONG mask = bit << 16;
-    ULONG ddrOff = (Pin >= 16u) ? RK_GPIO_DDR_H : RK_GPIO_DDR_L;
-    ULONG drOff  = (Pin >= 16u) ? RK_GPIO_DR_H  : RK_GPIO_DR_L;
-    if (!Fdo->Gpio0Base) {
+    ULONG bit;
+    ULONG mask;
+    ULONG ddrOff;
+    ULONG drOff;
+    if (!Fdo->Gpio0Base || Pin >= 32u) {
         return;
     }
-    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0Base + ddrOff), mask | bit);
+    bit    = 1u << (Pin & 15u);
+    mask   = bit << 16;
+    ddrOff = (Pin >= 16u) ? RK_GPIO_DDR_H : RK_GPIO_DDR_L;
+    drOff  = (Pin >= 16u) ? RK_GPIO_DR_H  : RK_GPIO_DR_L;
+    /* Drive output data register BEFORE enabling output direction to avoid transient pin glitches. */
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0Base + drOff), mask | (High ? bit : 0u));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0Base + ddrOff), mask | bit);
+}
+
+static BOOLEAN DwMmcWaitReadyLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ BOOLEAN WaitDataBusy)
+{
+    ULONG     i;
+    ULONG     reg;
+    ULONGLONG deadline;
+    if (!Fdo->SdioBase) {
+        return FALSE;
+    }
+    for (i = 0u; i < 50u; i++) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_CMD_START) == 0u) {
+            break;
+        }
+        KeStallExecutionProcessor(1u);
+    }
+    reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+    if (reg == 0xFFFFFFFFu) {
+        return FALSE;
+    }
+    if ((reg & DWMMC_CMD_START) != 0u) {
+        deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(50u);
+        while (KeQueryInterruptTime() < deadline) {
+            SdioSleepMs(1u);
+            reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+            if (reg == 0xFFFFFFFFu) {
+                return FALSE;
+            }
+            if ((reg & DWMMC_CMD_START) == 0u) {
+                break;
+            }
+        }
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu || (reg & DWMMC_CMD_START) != 0u) {
+            return FALSE;
+        }
+    }
+    if (!WaitDataBusy) {
+        return TRUE;
+    }
+    for (i = 0u; i < 50u; i++) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_STATUS_DATA_BUSY) == 0u) {
+            return TRUE;
+        }
+        KeStallExecutionProcessor(1u);
+    }
+    deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(100u);
+    while (KeQueryInterruptTime() < deadline) {
+        SdioSleepMs(1u);
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_STATUS_DATA_BUSY) == 0u) {
+            return TRUE;
+        }
+    }
+    reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS));
+    return (reg != 0xFFFFFFFFu && (reg & DWMMC_STATUS_DATA_BUSY) == 0u) ? TRUE : FALSE;
 }
 
 static BOOLEAN DwMmcUpdateClockLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
 {
-    ULONG i;
-    if (!Fdo->SdioBase) {
+    ULONG     i;
+    ULONG     reg;
+    ULONGLONG deadline;
+    if (!DwMmcWaitReadyLocked(Fdo, TRUE)) {
         return FALSE;
     }
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMDARG), 0u);
@@ -224,19 +303,32 @@ static BOOLEAN DwMmcUpdateClockLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
         (volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD),
         DWMMC_CMD_START | DWMMC_CMD_UPD_CLK | DWMMC_CMD_WAIT_PRV);
     for (i = 0u; i < 50u; i++) {
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD)) & DWMMC_CMD_START) == 0u) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_CMD_START) == 0u) {
             return TRUE;
         }
         KeStallExecutionProcessor(1u);
     }
-    for (i = 0u; i < 50u; i++) {
+    deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(50u);
+    while (KeQueryInterruptTime() < deadline) {
         SdioSleepMs(1u);
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD)) & DWMMC_CMD_START) == 0u) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_CMD_START) == 0u) {
             return TRUE;
         }
     }
-    return FALSE;
+    reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+    return (reg != 0xFFFFFFFFu && (reg & DWMMC_CMD_START) == 0u) ? TRUE : FALSE;
 }
+
+static BOOLEAN DwMmcResetCtrlLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ ULONG ResetMask);
+static BOOLEAN DwMmcUpdateClockNoWaitPrvLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo);
 
 static BOOLEAN DwMmcSendCmdLocked(
     _In_ PMAGI_SDIO_FDO_CTX Fdo,
@@ -244,8 +336,11 @@ static BOOLEAN DwMmcSendCmdLocked(
     _In_ ULONG Arg,
     _Out_opt_ ULONG * Resp0)
 {
-    ULONG i;
-    if (!Fdo->SdioBase) {
+    ULONG     i;
+    ULONG     st;
+    ULONGLONG deadline;
+    BOOLEAN   waitPrv = ((CmdReg & DWMMC_CMD_WAIT_PRV) != 0u) ? TRUE : FALSE;
+    if (!DwMmcWaitReadyLocked(Fdo, waitPrv)) {
         return FALSE;
     }
     /* Preserve SDIO card interrupt status bit (BIT16) while clearing command status bits. */
@@ -254,24 +349,56 @@ static BOOLEAN DwMmcSendCmdLocked(
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD), CmdReg | DWMMC_CMD_START | DWMMC_CMD_USE_HOLD);
 
     for (i = 0u; i < 25u; i++) {
-        ULONG st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+        st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+        if (st == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((st & DWMMC_INT_ERR_MASK) != 0u) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), st & ~DWMMC_INT_SDIO);
+            goto cmd_fail;
+        }
         if ((st & DWMMC_INT_CD) != 0u) {
             if (Resp0) {
                 *Resp0 = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
             }
-            return ((st & DWMMC_INT_ERR_MASK) == 0u) ? TRUE : FALSE;
+            return TRUE;
         }
         KeStallExecutionProcessor(2u);
     }
-    for (i = 0u; i < 100u; i++) {
-        ULONG st;
+    deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(100u);
+    while (KeQueryInterruptTime() < deadline) {
         SdioSleepMs(1u);
         st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+        if (st == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((st & DWMMC_INT_ERR_MASK) != 0u) {
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), st & ~DWMMC_INT_SDIO);
+            goto cmd_fail;
+        }
         if ((st & DWMMC_INT_CD) != 0u) {
             if (Resp0) {
                 *Resp0 = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
             }
-            return ((st & DWMMC_INT_ERR_MASK) == 0u) ? TRUE : FALSE;
+            return TRUE;
+        }
+    }
+    st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+    if (st != 0xFFFFFFFFu && (st & DWMMC_INT_ERR_MASK) == 0u && (st & DWMMC_INT_CD) != 0u) {
+        if (Resp0) {
+            *Resp0 = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+        }
+        return TRUE;
+    }
+
+cmd_fail:
+    /* Recover wedged DW-MSHC command FSM (e.g., HLE or timeout with CMD_START latched). */
+    {
+        ULONG cmdReg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (cmdReg != 0xFFFFFFFFu && (cmdReg & DWMMC_CMD_START) != 0u) {
+            (VOID)DwMmcResetCtrlLocked(Fdo, 0x01u);
+            (VOID)DwMmcUpdateClockNoWaitPrvLocked(Fdo);
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
         }
     }
     return FALSE;
@@ -287,7 +414,7 @@ static BOOLEAN SdioCmd52Locked(
 {
     ULONG arg  = magisdio_cmd52_arg(Write ? true : false, Fn, false, Addr, Val);
     ULONG resp = 0u;
-    if (!DwMmcSendCmdLocked(Fdo, 52u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, arg, &resp)) {
+    if (!DwMmcSendCmdLocked(Fdo, 52u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC | DWMMC_CMD_WAIT_PRV, arg, &resp)) {
         return FALSE;
     }
     /* Reject bus fault or SDIO R5 error flags (COM_CRC/ILLEGAL_CMD/ERROR/FUNCTION_NUMBER/OUT_OF_RANGE). */
@@ -300,16 +427,19 @@ static BOOLEAN SdioCmd52Locked(
     return TRUE;
 }
 
-static BOOLEAN DwMmcResetFifoLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+static BOOLEAN DwMmcResetCtrlLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ ULONG ResetMask)
 {
     ULONG guard;
     ULONG ctrl;
 
+    if (!Fdo->SdioBase) {
+        return FALSE;
+    }
     if (Fdo->Interrupt && InterlockedCompareExchange(&Fdo->InterruptConnected, 1, 1) != 0) {
         WdfInterruptAcquireLock(Fdo->Interrupt);
         ctrl = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
         if (ctrl != 0xFFFFFFFFu) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL), ctrl | 0x02u);
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL), ctrl | ResetMask);
         }
         WdfInterruptReleaseLock(Fdo->Interrupt);
         if (ctrl == 0xFFFFFFFFu) {
@@ -320,21 +450,94 @@ static BOOLEAN DwMmcResetFifoLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
         if (ctrl == 0xFFFFFFFFu) {
             return FALSE;
         }
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL), ctrl | 0x02u);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL), ctrl | ResetMask);
     }
     for (guard = 0u; guard < 50u; guard++) {
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL)) & 0x02u) == 0u) {
+        ULONG reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & ResetMask) == 0u) {
             return TRUE;
         }
         KeStallExecutionProcessor(1u);
     }
-    for (guard = 0u; guard < 10u; guard++) {
+    {
+        ULONGLONG deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(20u);
+        ULONG     reg;
+        while (KeQueryInterruptTime() < deadline) {
+            SdioSleepMs(1u);
+            reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+            if (reg == 0xFFFFFFFFu) {
+                return FALSE;
+            }
+            if ((reg & ResetMask) == 0u) {
+                return TRUE;
+            }
+        }
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+        return (reg != 0xFFFFFFFFu && (reg & ResetMask) == 0u) ? TRUE : FALSE;
+    }
+}
+
+static BOOLEAN DwMmcResetFifoLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+{
+    return DwMmcResetCtrlLocked(Fdo, 0x02u);
+}
+
+/* Resync CIU clock registers without DWMMC_CMD_WAIT_PRV (safe after controller reset / stuck DAT0). */
+static BOOLEAN DwMmcUpdateClockNoWaitPrvLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+{
+    ULONG     i;
+    ULONG     reg;
+    ULONGLONG deadline;
+    if (!Fdo->SdioBase) {
+        return FALSE;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMDARG), 0u);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD),
+        DWMMC_CMD_START | DWMMC_CMD_UPD_CLK);
+    for (i = 0u; i < 50u; i++) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_CMD_START) == 0u) {
+            return TRUE;
+        }
+        KeStallExecutionProcessor(1u);
+    }
+    deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(50u);
+    while (KeQueryInterruptTime() < deadline) {
         SdioSleepMs(1u);
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL)) & 0x02u) == 0u) {
+        reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+        if (reg == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((reg & DWMMC_CMD_START) == 0u) {
             return TRUE;
         }
     }
-    return FALSE;
+    reg = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD));
+    return (reg != 0xFFFFFFFFu && (reg & DWMMC_CMD_START) == 0u) ? TRUE : FALSE;
+}
+
+/* Recover DW-MSHC controller/FIFO and abort an active SDIO Function 1 data phase after CMD53 failure. */
+static VOID SdioAbortFn1Locked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+{
+    ULONG arg;
+    ULONG resp = 0u;
+    if (!Fdo->SdioBase) {
+        return;
+    }
+    (VOID)DwMmcResetCtrlLocked(Fdo, 0x03u); /* controller + FIFO reset */
+    (VOID)DwMmcUpdateClockNoWaitPrvLocked(Fdo);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+    arg = magisdio_cmd52_arg(true, 0u, false, SKW_FN0_CCCR_IO_ABORT_REG, 0x01u);
+    /* Omit DWMMC_CMD_WAIT_PRV so IO_ABORT can terminate a stuck card data phase. */
+    (VOID)DwMmcSendCmdLocked(Fdo, 52u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, arg, &resp);
+    (VOID)DwMmcResetFifoLocked(Fdo);
 }
 
 static BOOLEAN SdioCmd53WriteLocked(
@@ -343,7 +546,8 @@ static BOOLEAN SdioCmd53WriteLocked(
     _In_ ULONG RegAddr,
     _In_reads_bytes_(TotalBytes) const UCHAR * Buf,
     _In_ ULONG TotalBytes,
-    _In_ BOOLEAN BlockMode)
+    _In_ BOOLEAN BlockMode,
+    _In_ BOOLEAN IncrAddr)
 {
     ULONG  totalWords;
     ULONG  arg;
@@ -355,7 +559,7 @@ static BOOLEAN SdioCmd53WriteLocked(
         return FALSE;
     }
     if (BlockMode) {
-        if ((TotalBytes % MAGI_SDIO_BLOCK_BYTES) != 0u || TotalBytes > (64u * MAGI_SDIO_BLOCK_BYTES)) {
+        if ((TotalBytes % MAGI_SDIO_BLOCK_BYTES) != 0u || TotalBytes > (511u * MAGI_SDIO_BLOCK_BYTES)) {
             return FALSE;
         }
         count = (USHORT)(TotalBytes / MAGI_SDIO_BLOCK_BYTES);
@@ -366,7 +570,7 @@ static BOOLEAN SdioCmd53WriteLocked(
         count = (USHORT)(TotalBytes & 0x1FFu);
     }
 
-    if (!DwMmcResetFifoLocked(Fdo)) {
+    if (!DwMmcWaitReadyLocked(Fdo, TRUE) || !DwMmcResetFifoLocked(Fdo)) {
         return FALSE;
     }
 
@@ -375,35 +579,34 @@ static BOOLEAN SdioCmd53WriteLocked(
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_BYTCNT), TotalBytes);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
 
-    arg = magisdio_cmd53_arg(true, Fn, BlockMode ? true : false, false, RegAddr, count);
+    arg = magisdio_cmd53_arg(true, Fn, BlockMode ? true : false, IncrAddr ? true : false, RegAddr, count);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMDARG), arg);
     WRITE_REGISTER_ULONG(
         (volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD),
-        53u | DWMMC_CMD_START | DWMMC_CMD_USE_HOLD | DWMMC_CMD_RESP_EXP |
-        DWMMC_CMD_CHK_CRC | DWMMC_CMD_DATA_EXP | DWMMC_CMD_WRITE);
+        53u | DWMMC_CMD_START | DWMMC_CMD_USE_HOLD | DWMMC_CMD_WAIT_PRV |
+        DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC | DWMMC_CMD_DATA_EXP | DWMMC_CMD_WRITE);
 
     guard = 0u;
     {
-        BOOLEAN cdChecked = FALSE;
-        while (w < totalWords && guard < 200u) {
+        BOOLEAN   cdChecked = FALSE;
+        ULONGLONG xferDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(1000u);
+        ULONGLONG fifoDeadline = 0ULL;
+        ULONGLONG dtoDeadline;
+        while (w < totalWords) {
             ULONG st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS));
             if (st == 0xFFFFFFFFu) {
-                return FALSE;
+                goto abort_fail;
             }
             if (!cdChecked) {
                 ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
                 if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
-                    if (ints != 0xFFFFFFFFu) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-                    }
-                    return FALSE;
+                    goto abort_fail;
                 }
                 if ((ints & DWMMC_INT_CD) != 0u) {
                     ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
                     cdChecked = TRUE;
                     if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-                        return FALSE;
+                        goto abort_fail;
                     }
                 }
             }
@@ -412,61 +615,94 @@ static BOOLEAN SdioCmd53WriteLocked(
                 RtlCopyMemory(&val, Buf + (w * 4u), sizeof(val));
                 WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_DATA), val);
                 w++;
-                guard = 0u;
+                guard        = 0u;
+                fifoDeadline = 0ULL;
+                if ((w & 63u) == 0u && KeQueryInterruptTime() >= xferDeadline) {
+                    goto abort_fail;
+                }
             } else {
                 ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
                 if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
-                    if (ints != 0xFFFFFFFFu) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-                    }
-                    return FALSE;
+                    goto abort_fail;
                 }
                 guard++;
                 if (guard <= 40u) {
                     KeStallExecutionProcessor(1u);
                 } else {
+                    ULONGLONG now = KeQueryInterruptTime();
+                    if (now >= xferDeadline) {
+                        goto abort_fail;
+                    }
+                    if (fifoDeadline == 0ULL) {
+                        fifoDeadline = now + MAGI_SDIO_MS_TO_100NS(250u);
+                    } else if (now >= fifoDeadline) {
+                        goto abort_fail;
+                    }
                     SdioSleepMs(1u);
                 }
             }
         }
-    }
-    if (w < totalWords) {
-        return FALSE;
+
+        for (guard = 0u; guard < 25u; guard++) {
+            ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
+                goto abort_fail;
+            }
+            if (!cdChecked && (ints & DWMMC_INT_CD) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                cdChecked = TRUE;
+                if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
+                    goto abort_fail;
+                }
+            }
+            if ((ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+                goto abort_fail;
+            }
+            KeStallExecutionProcessor(2u);
+        }
+        dtoDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(250u);
+        while (KeQueryInterruptTime() < dtoDeadline) {
+            ULONG ints;
+            SdioSleepMs(1u);
+            ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
+                goto abort_fail;
+            }
+            if (!cdChecked && (ints & DWMMC_INT_CD) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                cdChecked = TRUE;
+                if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
+                    goto abort_fail;
+                }
+            }
+            if ((ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+                goto abort_fail;
+            }
+        }
+        {
+            ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints != 0xFFFFFFFFu && (ints & DWMMC_INT_ERR_MASK) == 0u && (ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+            }
+        }
     }
 
-    for (guard = 0u; guard < 25u; guard++) {
-        ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
-        if (ints == 0xFFFFFFFFu) {
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_ERR_MASK) != 0u) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_DTO) != 0u) {
-            ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-            return (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) ? TRUE : FALSE;
-        }
-        KeStallExecutionProcessor(2u);
-    }
-    for (guard = 0u; guard < 400u; guard++) {
-        ULONG ints;
-        SdioSleepMs(1u);
-        ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
-        if (ints == 0xFFFFFFFFu) {
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_ERR_MASK) != 0u) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_DTO) != 0u) {
-            ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-            return (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) ? TRUE : FALSE;
-        }
-    }
+abort_fail:
+    SdioAbortFn1Locked(Fdo);
     return FALSE;
 }
 
@@ -476,7 +712,8 @@ static BOOLEAN SdioCmd53ReadLocked(
     _In_ ULONG RegAddr,
     _Out_writes_bytes_(TotalBytes) UCHAR * Buf,
     _In_ ULONG TotalBytes,
-    _In_ BOOLEAN BlockMode)
+    _In_ BOOLEAN BlockMode,
+    _In_ BOOLEAN IncrAddr)
 {
     ULONG  totalWords;
     ULONG  arg;
@@ -488,7 +725,7 @@ static BOOLEAN SdioCmd53ReadLocked(
         return FALSE;
     }
     if (BlockMode) {
-        if ((TotalBytes % MAGI_SDIO_BLOCK_BYTES) != 0u || TotalBytes > (64u * MAGI_SDIO_BLOCK_BYTES)) {
+        if ((TotalBytes % MAGI_SDIO_BLOCK_BYTES) != 0u || TotalBytes > (511u * MAGI_SDIO_BLOCK_BYTES)) {
             return FALSE;
         }
         count = (USHORT)(TotalBytes / MAGI_SDIO_BLOCK_BYTES);
@@ -499,7 +736,7 @@ static BOOLEAN SdioCmd53ReadLocked(
         count = (USHORT)(TotalBytes & 0x1FFu);
     }
 
-    if (!DwMmcResetFifoLocked(Fdo)) {
+    if (!DwMmcWaitReadyLocked(Fdo, TRUE) || !DwMmcResetFifoLocked(Fdo)) {
         return FALSE;
     }
 
@@ -508,35 +745,34 @@ static BOOLEAN SdioCmd53ReadLocked(
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_BYTCNT), TotalBytes);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
 
-    arg = magisdio_cmd53_arg(false, Fn, BlockMode ? true : false, false, RegAddr, count);
+    arg = magisdio_cmd53_arg(false, Fn, BlockMode ? true : false, IncrAddr ? true : false, RegAddr, count);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CMDARG), arg);
     WRITE_REGISTER_ULONG(
         (volatile ULONG *)(Fdo->SdioBase + DWMMC_CMD),
-        53u | DWMMC_CMD_START | DWMMC_CMD_USE_HOLD | DWMMC_CMD_RESP_EXP |
-        DWMMC_CMD_CHK_CRC | DWMMC_CMD_DATA_EXP);
+        53u | DWMMC_CMD_START | DWMMC_CMD_USE_HOLD | DWMMC_CMD_WAIT_PRV |
+        DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC | DWMMC_CMD_DATA_EXP);
 
     guard = 0u;
     {
-        BOOLEAN cdChecked = FALSE;
-        while (w < totalWords && guard < 200u) {
+        BOOLEAN   cdChecked = FALSE;
+        ULONGLONG xferDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(1000u);
+        ULONGLONG fifoDeadline = 0ULL;
+        ULONGLONG dtoDeadline;
+        while (w < totalWords) {
             ULONG st = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS));
             if (st == 0xFFFFFFFFu) {
-                return FALSE;
+                goto abort_fail;
             }
             if (!cdChecked) {
                 ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
                 if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
-                    if (ints != 0xFFFFFFFFu) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-                    }
-                    return FALSE;
+                    goto abort_fail;
                 }
                 if ((ints & DWMMC_INT_CD) != 0u) {
                     ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
                     cdChecked = TRUE;
                     if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-                        return FALSE;
+                        goto abort_fail;
                     }
                 }
             }
@@ -544,69 +780,243 @@ static BOOLEAN SdioCmd53ReadLocked(
                 ULONG val = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_DATA));
                 RtlCopyMemory(Buf + (w * 4u), &val, sizeof(val));
                 w++;
-                guard = 0u;
+                guard        = 0u;
+                fifoDeadline = 0ULL;
+                if ((w & 63u) == 0u && KeQueryInterruptTime() >= xferDeadline) {
+                    goto abort_fail;
+                }
             } else {
                 ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
                 if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
-                    if (ints != 0xFFFFFFFFu) {
-                        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-                    }
-                    return FALSE;
+                    goto abort_fail;
                 }
                 guard++;
                 if (guard <= 40u) {
                     KeStallExecutionProcessor(1u);
                 } else {
+                    ULONGLONG now = KeQueryInterruptTime();
+                    if (now >= xferDeadline) {
+                        goto abort_fail;
+                    }
+                    if (fifoDeadline == 0ULL) {
+                        fifoDeadline = now + MAGI_SDIO_MS_TO_100NS(250u);
+                    } else if (now >= fifoDeadline) {
+                        goto abort_fail;
+                    }
                     SdioSleepMs(1u);
                 }
             }
         }
-    }
-    if (w < totalWords) {
-        return FALSE;
+
+        for (guard = 0u; guard < 25u; guard++) {
+            ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
+                goto abort_fail;
+            }
+            if (!cdChecked && (ints & DWMMC_INT_CD) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                cdChecked = TRUE;
+                if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
+                    goto abort_fail;
+                }
+            }
+            if ((ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+                goto abort_fail;
+            }
+            KeStallExecutionProcessor(2u);
+        }
+        dtoDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(250u);
+        while (KeQueryInterruptTime() < dtoDeadline) {
+            ULONG ints;
+            SdioSleepMs(1u);
+            ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints == 0xFFFFFFFFu || (ints & DWMMC_INT_ERR_MASK) != 0u) {
+                goto abort_fail;
+            }
+            if (!cdChecked && (ints & DWMMC_INT_CD) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                cdChecked = TRUE;
+                if (resp == 0xFFFFFFFFu || (resp & 0xCB00u) != 0u) {
+                    goto abort_fail;
+                }
+            }
+            if ((ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+                goto abort_fail;
+            }
+        }
+        {
+            ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+            if (ints != 0xFFFFFFFFu && (ints & DWMMC_INT_ERR_MASK) == 0u && (ints & DWMMC_INT_DTO) != 0u) {
+                ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
+                WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
+                if (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) {
+                    return TRUE;
+                }
+            }
+        }
     }
 
-    for (guard = 0u; guard < 25u; guard++) {
-        ULONG ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
-        if (ints == 0xFFFFFFFFu) {
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_ERR_MASK) != 0u) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_DTO) != 0u) {
-            ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-            return (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) ? TRUE : FALSE;
-        }
-        KeStallExecutionProcessor(2u);
-    }
-    for (guard = 0u; guard < 100u; guard++) {
-        ULONG ints;
-        SdioSleepMs(1u);
-        ints = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
-        if (ints == 0xFFFFFFFFu) {
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_ERR_MASK) != 0u) {
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ints & ~DWMMC_INT_SDIO);
-            return FALSE;
-        }
-        if ((ints & DWMMC_INT_DTO) != 0u) {
-            ULONG resp = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RESP0));
-            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), ~DWMMC_INT_SDIO);
-            return (resp != 0xFFFFFFFFu && (resp & 0xCB00u) == 0u) ? TRUE : FALSE;
-        }
-    }
+abort_fail:
+    SdioAbortFn1Locked(Fdo);
     return FALSE;
 }
 
-static BOOLEAN SkwDownloadBlobLocked(
+static BOOLEAN SkwSetSramAddressLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ ULONG Addr)
+{
+    return SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_SRAM_ADDR0_REG, (UCHAR)(Addr & 0xFFu), NULL) &&
+           SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_SRAM_ADDR1_REG, (UCHAR)((Addr >> 8) & 0xFFu), NULL) &&
+           SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_SRAM_ADDR2_REG, (UCHAR)((Addr >> 16) & 0xFFu), NULL) &&
+           SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_SRAM_ADDR3_REG, (UCHAR)((Addr >> 24) & 0xFFu), NULL);
+}
+
+static BOOLEAN SkwSramReadLocked(
     _In_ PMAGI_SDIO_FDO_CTX Fdo,
+    _In_ ULONG Addr,
+    _Out_writes_bytes_(Len) UCHAR * Buf,
+    _In_ ULONG Len)
+{
+    BOOLEAN blockMode = (Len > MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
+    if (!Buf || Len == 0u || (Len & 3u) != 0u ||
+        (blockMode && (Len % MAGI_SDIO_BLOCK_BYTES) != 0u)) {
+        return FALSE;
+    }
+    if (!SkwSetSramAddressLocked(Fdo, Addr)) {
+        return FALSE;
+    }
+    return SdioCmd53ReadLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf, Len, blockMode, TRUE);
+}
+
+static BOOLEAN SkwSramWriteLocked(
+    _In_ PMAGI_SDIO_FDO_CTX Fdo,
+    _In_ ULONG Addr,
+    _In_reads_bytes_(Len) const UCHAR * Buf,
+    _In_ ULONG Len)
+{
+    BOOLEAN blockMode = (Len > MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
+    if (!Buf || Len == 0u || (Len & 3u) != 0u ||
+        (blockMode && (Len % MAGI_SDIO_BLOCK_BYTES) != 0u)) {
+        return FALSE;
+    }
+    if (!SkwSetSramAddressLocked(Fdo, Addr)) {
+        return FALSE;
+    }
+    return SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf, Len, blockMode, TRUE);
+}
+
+static BOOLEAN SkwSramPowerOnLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+{
+    UCHAR chipId[16];
+    ULONG val = 0u;
+
+    RtlZeroMemory(chipId, sizeof(chipId));
+    if (SkwSramReadLocked(Fdo, SKW_SRAM_CHIP_ID_ADDR, chipId, sizeof(chipId))) {
+        char msg[48];
+        ULONG i;
+        ULONG n = 0u;
+        const char pfx[] = "MAGISDIO: CHIP=";
+        for (i = 0u; pfx[i] != '\0' && n < (sizeof(msg) - 2u); i++) {
+            msg[n++] = pfx[i];
+        }
+        for (i = 0u; i < sizeof(chipId) && n < (sizeof(msg) - 2u); i++) {
+            if (chipId[i] < 0x20u || chipId[i] > 0x7Eu) {
+                break;
+            }
+            msg[n++] = (char)chipId[i];
+        }
+        msg[n++] = '\n';
+        msg[n]   = '\0';
+        SdioRamoopsLog(Fdo, msg);
+    }
+
+    /* Enable CP SRAM clock/service domain (0x40100000 |= 0x300), wait 10 ms, then power on SMEM (0x40108000 &= ~0xC). */
+    if (!SkwSramReadLocked(Fdo, SKW_SRAM_SVC_EN_ADDR, (UCHAR *)&val, sizeof(val))) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: SRAM 0x40100000 read fail\n");
+        return FALSE;
+    }
+    val |= 0x00000300u;
+    if (!SkwSramWriteLocked(Fdo, SKW_SRAM_SVC_EN_ADDR, (const UCHAR *)&val, sizeof(val))) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: SRAM 0x40100000 write fail\n");
+        return FALSE;
+    }
+    SdioSleepMs(10u);
+
+    val = 0u;
+    if (!SkwSramReadLocked(Fdo, SKW_SRAM_SMEM_PWR_ADDR, (UCHAR *)&val, sizeof(val))) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: SRAM 0x40108000 read fail\n");
+        return FALSE;
+    }
+    if ((val & 0x0000000Cu) != 0u) {
+        val &= ~0x0000000Cu;
+        if (!SkwSramWriteLocked(Fdo, SKW_SRAM_SMEM_PWR_ADDR, (const UCHAR *)&val, sizeof(val))) {
+            SdioRamoopsLog(Fdo, "MAGISDIO: SRAM 0x40108000 write fail\n");
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN SkwPowerOnServiceMemLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ MAGI_SDIO_SERVICE Service)
+{
+    UCHAR sel = magisdio_svc_mem_sel(Service);
+    ULONG attempt;
+    ULONG maxAttempts;
+
+    if (sel == 0u) {
+        return FALSE;
+    }
+    /* If CP LOOPCHECK has not yet been observed after boot/resume, allow bounded retries while CP initializes. */
+    maxAttempts = (InterlockedCompareExchange(&Fdo->CpReady, 1, 1) != 0) ? 1u : 3u;
+    for (attempt = 0u; attempt < maxAttempts; attempt++) {
+        UCHAR oldAck = 0u;
+        UCHAR curAck = 0u;
+
+        if (attempt > 0u) {
+            SdioSleepMs(50u);
+        }
+        if (!SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_MEM_PWR_ACK_REG, 0u, &oldAck)) {
+            return FALSE;
+        }
+        if (!SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_MEM_PWR_SEL_REG, sel, NULL) ||
+            !SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_SVC_CMD_REG, SKW_CP_SVC_CMD_MEM_POWERON, NULL)) {
+            return FALSE;
+        }
+        {
+            ULONGLONG ackDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(50u);
+            for (;;) {
+                if (!SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_MEM_PWR_ACK_REG, 0u, &curAck)) {
+                    return FALSE;
+                }
+                if (curAck != oldAck) {
+                    InterlockedExchange(&Fdo->CpReady, 1);
+                    return TRUE;
+                }
+                if (KeQueryInterruptTime() >= ackDeadline) {
+                    break;
+                }
+                SdioSleepMs(1u);
+            }
+        }
+    }
+    SdioRamoopsLog(Fdo, "MAGISDIO: SVC mem poweron timeout\n");
+    return FALSE;
+}
+
+/* Load a firmware image from disk into NonPagedPool once in PrepareHardware (never in D0Entry). */
+static BOOLEAN SkwCacheFirmwareBlob(
     _In_ PCWSTR Path,
-    _In_ ULONG TargetAddr,
-    _Out_ ULONG * OutBytes)
+    _Outptr_result_maybenull_ PUCHAR * OutBuf,
+    _Out_ ULONG * OutLen,
+    _Out_ ULONG * OutPadded)
 {
     UNICODE_STRING            uPath;
     OBJECT_ATTRIBUTES         oa;
@@ -615,12 +1025,14 @@ static BOOLEAN SkwDownloadBlobLocked(
     FILE_STANDARD_INFORMATION fsi;
     PUCHAR                    buf = NULL;
     NTSTATUS                  st;
-    ULONG                     len;
-    ULONG                     padded;
-    ULONG                     off;
+    ULONG                     len = 0u;
+    ULONG                     padded = 0u;
     BOOLEAN                   ok = FALSE;
 
-    *OutBytes = 0u;
+    *OutBuf    = NULL;
+    *OutLen    = 0u;
+    *OutPadded = 0u;
+
     RtlInitUnicodeString(&uPath, Path);
     InitializeObjectAttributes(&oa, &uPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     st = ZwCreateFile(
@@ -643,79 +1055,121 @@ static BOOLEAN SkwDownloadBlobLocked(
     st = ZwQueryInformationFile(hFile, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
     if (NT_SUCCESS(st) && fsi.EndOfFile.QuadPart > 0 && fsi.EndOfFile.QuadPart <= 512 * 1024) {
         len    = (ULONG)fsi.EndOfFile.QuadPart;
-        padded = (len + 511u) & ~511u;
+        padded = (len + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u);
         buf    = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, padded, MAGI_SDIO_POOL_TAG);
         if (buf) {
             st = ZwReadFile(hFile, NULL, NULL, NULL, &iosb, buf, len, NULL, NULL);
             if (NT_SUCCESS(st) && iosb.Information == len) {
-                ok = TRUE;
-                for (off = 0u; off < padded; off += 16384u) {
-                    ULONG chunk = ((padded - off) > 16384u) ? 16384u : (padded - off);
-                    ULONG addr  = TargetAddr + off;
-                    if (!SdioCmd52Locked(Fdo, TRUE, 1u, SKW_FN1_SRAM_ADDR0_REG, (UCHAR)(addr & 0xFFu), NULL) ||
-                        !SdioCmd52Locked(Fdo, TRUE, 1u, SKW_FN1_SRAM_ADDR1_REG, (UCHAR)((addr >> 8) & 0xFFu), NULL) ||
-                        !SdioCmd52Locked(Fdo, TRUE, 1u, SKW_FN1_SRAM_ADDR2_REG, (UCHAR)((addr >> 16) & 0xFFu), NULL) ||
-                        !SdioCmd52Locked(Fdo, TRUE, 1u, SKW_FN1_SRAM_ADDR3_REG, (UCHAR)((addr >> 24) & 0xFFu), NULL) ||
-                        !SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_DATA_FIFO_REG, buf + off, chunk, TRUE)) {
-                        ok = FALSE;
-                        break;
-                    }
-                }
-                if (ok) {
-                    *OutBytes = len;
-                }
+                *OutBuf    = buf;
+                *OutLen    = len;
+                *OutPadded = padded;
+                ok         = TRUE;
+            } else {
+                ExFreePoolWithTag(buf, MAGI_SDIO_POOL_TAG);
             }
-            ExFreePoolWithTag(buf, MAGI_SDIO_POOL_TAG);
         }
     }
     ZwClose(hFile);
     return ok;
 }
 
-static VOID SdioEnableRk3562ClocksAndPins(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+static BOOLEAN SkwDownloadCachedBlobLocked(
+    _In_ PMAGI_SDIO_FDO_CTX Fdo,
+    _In_reads_bytes_opt_(PaddedLen) const UCHAR * Buf,
+    _In_ ULONG RawLen,
+    _In_ ULONG PaddedLen,
+    _In_ ULONG TargetAddr,
+    _Out_ ULONG * OutBytes)
+{
+    ULONG off;
+
+    *OutBytes = 0u;
+    if (!Buf || RawLen == 0u || PaddedLen == 0u || (PaddedLen % MAGI_SDIO_BLOCK_BYTES) != 0u) {
+        return FALSE;
+    }
+    for (off = 0u; off < PaddedLen; off += 16384u) {
+        ULONG chunk = ((PaddedLen - off) > 16384u) ? 16384u : (PaddedLen - off);
+        ULONG addr  = TargetAddr + off;
+        if (!SkwSetSramAddressLocked(Fdo, addr) ||
+            !SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf + off, chunk, TRUE, TRUE)) {
+            return FALSE;
+        }
+    }
+    *OutBytes = RawLen;
+    return TRUE;
+}
+
+static BOOLEAN SdioEnableRk3562ClocksAndPins(_In_ PMAGI_SDIO_FDO_CTX Fdo)
 {
     PHYSICAL_ADDRESS phys;
     volatile UCHAR * periCru;
     volatile UCHAR * gpio1Ioc;
 
     if (!Fdo->IsRk3562Hw) {
-        return;
+        return TRUE;
     }
 
     phys.QuadPart = (LONGLONG)RK3562_PERICRU_PHYS;
     periCru = (volatile UCHAR *)MmMapIoSpaceEx(phys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-    if (periCru) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERIGATE_CON04), 0x000C0000u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERICLKSEL_CON17), 0xC0FF8000u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERISOFTRST_CON04), 0x00040004u);
-        SdioSleepMs(1u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERISOFTRST_CON04), 0x00040000u);
-        SdioSleepMs(1u);
-        MmUnmapIoSpace((PVOID)periCru, 0x1000u);
+    if (!periCru) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: PERICRU map failed\n");
+        return FALSE;
     }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERIGATE_CON04), 0x000C0000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERICLKSEL_CON17), 0xC0FF8000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERISOFTRST_CON04), 0x00040004u);
+    SdioSleepMs(1u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(periCru + RK3562_PERISOFTRST_CON04), 0x00040000u);
+    SdioSleepMs(1u);
+    MmUnmapIoSpace((PVOID)periCru, 0x1000u);
 
     phys.QuadPart = (LONGLONG)RK3562_GPIO1_IOC_PHYS;
     gpio1Ioc = (volatile UCHAR *)MmMapIoSpaceEx(phys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
-    if (gpio1Ioc) {
-        WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_IOMUX_SEL_L), 0xFFF01110u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_IOMUX_SEL_H), 0x0FFF0111u);
-        WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_PULL), 0x3FFC1554u);
-        MmUnmapIoSpace((PVOID)gpio1Ioc, 0x1000u);
+    if (!gpio1Ioc) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: GPIO1_IOC map failed\n");
+        return FALSE;
     }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_IOMUX_SEL_L), 0xFFF01110u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_IOMUX_SEL_H), 0x0FFF0111u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(gpio1Ioc + RK3562_GPIO1C_PULL), 0x3FFC1554u);
+    MmUnmapIoSpace((PVOID)gpio1Ioc, 0x1000u);
+    return TRUE;
 }
 
-static VOID SdioResetDwMmcForProbeLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
+static BOOLEAN SdioResetDwMmcForProbeLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
 {
     ULONG i;
+    ULONG ctrl = 0x07u;
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL), 0x07u);
     for (i = 0u; i < 50u; i++) {
-        if ((READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL)) & 0x07u) == 0u) {
+        ctrl = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+        if (ctrl == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+        if ((ctrl & 0x07u) == 0u) {
             break;
         }
         KeStallExecutionProcessor(1u);
     }
-    for (i = 0u; i < 10u && (READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL)) & 0x07u) != 0u; i++) {
-        SdioSleepMs(1u);
+    if ((ctrl & 0x07u) != 0u) {
+        ULONGLONG rstDeadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(20u);
+        while (KeQueryInterruptTime() < rstDeadline) {
+            SdioSleepMs(1u);
+            ctrl = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+            if (ctrl == 0xFFFFFFFFu) {
+                return FALSE;
+            }
+            if ((ctrl & 0x07u) == 0u) {
+                break;
+            }
+        }
+        ctrl = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTRL));
+        if (ctrl == 0xFFFFFFFFu) {
+            return FALSE;
+        }
+    }
+    if ((ctrl & 0x07u) != 0u) {
+        return FALSE;
     }
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK), 0u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), 0xFFFFFFFFu);
@@ -724,14 +1178,26 @@ static VOID SdioResetDwMmcForProbeLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTYPE), 0u);
 
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKENA), 0u);
-    (VOID)DwMmcUpdateClockLocked(Fdo);
+    if (!DwMmcUpdateClockLocked(Fdo)) {
+        return FALSE;
+    }
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKDIV), 30u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKSRC), 0u);
-    (VOID)DwMmcUpdateClockLocked(Fdo);
+    if (!DwMmcUpdateClockLocked(Fdo)) {
+        return FALSE;
+    }
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKENA), 1u);
-    (VOID)DwMmcUpdateClockLocked(Fdo);
-    Fdo->ClockKhz = 400u;
-    Fdo->BusWidth = 1u;
+    if (!DwMmcUpdateClockLocked(Fdo)) {
+        return FALSE;
+    }
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
+        Fdo->ClockKhz = 400u;
+        Fdo->BusWidth = 1u;
+        KeReleaseSpinLock(&Fdo->PortLock, oldIrql);
+    }
+    return TRUE;
 }
 
 static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
@@ -747,7 +1213,9 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
 
     {
         ULONG verId;
-        SdioEnableRk3562ClocksAndPins(Fdo);
+        if (!SdioEnableRk3562ClocksAndPins(Fdo)) {
+            return;
+        }
         verId = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_VERID));
         SdioLogHex32(Fdo, "MAGISDIO: DWMMC_VERID=", verId);
         if (verId == 0x00000000u || verId == 0xFFFFFFFFu) {
@@ -762,7 +1230,10 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
     SdioSetGpio0(Fdo, SKW_WIFI_RST_PIN, TRUE);
     SdioSleepMs(200u);
 
-    SdioResetDwMmcForProbeLocked(Fdo);
+    if (!SdioResetDwMmcForProbeLocked(Fdo)) {
+        SdioRamoopsLog(Fdo, "MAGISDIO: 400kHz clock setup failed\n");
+        return;
+    }
 
     cmd5Ok = DwMmcSendCmdLocked(Fdo, 5u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_INIT, 0u, &resp) &&
              (resp != 0u) && (resp != 0xFFFFFFFFu);
@@ -772,7 +1243,10 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
         SdioSleepMs(20u);
         SdioSetGpio0(Fdo, SKW_WIFI_RST_PIN, TRUE);
         SdioSleepMs(200u);
-        SdioResetDwMmcForProbeLocked(Fdo);
+        if (!SdioResetDwMmcForProbeLocked(Fdo)) {
+            SdioRamoopsLog(Fdo, "MAGISDIO: retry 400kHz clock setup failed\n");
+            return;
+        }
         cmd5Ok = DwMmcSendCmdLocked(Fdo, 5u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_INIT, 0u, &resp) &&
                  (resp != 0u) && (resp != 0xFFFFFFFFu);
     }
@@ -812,16 +1286,18 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
         {
             ULONG rca = resp & 0xFFFF0000u;
             UCHAR c0 = 0u, c1 = 0u, c2 = 0u;
-            UCHAR cisBuf[64];
+            UCHAR cisBuf[256];
             ULONG cisPtr = 0u;
             ULONG cisRead = 0u;
-            uint16_t vid = SKW6621S_SDIO_VENDOR_ID;
-            uint16_t pid = SKW6621S_SDIO_DEVICE_ID;
+            uint16_t vid = 0u;
+            uint16_t pid = 0u;
+            BOOLEAN manfidOk = FALSE;
             BOOLEAN fn1Ready = FALSE;
-            ULONG iramBytes = 0u, dramBytes = 0u, nvBytes = 0u;
+            UCHAR busIf = 0u;
+            ULONG iramBytes = 0u, dramBytes = 0u;
 
             SdioLogHex32(Fdo, "MAGISDIO: CMD3_RCA=", rca);
-            if (!DwMmcSendCmdLocked(Fdo, 7u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC, rca, &resp) ||
+            if (!DwMmcSendCmdLocked(Fdo, 7u | DWMMC_CMD_RESP_EXP | DWMMC_CMD_CHK_CRC | DWMMC_CMD_WAIT_PRV, rca, &resp) ||
                 resp == 0xFFFFFFFFu || (resp & 0xFDF90008u) != 0u) {
                 SdioRamoopsLog(Fdo, "MAGISDIO: CMD7 failed\n");
                 return;
@@ -832,46 +1308,95 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                 SdioCmd52Locked(Fdo, FALSE, 0u, 0x0Au, 0u, &c1) &&
                 SdioCmd52Locked(Fdo, FALSE, 0u, 0x0Bu, 0u, &c2)) {
                 cisPtr = (ULONG)c0 | ((ULONG)c1 << 8) | ((ULONG)c2 << 16);
-                if (cisPtr >= 0x1000u && cisPtr <= 0x17F00u) {
-                    for (i = 0u; i < sizeof(cisBuf); i++) {
-                        if (!SdioCmd52Locked(Fdo, FALSE, 0u, cisPtr + i, 0u, &cisBuf[i])) {
+                if (cisPtr >= 0x1000u && cisPtr <= 0x17E00u) {
+                    /* Walk CIS tuples up to 256 bytes so MANFID beyond 64B is found without reading past CISTPL_END. */
+                    while (cisRead < sizeof(cisBuf)) {
+                        UCHAR code = 0u;
+                        UCHAR link = 0u;
+                        ULONG j;
+                        if (!SdioCmd52Locked(Fdo, FALSE, 0u, cisPtr + cisRead, 0u, &code)) {
                             break;
                         }
-                        cisRead++;
+                        cisBuf[cisRead++] = code;
+                        if (code == 0xFFu) {
+                            break;
+                        }
+                        if (code == 0x00u) {
+                            continue;
+                        }
+                        if (cisRead >= sizeof(cisBuf) ||
+                            !SdioCmd52Locked(Fdo, FALSE, 0u, cisPtr + cisRead, 0u, &link)) {
+                            break;
+                        }
+                        cisBuf[cisRead++] = link;
+                        if ((ULONG)link > (sizeof(cisBuf) - cisRead)) {
+                            break;
+                        }
+                        for (j = 0u; j < (ULONG)link; j++) {
+                            if (!SdioCmd52Locked(Fdo, FALSE, 0u, cisPtr + cisRead, 0u, &cisBuf[cisRead])) {
+                                j = (ULONG)link + 1u;
+                                break;
+                            }
+                            cisRead++;
+                        }
+                        if (j > (ULONG)link) {
+                            break;
+                        }
+                        if (code == 0x20u && link >= 4u) {
+                            break;
+                        }
                     }
                     if (cisRead > 0u) {
-                        (VOID)magisdio_parse_cis_manfid(cisBuf, cisRead, &vid, &pid);
+                        manfidOk = magisdio_parse_cis_manfid(cisBuf, cisRead, &vid, &pid) ? TRUE : FALSE;
                     }
                 }
             }
+            if (!manfidOk || vid != SKW6621S_SDIO_VENDOR_ID || pid != SKW6621S_SDIO_DEVICE_ID) {
+                SdioLogHex32(Fdo, "MAGISDIO: unexpected VIDPID=", ((ULONG)vid << 16) | (ULONG)pid);
+                return;
+            }
 
             if (SdioCmd52Locked(Fdo, TRUE, 0u, 0x02u, 0x02u, NULL)) {
-                for (i = 0u; i < 100u; i++) {
+                ULONGLONG fn1Deadline = KeQueryInterruptTime() + MAGI_SDIO_MS_TO_100NS(150u);
+                for (;;) {
                     UCHAR ior = 0u;
                     if (SdioCmd52Locked(Fdo, FALSE, 0u, 0x03u, 0u, &ior) && (ior & 0x02u) != 0u) {
                         fn1Ready = TRUE;
+                        break;
+                    }
+                    if (KeQueryInterruptTime() >= fn1Deadline) {
                         break;
                     }
                     SdioSleepMs(1u);
                 }
             }
 
-            if (!fn1Ready || !SdioCmd52Locked(Fdo, TRUE, 0u, 0x07u, 0x02u, NULL)) {
+            /* RMW CCCR 0x07 (BUS_IF_CTRL): enable 4-bit bus width (0x02) + CD_Disable (0x80) on DAT3. */
+            if (!fn1Ready ||
+                !SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CCCR_BUS_IF_REG, 0u, &busIf) ||
+                !SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_BUS_IF_REG, (UCHAR)((busIf & ~0x03u) | 0x82u), NULL)) {
                 SdioRamoopsLog(Fdo, "MAGISDIO: SDIO Fn1 enable/bus-width failed\n");
                 return;
             }
 
             WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CTYPE), 1u);
-            Fdo->BusWidth = 4u;
 
             WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKENA), 0u);
-            (VOID)DwMmcUpdateClockLocked(Fdo);
+            if (!DwMmcUpdateClockLocked(Fdo)) {
+                SdioRamoopsLog(Fdo, "MAGISDIO: 12MHz clock disable failed\n");
+                return;
+            }
             WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKDIV), 1u);
             WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKSRC), 0u);
-            (VOID)DwMmcUpdateClockLocked(Fdo);
+            if (!DwMmcUpdateClockLocked(Fdo)) {
+                SdioRamoopsLog(Fdo, "MAGISDIO: 12MHz clock divider failed\n");
+                return;
+            }
             WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKENA), 1u);
-            (VOID)DwMmcUpdateClockLocked(Fdo);
-            Fdo->ClockKhz = 12000u;
+            if (!DwMmcUpdateClockLocked(Fdo)) {
+                SdioRamoopsLog(Fdo, "MAGISDIO: 12MHz clock enable failed\n");
+                return;
+            }
 
             if (!SdioCmd52Locked(Fdo, TRUE, 0u, 0x110u, 0x00u, NULL) ||
                 !SdioCmd52Locked(Fdo, TRUE, 0u, 0x111u, 0x02u, NULL)) {
@@ -879,31 +1404,58 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                 return;
             }
 
-            Fdo->SdioDetected = TRUE;
-            Fdo->SdioVid      = vid;
-            Fdo->SdioPid      = pid;
+            {
+                KIRQL oldIrql;
+                KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
+                Fdo->SdioDetected = TRUE;
+                Fdo->SdioVid      = vid;
+                Fdo->SdioPid      = pid;
+                Fdo->ClockKhz     = 12000u;
+                Fdo->BusWidth     = 4u;
+                KeReleaseSpinLock(&Fdo->PortLock, oldIrql);
+            }
+            Fdo->RxNextPktNum = 0u;
+            InterlockedExchange(&Fdo->CpReady, 0);
             SdioRamoopsLog(Fdo, "MAGISDIO: SDIO Fn1 ready\n");
 
-            if (SkwDownloadBlobLocked(
+            /* Enable SDIO asynchronous interrupt extension (CCCR 0x16 bit 1 EAI) only if SAI (bit 0) is set. */
+            {
+                UCHAR intExt = 0u;
+                if (SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CCCR_INT_EXT_REG, 0u, &intExt) &&
+                    (intExt & 0x01u) != 0u) {
+                    (VOID)SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_INT_EXT_REG, (UCHAR)(intExt | 0x02u), NULL);
+                }
+            }
+
+            if (!SkwSramPowerOnLocked(Fdo)) {
+                SdioRamoopsLog(Fdo, "MAGISDIO: CP SRAM poweron failed\n");
+            } else if (
+                SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_DMA_TYPE_REG, 0x01u, NULL) &&
+                SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_NOSLEEP_REG, 0x01u, NULL) &&
+                SkwDownloadCachedBlobLocked(
                     Fdo,
-                    L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_IRAM_SDIO.bin",
-                    0x00100000u,
-                    &iramBytes) &&
-                SkwDownloadBlobLocked(
+                    Fdo->FwDramBuf,
+                    Fdo->FwDramLen,
+                    Fdo->FwDramPadded,
+                    SKW_SRAM_DRAM_ADDR,
+                    &dramBytes) &&
+                SkwDownloadCachedBlobLocked(
                     Fdo,
-                    L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_DRAM_SDIO.bin",
-                    0x20200000u,
-                    &dramBytes)) {
-                /* Optional NV calibration table (non-fatal if absent). */
-                (VOID)SkwDownloadBlobLocked(
-                    Fdo,
-                    L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_NV_SDIO.bin",
-                    0x2023F000u,
-                    &nvBytes);
-                /* Kick CP boot and enable CCCR IENM + IEN1 for SDIO card IRQ (GSIV 89). */
-                if (SdioCmd52Locked(Fdo, TRUE, 1u, SKW_FN1_CP_BOOT_KICK_REG, 0x01u, NULL) &&
-                    SdioCmd52Locked(Fdo, TRUE, 0u, 0x04u, 0x03u, NULL)) {
+                    Fdo->FwIramBuf,
+                    Fdo->FwIramLen,
+                    Fdo->FwIramPadded,
+                    SKW_SRAM_IRAM_ADDR,
+                    &iramBytes)) {
+                /* Kick CP boot on Fn0 0x0160 and enable CCCR IENM + IEN1 for SDIO card IRQ (GSIV 89). */
+                if (SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_DL_DONE_REG, 0x01u, NULL) &&
+                    SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x03u, NULL)) {
+                    KIRQL oldIrql;
+                    SdioSleepMs(50u); /* Allow CP firmware to initialize its Fn0 0x01B0 service dispatcher. */
+                    KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
                     Fdo->FirmwareLoaded = TRUE;
+                    KeReleaseSpinLock(&Fdo->PortLock, oldIrql);
+                    SdioLogHex32(Fdo, "MAGISDIO: DRAM_B=", dramBytes);
+                    SdioLogHex32(Fdo, "MAGISDIO: IRAM_B=", iramBytes);
                     SdioRamoopsLog(Fdo, "MAGISDIO: SWT6621S FW booted\n");
                 } else {
                     SdioRamoopsLog(Fdo, "MAGISDIO: CP boot-kick/IEN failed\n");
@@ -948,39 +1500,73 @@ static VOID MagiSdioDispatchRx(
     }
 }
 
-/* Encode and transmit one packet synchronously under BusIoLock (PASSIVE_LEVEL). */
+/* Encode and transmit one SDIO2 packet synchronously under BusIoLock (PASSIVE_LEVEL). */
 static NTSTATUS MagiSdioTransmitLocked(
     _In_ PMAGI_SDIO_FDO_CTX Fdo,
     _In_ UCHAR Port,
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length)
 {
-    ULONG   encLen;
-    BOOLEAN blockMode;
+    ULONG encLen;
 
     if (!Fdo->SdioBase || !Fdo->SdioDetected || !Fdo->FirmwareLoaded || !Fdo->TxFrameBuf) {
         return STATUS_DEVICE_NOT_READY;
     }
-    blockMode = ((MAGI_SDIO_PKT_HDR_BYTES + Length) > MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
     encLen = magisdio_frame_encode(
         Port,
-        MAGI_SDIO_PKT_FLAG_EOF,
+        0u,
         Data,
         Length,
         Fdo->TxFrameBuf,
         MAGI_SDIO_MAX_FRAME_BYTES,
-        blockMode ? true : false);
+        true);
     if (encLen == 0u) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_DATA_FIFO_REG, Fdo->TxFrameBuf, encLen, blockMode)) {
+    if (!SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_SDMA_FIFO_REG, Fdo->TxFrameBuf, encLen, TRUE, FALSE)) {
         return STATUS_IO_DEVICE_ERROR;
     }
     return STATUS_SUCCESS;
 }
 
-static VOID MagiSdioReenableCardIrq(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ BOOLEAN DrainedAny)
+/* Atomically check BusActive and enqueue a work item under PortLock to prevent teardown races. */
+static VOID MagiSdioEnqueueWorkItemSafe(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_opt_ WDFWORKITEM WorkItem)
 {
+    KIRQL oldIrql;
+    if (!Fdo || !WorkItem) {
+        return;
+    }
+    KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
+    if (InterlockedCompareExchange(&Fdo->BusActive, 1, 1) != 0) {
+        WdfWorkItemEnqueue(WorkItem);
+    }
+    KeReleaseSpinLock(&Fdo->PortLock, oldIrql);
+}
+
+/* Atomically check BusActive and arm the one-shot fallback timer under PortLock. */
+static VOID MagiSdioArmPollTimerSafe(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ ULONG DelayMs)
+{
+    KIRQL oldIrql;
+    if (!Fdo || !Fdo->RxPollTimer) {
+        return;
+    }
+    KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
+    if (InterlockedCompareExchange(&Fdo->BusActive, 1, 1) != 0) {
+        WdfTimerStart(Fdo->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(DelayMs));
+    }
+    KeReleaseSpinLock(&Fdo->PortLock, oldIrql);
+}
+
+/* Re-enable masked GSIV 89 after RX draining; sets *OutRequeueNow or *OutNeedBackoff as needed. */
+static VOID MagiSdioReenableCardIrq(
+    _In_ PMAGI_SDIO_FDO_CTX Fdo,
+    _In_ BOOLEAN DrainedAny,
+    _Out_ BOOLEAN * OutRequeueNow,
+    _Out_ BOOLEAN * OutNeedBackoff)
+{
+    *OutRequeueNow  = FALSE;
+    *OutNeedBackoff = FALSE;
+
     if (!Fdo->Interrupt ||
         InterlockedCompareExchange(&Fdo->InterruptConnected, 1, 1) == 0 ||
         InterlockedCompareExchange(&Fdo->InterruptEnabled, 1, 1) == 0 ||
@@ -989,19 +1575,28 @@ static VOID MagiSdioReenableCardIrq(_In_ PMAGI_SDIO_FDO_CTX Fdo, _In_ BOOLEAN Dr
     }
     WdfInterruptAcquireLock(Fdo->Interrupt);
     if (Fdo->SdioBase && InterlockedCompareExchange(&Fdo->BusActive, 1, 1) != 0) {
-        BOOLEAN keepMasked = FALSE;
-        WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), DWMMC_INT_SDIO);
-        if (!DrainedAny) {
-            ULONG rint = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
-            if (rint == 0xFFFFFFFFu || (rint & DWMMC_INT_SDIO) != 0u) {
-                /* DAT1 remains actively asserted despite no drained packets; let RxPollTimer retry. */
-                keepMasked = TRUE;
+        ULONG mask = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK));
+        if (mask == 0xFFFFFFFFu) {
+            *OutNeedBackoff = TRUE;
+        } else if (InterlockedCompareExchange(&Fdo->RxIrqPending, 1, 1) != 0) {
+            /* ISR latched a new IRQ while we were outside BusIoLock; keep masked and re-drain. */
+            *OutRequeueNow = TRUE;
+        } else if ((mask & DWMMC_INT_SDIO) != 0u) {
+            /* GSIV 89 is already unmasked (e.g., invoked from one-shot timer); do not W1C RINTSTS. */
+        } else {
+            BOOLEAN keepMasked = FALSE;
+            WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), DWMMC_INT_SDIO);
+            if (!DrainedAny) {
+                ULONG rint = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+                if (rint == 0xFFFFFFFFu || (rint & DWMMC_INT_SDIO) != 0u) {
+                    /* DAT1 remains actively asserted despite no drained packets; arm one-shot backoff timer. */
+                    keepMasked      = TRUE;
+                    *OutNeedBackoff = TRUE;
+                }
             }
-        }
-        if (!keepMasked) {
-            ULONG mask = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK));
-            if (mask != 0xFFFFFFFFu) {
+            if (!keepMasked) {
                 WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK), mask | DWMMC_INT_SDIO);
+                (VOID)READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK));
             }
         }
     }
@@ -1043,10 +1638,42 @@ static NTSTATUS MagiSdioEvtInterruptDisable(_In_ WDFINTERRUPT Interrupt, _In_ WD
             if (ctrl != 0xFFFFFFFFu) {
                 WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_CTRL), ctrl & ~DWMMC_CTRL_INT_ENABLE);
             }
+            /* Posted-write APB readback barrier before returning to GIC/WDF. */
+            (VOID)READ_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_INTMASK));
         }
         InterlockedExchange(&fdo->InterruptEnabled, 0);
     }
     return STATUS_SUCCESS;
+}
+
+static VOID MagiSdioHandleLoopcheck(
+    _In_ PMAGI_SDIO_FDO_CTX Fdo,
+    _In_reads_bytes_(Length) const UCHAR * Payload,
+    _In_ ULONG Length)
+{
+    char  msg[80];
+    ULONG n = 0u;
+    ULONG i;
+    const char pfx[] = "MAGISDIO: LOOP=";
+
+    if (!Fdo || !Payload || Length == 0u) {
+        return;
+    }
+    for (i = 0u; pfx[i] != '\0' && n < (sizeof(msg) - 2u); i++) {
+        msg[n++] = pfx[i];
+    }
+    for (i = 0u; i < Length && n < (sizeof(msg) - 2u); i++) {
+        if (Payload[i] == '\0') {
+            break;
+        }
+        if (Payload[i] >= 0x20u && Payload[i] <= 0x7Eu) {
+            msg[n++] = (char)Payload[i];
+        }
+    }
+    msg[n++] = '\n';
+    msg[n]   = '\0';
+    InterlockedExchange(&Fdo->CpReady, 1);
+    SdioRamoopsLog(Fdo, msg);
 }
 
 static VOID MagiSdioRxWorkItem(_In_ WDFWORKITEM WorkItem)
@@ -1055,6 +1682,8 @@ static VOID MagiSdioRxWorkItem(_In_ WDFWORKITEM WorkItem)
     PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx(dev);
     ULONG              rounds;
     BOOLEAN            rxStalled = FALSE;
+    BOOLEAN            drainedAny = FALSE;
+    BOOLEAN            morePending = FALSE;
 
     if (!fdo || !fdo->RxFrameBuf || InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
         return;
@@ -1063,13 +1692,12 @@ static VOID MagiSdioRxWorkItem(_In_ WDFWORKITEM WorkItem)
     /* Serialize re-entrant WDFWORKITEM invocations protecting RxFrameBuf. */
     (VOID)KeWaitForSingleObject(&fdo->RxWorkLock, Executive, KernelMode, FALSE, NULL);
     for (rounds = 0u; rounds < 4u; rounds++) {
-        UCHAR           stReg = 0u, lo = 0u, hi = 0u;
-        ULONG           rxBytes = 0u;
-        UCHAR           port = 0u, flags = 0u;
-        const UCHAR *   payloadPtr = NULL;
-        uint32_t        payloadLen = 0u;
-        BOOLEAN         havePacket = FALSE;
+        ULONG   pktCount = 1u;
+        ULONG   readBytes = 0u;
+        ULONG   nextPktNum = 0u;
+        BOOLEAN didRead = FALSE;
 
+        morePending = FALSE;
         if (InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
             break;
         }
@@ -1077,48 +1705,121 @@ static VOID MagiSdioRxWorkItem(_In_ WDFWORKITEM WorkItem)
         (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
         if (fdo->SdioBase && fdo->SdioDetected && fdo->FirmwareLoaded &&
             InterlockedCompareExchange(&fdo->BusActive, 1, 1) != 0) {
-            if (!SdioCmd52Locked(fdo, FALSE, 1u, SKW_FN1_RX_STATUS_REG, 0u, &stReg)) {
+            BOOLEAN shouldRead = FALSE;
+            UCHAR   intPend = 0u;
+
+            (VOID)InterlockedExchange(&fdo->RxIrqPending, 0);
+            if (fdo->RxNextPktNum > 0u) {
+                /* Trailer from previous batch promised additional packet(s); drain unconditionally. */
+                shouldRead = TRUE;
+            } else if (!SdioCmd52Locked(fdo, FALSE, 0u, SKW_FN0_CCCR_INT_PEND_REG, 0u, &intPend)) {
                 rxStalled = TRUE;
-            } else if ((stReg & 0x01u) != 0u) {
-                if (SdioCmd52Locked(fdo, FALSE, 1u, SKW_FN1_RX_LEN_LO_REG, 0u, &lo) &&
-                    SdioCmd52Locked(fdo, FALSE, 1u, SKW_FN1_RX_LEN_HI_REG, 0u, &hi)) {
-                    ULONG rawLen = (ULONG)lo | ((ULONG)hi << 8);
-                    if (rawLen >= MAGI_SDIO_PKT_HDR_BYTES && rawLen <= MAGI_SDIO_MAX_FRAME_BYTES) {
-                        BOOLEAN blockMode = (rawLen > MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
-                        rxBytes = blockMode
-                                      ? ((rawLen + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u))
-                                      : ((rawLen + 3u) & ~3u);
-                        if (rxBytes <= MAGI_SDIO_MAX_FRAME_BYTES &&
-                            SdioCmd53ReadLocked(fdo, 1u, SKW_FN1_DATA_FIFO_REG, fdo->RxFrameBuf, rxBytes, blockMode)) {
-                            if (magisdio_frame_decode(
-                                    fdo->RxFrameBuf,
-                                    rawLen,
-                                    &port,
-                                    &flags,
-                                    &payloadPtr,
-                                    &payloadLen)) {
-                                havePacket = TRUE;
-                            }
+            } else if ((intPend & 0x02u) != 0u) {
+                shouldRead = TRUE;
+            }
+
+            if (shouldRead) {
+                pktCount = (fdo->RxNextPktNum > 0u) ? fdo->RxNextPktNum : 1u;
+                if (pktCount > MAGI_SDIO_MAX_RX_BATCH) {
+                    pktCount = MAGI_SDIO_MAX_RX_BATCH;
+                }
+                readBytes = magisdio_rx_batch_bytes(pktCount);
+                if (readBytes <= MAGI_SDIO_RX_BUF_BYTES &&
+                    SdioCmd53ReadLocked(fdo, 1u, SKW_FN1_SDMA_FIFO_REG, fdo->RxFrameBuf, readBytes, TRUE, FALSE)) {
+                    nextPktNum = magisdio_rx_batch_next_count(fdo->RxFrameBuf, readBytes);
+                    if (!magisdio_rx_next_count_valid(nextPktNum)) {
+                        /* Corrupted / 0xFFFFFFFF trailer: resync Fn1 SDMA framing, drop batch, and back off. */
+                        SdioAbortFn1Locked(fdo);
+                        didRead           = FALSE;
+                        nextPktNum        = 0u;
+                        fdo->RxNextPktNum = 0u;
+                        rxStalled         = TRUE;
+                    } else {
+                        didRead = TRUE;
+                        if (nextPktNum == 0u) {
+                            UCHAR intExt = 0u;
+                            (VOID)SdioCmd52Locked(fdo, FALSE, 0u, SKW_FN0_CCCR_INT_EXT_REG, 0u, &intExt);
+                            fdo->RxNextPktNum = 0u;
+                        } else {
+                            /* magisdio_rx_next_count_valid guarantees 1 <= nextPktNum <= MAGI_SDIO_MAX_RX_BATCH. */
+                            fdo->RxNextPktNum = nextPktNum;
                         }
                     }
-                }
-                if (!havePacket) {
+                } else {
+                    fdo->RxNextPktNum = 0u;
                     rxStalled = TRUE;
                 }
             }
         }
         KeReleaseMutex(&fdo->BusIoLock, FALSE);
 
-        if (!havePacket) {
+        if (!didRead || rxStalled) {
+            morePending = FALSE;
             break;
         }
+
         /* RxFrameBuf is owned exclusively by this RxWorkLock-serialized invocation. */
-        MagiSdioDispatchRx(fdo, port, payloadPtr, (ULONG)payloadLen);
+        {
+            ULONG s;
+            ULONG roundDecoded = 0u;
+            for (s = 0u; s < pktCount; s++) {
+                const UCHAR * slot = fdo->RxFrameBuf + (s * MAGI_SDIO_SDIO2_SLOT_BYTES);
+                UCHAR         port = 0u;
+                UCHAR         flags = 0u;
+                const UCHAR * payloadPtr = NULL;
+                uint32_t      payloadLen = 0u;
+
+                if (magisdio_rx_slot_is_eof(slot, MAGI_SDIO_SDIO2_SLOT_BYTES)) {
+                    break;
+                }
+                if (!magisdio_frame_decode(
+                        slot,
+                        MAGI_SDIO_SDIO2_SLOT_BYTES,
+                        &port,
+                        &flags,
+                        &payloadPtr,
+                        &payloadLen)) {
+                    break;
+                }
+                roundDecoded++;
+                drainedAny = TRUE;
+                if (port == MAGI_SDIO_PORT_LOOPCHECK) {
+                    if (payloadLen > 0u) {
+                        MagiSdioHandleLoopcheck(fdo, payloadPtr, (ULONG)payloadLen);
+                    }
+                } else if (payloadLen > 0u) {
+                    MagiSdioDispatchRx(fdo, port, payloadPtr, (ULONG)payloadLen);
+                }
+            }
+
+            /* Never re-arm immediate RxWorkItem chaining if 0 packets were decoded or bus stalled. */
+            if (roundDecoded == 0u || rxStalled || nextPktNum == 0u) {
+                if (roundDecoded == 0u) {
+                    (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
+                    fdo->RxNextPktNum = 0u;
+                    KeReleaseMutex(&fdo->BusIoLock, FALSE);
+                }
+                morePending = FALSE;
+                break;
+            }
+        }
+        morePending = TRUE;
     }
 
-    /* Leave GSIV 89 masked on RX stall so the 10 ms RxPollTimer retries without an IRQ storm. */
-    if (!rxStalled) {
-        MagiSdioReenableCardIrq(fdo, (rounds > 0u) ? TRUE : FALSE);
+    if (morePending && !rxStalled) {
+        MagiSdioEnqueueWorkItemSafe(fdo, fdo->RxWorkItem);
+    } else if (rxStalled) {
+        /* Leave GSIV 89 masked on RX stall and schedule one-shot fallback retry. */
+        MagiSdioArmPollTimerSafe(fdo, 10u);
+    } else {
+        BOOLEAN requeueNow = FALSE;
+        BOOLEAN needBackoff = FALSE;
+        MagiSdioReenableCardIrq(fdo, drainedAny, &requeueNow, &needBackoff);
+        if (requeueNow) {
+            MagiSdioEnqueueWorkItemSafe(fdo, fdo->RxWorkItem);
+        } else if (needBackoff) {
+            MagiSdioArmPollTimerSafe(fdo, 10u);
+        }
     }
     KeReleaseMutex(&fdo->RxWorkLock, FALSE);
 }
@@ -1127,20 +1828,23 @@ static VOID MagiSdioTxWorkItem(_In_ WDFWORKITEM WorkItem)
 {
     WDFDEVICE          dev = (WDFDEVICE)WdfWorkItemGetParentObject(WorkItem);
     PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx(dev);
+    ULONG              batch;
+    BOOLEAN            moreQueued = FALSE;
 
     if (!fdo || !fdo->TxRing || !fdo->TxDrainBuf) {
         return;
     }
 
-    /* Serialize re-entrant WDFWORKITEM invocations protecting TxDrainBuf. */
+    /* Serialize re-entrant WDFWORKITEM invocations protecting TxDrainBuf (bounded batch per pass). */
     (VOID)KeWaitForSingleObject(&fdo->TxWorkLock, Executive, KernelMode, FALSE, NULL);
-    for (;;) {
+    for (batch = 0u; batch < MAGI_SDIO_TX_RING_SLOTS; batch++) {
         UCHAR   port = 0u;
         ULONG   len  = 0u;
         BOOLEAN haveItem = FALSE;
         KIRQL   oldIrql;
 
         if (InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
+            moreQueued = FALSE;
             break;
         }
 
@@ -1155,6 +1859,9 @@ static VOID MagiSdioTxWorkItem(_In_ WDFWORKITEM WorkItem)
             }
             fdo->TxRing->Head = (fdo->TxRing->Head + 1u) % MAGI_SDIO_TX_RING_SLOTS;
             fdo->TxRing->Count--;
+            moreQueued = (fdo->TxRing->Count > 0u) ? TRUE : FALSE;
+        } else {
+            moreQueued = FALSE;
         }
         KeReleaseSpinLock(&fdo->PortLock, oldIrql);
 
@@ -1168,6 +1875,9 @@ static VOID MagiSdioTxWorkItem(_In_ WDFWORKITEM WorkItem)
         }
         KeReleaseMutex(&fdo->BusIoLock, FALSE);
     }
+    if (moreQueued) {
+        MagiSdioEnqueueWorkItemSafe(fdo, fdo->TxWorkItem);
+    }
     KeReleaseMutex(&fdo->TxWorkLock, FALSE);
 }
 
@@ -1175,12 +1885,20 @@ static VOID MagiSdioRxPollTimer(_In_ WDFTIMER Timer)
 {
     WDFDEVICE          dev = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx(dev);
-    if (!fdo || InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
+    KIRQL              oldIrql;
+    if (!fdo) {
         return;
     }
-    if (fdo->SdioDetected && fdo->FirmwareLoaded && fdo->RxWorkItem) {
+    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+    if (InterlockedCompareExchange(&fdo->BusActive, 1, 1) != 0 &&
+        fdo->SdioDetected && fdo->FirmwareLoaded && fdo->RxWorkItem) {
         WdfWorkItemEnqueue(fdo->RxWorkItem);
+        if (!fdo->HasInterruptResource && fdo->RxPollTimer) {
+            /* Polling-only fallback when ACPI did not supply GSIV 89. */
+            WdfTimerStart(fdo->RxPollTimer, WDF_REL_TIMEOUT_IN_MS(10));
+        }
     }
+    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
 }
 
 static BOOLEAN MagiSdioEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
@@ -1207,8 +1925,11 @@ static BOOLEAN MagiSdioEvtInterruptIsr(_In_ WDFINTERRUPT Interrupt, _In_ ULONG M
             WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_INTMASK), mask & ~DWMMC_INT_SDIO);
         }
         WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_RINTSTS), DWMMC_INT_SDIO);
+        /* APB posted-write readback barrier before GIC EOI. */
+        (VOID)READ_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_INTMASK));
     }
     if (InterlockedCompareExchange(&fdo->BusActive, 1, 1) != 0) {
+        InterlockedExchange(&fdo->RxIrqPending, 1);
         WdfInterruptQueueDpcForIsr(Interrupt);
     }
     return TRUE;
@@ -1218,8 +1939,8 @@ static VOID MagiSdioEvtInterruptDpc(_In_ WDFINTERRUPT Interrupt, _In_ WDFOBJECT 
 {
     PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx((WDFDEVICE)AssociatedObject);
     UNREFERENCED_PARAMETER(Interrupt);
-    if (fdo && fdo->RxWorkItem && InterlockedCompareExchange(&fdo->BusActive, 1, 1) != 0) {
-        WdfWorkItemEnqueue(fdo->RxWorkItem);
+    if (fdo) {
+        MagiSdioEnqueueWorkItemSafe(fdo, fdo->RxWorkItem);
     }
 }
 
@@ -1296,6 +2017,7 @@ static VOID MagiSdioIfaceUnregisterPort(_In_ PVOID Context, _In_ UCHAR Port)
     if (!pdoCtx || !pdoCtx->Parent || !magisdio_port_allowed(pdoCtx->AllowedPortMask, Port)) {
         return;
     }
+    NT_ASSERT(KeGetCurrentIrql() <= APC_LEVEL);
     if (KeGetCurrentIrql() > APC_LEVEL) {
         return;
     }
@@ -1340,7 +2062,7 @@ static NTSTATUS MagiSdioIfaceSetServiceState(
     if (!pdoCtx || !pdoCtx->Parent || Service != pdoCtx->AllowedService) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (KeGetCurrentIrql() > APC_LEVEL) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -1350,9 +2072,9 @@ static NTSTATUS MagiSdioIfaceSetServiceState(
         BOOLEAN liveHw = (fdo->SdioBase && fdo->SdioDetected && fdo->FirmwareLoaded) ? TRUE : FALSE;
         if (!magisdio_svc_update(&fdo->SvcState, Service, Enable ? true : false, &hwToggle, &hwEn)) {
             st = STATUS_INVALID_DEVICE_STATE;
-        } else if (liveHw && InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
+        } else if (InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0 || !liveHw) {
             if (Enable) {
-                /* Do not allow refcount to diverge from inactive live hardware. */
+                /* Do not allow refcount to diverge from inactive or uninitialized hardware. */
                 bool dummyToggle = false, dummyEn = false;
                 (VOID)magisdio_svc_update(&fdo->SvcState, Service, false, &dummyToggle, &dummyEn);
                 st = STATUS_DEVICE_NOT_READY;
@@ -1360,28 +2082,36 @@ static NTSTATUS MagiSdioIfaceSetServiceState(
                 SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
             }
         } else if (hwToggle) {
-            if (liveHw) {
-                UCHAR mask = magisdio_svc_mask(&fdo->SvcState);
-                if (Service == MagiSdioServiceBt && hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
-                    SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, TRUE);
-                }
-                if (!SdioCmd52Locked(fdo, TRUE, 1u, SKW_FN1_CP_SVC_CTRL_REG, mask, NULL)) {
-                    if (Enable) {
-                        /* Roll back refcount and BT wake pin only on Enable failure. */
-                        bool dummyToggle = false, dummyEn = false;
-                        (VOID)magisdio_svc_update(&fdo->SvcState, Service, false, &dummyToggle, &dummyEn);
-                        if (Service == MagiSdioServiceBt && fdo->IsRk3562Hw && fdo->Gpio0Base) {
-                            SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
-                        }
-                    } else if (Service == MagiSdioServiceBt && !hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
+            /* Both BusActive != 0 and liveHw == TRUE hold here. */
+            UCHAR   svcCmd = magisdio_svc_cmd_byte(Service, hwEn);
+            BOOLEAN hwOk   = TRUE;
+
+            if (Service == MagiSdioServiceBt && hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
+                SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, TRUE);
+            }
+            if (hwEn) {
+                hwOk = SkwPowerOnServiceMemLocked(fdo, Service);
+            }
+            if (hwOk) {
+                hwOk = SdioCmd52Locked(fdo, TRUE, 0u, SKW_FN0_CP_SVC_CMD_REG, svcCmd, NULL);
+            }
+            if (!hwOk) {
+                if (Enable) {
+                    /* Roll back refcount and BT wake pin only on Enable failure. */
+                    bool dummyToggle = false, dummyEn = false;
+                    (VOID)magisdio_svc_update(&fdo->SvcState, Service, false, &dummyToggle, &dummyEn);
+                    if (Service == MagiSdioServiceBt && fdo->IsRk3562Hw && fdo->Gpio0Base) {
                         SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
                     }
-                    st = STATUS_IO_DEVICE_ERROR;
                 } else if (Service == MagiSdioServiceBt && !hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
                     SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
                 }
-            } else if (Service == MagiSdioServiceBt && !hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
-                SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
+                st = STATUS_IO_DEVICE_ERROR;
+            } else {
+                SdioLogHex32(fdo, "MAGISDIO: SVC_CMD=", (ULONG)svcCmd);
+                if (Service == MagiSdioServiceBt && !hwEn && fdo->IsRk3562Hw && fdo->Gpio0Base) {
+                    SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
+                }
             }
         }
     }
@@ -1403,7 +2133,7 @@ static NTSTATUS MagiSdioIfaceSendPortPacket(
         !magisdio_port_allowed(pdoCtx->AllowedPortMask, Port)) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (KeGetCurrentIrql() > APC_LEVEL) {
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         return STATUS_INVALID_DEVICE_STATE;
     }
 
@@ -1435,10 +2165,14 @@ static NTSTATUS MagiSdioIfaceQueuePortPacket(
         !magisdio_port_allowed(pdoCtx->AllowedPortMask, Port)) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
 
     fdo = pdoCtx->Parent;
     KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
-    if (!fdo->TxRing || InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
+    if (!fdo->TxRing || !fdo->SdioBase || !fdo->SdioDetected || !fdo->FirmwareLoaded ||
+        InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
         st = STATUS_DEVICE_NOT_READY;
     } else if (fdo->TxRing->Count >= MAGI_SDIO_TX_RING_SLOTS) {
         st = STATUS_INSUFFICIENT_RESOURCES;
@@ -1463,13 +2197,18 @@ static NTSTATUS MagiSdioIfaceQueryBusInfo(
 {
     PMAGI_SDIO_PDO_CTX pdoCtx = (PMAGI_SDIO_PDO_CTX)Context;
     PMAGI_SDIO_FDO_CTX fdo;
+    KIRQL              oldIrql;
 
     if (!pdoCtx || !pdoCtx->Parent || !OutInfo || OutInfo->Size < sizeof(MAGI_SDIO_BUS_INFO)) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
 
     fdo = pdoCtx->Parent;
     RtlZeroMemory(OutInfo, sizeof(*OutInfo));
+    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
     OutInfo->Size           = sizeof(MAGI_SDIO_BUS_INFO);
     OutInfo->VendorId       = fdo->SdioVid;
     OutInfo->DeviceId       = fdo->SdioPid;
@@ -1478,6 +2217,7 @@ static NTSTATUS MagiSdioIfaceQueryBusInfo(
     RtlCopyMemory(OutInfo->MacAddr, fdo->MacAddr, sizeof(OutInfo->MacAddr));
     OutInfo->SdioDetected   = fdo->SdioDetected;
     OutInfo->FirmwareLoaded = fdo->FirmwareLoaded;
+    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
     return STATUS_SUCCESS;
 }
 
@@ -1492,8 +2232,9 @@ static NTSTATUS MagiSdioEvtChildListCreateDevice(
     WDFDEVICE                   parentDev = WdfChildListGetDevice(ChildList);
     PMAGI_SDIO_FDO_CTX          fdo = MagiSdioGetFdoCtx(parentDev);
     WDF_OBJECT_ATTRIBUTES       attrs;
-    WDF_DEVICE_PNP_CAPABILITIES pnpCaps;
-    WDF_QUERY_INTERFACE_CONFIG  qiCfg;
+    WDF_DEVICE_PNP_CAPABILITIES   pnpCaps;
+    WDF_DEVICE_POWER_CAPABILITIES pwrCaps;
+    WDF_QUERY_INTERFACE_CONFIG    qiCfg;
     MAGI_SDIO_INTERFACE_V1      iface;
     WDFDEVICE                   pdo = NULL;
     PMAGI_SDIO_PDO_CTX          pdoCtx;
@@ -1557,11 +2298,20 @@ static NTSTATUS MagiSdioEvtChildListCreateDevice(
 
     WDF_DEVICE_PNP_CAPABILITIES_INIT(&pnpCaps);
     pnpCaps.Removable     = WdfFalse;
-    pnpCaps.UniqueID      = WdfTrue;
+    pnpCaps.UniqueID      = WdfFalse;
     pnpCaps.SilentInstall = WdfTrue;
     pnpCaps.Address       = ident->ChildKind;
     pnpCaps.UINumber      = ident->ChildKind;
     WdfDeviceSetPnpCapabilities(pdo, &pnpCaps);
+
+    WDF_DEVICE_POWER_CAPABILITIES_INIT(&pwrCaps);
+    pwrCaps.DeviceState[PowerSystemWorking]   = PowerDeviceD0;
+    pwrCaps.DeviceState[PowerSystemSleeping1] = PowerDeviceD3;
+    pwrCaps.DeviceState[PowerSystemSleeping2] = PowerDeviceD3;
+    pwrCaps.DeviceState[PowerSystemSleeping3] = PowerDeviceD3;
+    pwrCaps.DeviceState[PowerSystemHibernate] = PowerDeviceD3;
+    pwrCaps.DeviceState[PowerSystemShutdown]  = PowerDeviceD3;
+    WdfDeviceSetPowerCapabilities(pdo, &pwrCaps);
 
     RtlZeroMemory(&iface, sizeof(iface));
     iface.Header.Size                 = sizeof(MAGI_SDIO_INTERFACE_V1);
@@ -1633,9 +2383,12 @@ static NTSTATUS MagiSdioPrepareHardware(
         if (desc->Type == CmResourceTypeMemory && !fdo->SdioBase && desc->u.Memory.Length >= 0x204u) {
             fdo->SdioBase = (volatile UCHAR *)MmMapIoSpaceEx(
                 desc->u.Memory.Start, desc->u.Memory.Length, PAGE_READWRITE | PAGE_NOCACHE);
-            fdo->SdioLen    = fdo->SdioBase ? desc->u.Memory.Length : 0u;
-            fdo->IsRk3562Hw = (fdo->SdioBase != NULL &&
-                               (ULONGLONG)desc->u.Memory.Start.QuadPart == RK3562_SDMMC1_PHYS)
+            if (!fdo->SdioBase) {
+                KeReleaseMutex(&fdo->BusIoLock, FALSE);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            fdo->SdioLen    = desc->u.Memory.Length;
+            fdo->IsRk3562Hw = ((ULONGLONG)desc->u.Memory.Start.QuadPart == RK3562_SDMMC1_PHYS)
                                   ? TRUE
                                   : FALSE;
         } else if (desc->Type == CmResourceTypeInterrupt) {
@@ -1648,11 +2401,47 @@ static NTSTATUS MagiSdioPrepareHardware(
         fdo->Gpio0Base = (volatile UCHAR *)MmMapIoSpaceEx(gpioPhys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
         fdo->Gpio0Len  = fdo->Gpio0Base ? 0x1000u : 0u;
     }
+    if (fdo->IsRk3562Hw && !fdo->RamoopsBase) {
+        PHYSICAL_ADDRESS ramPhys;
+        volatile MAGI_SDIO_PRAM * mapped;
+        KIRQL oldIrql;
+        ramPhys.QuadPart = (LONGLONG)MAGI_SDIO_RAMOOPS_BASE;
+        mapped = (volatile MAGI_SDIO_PRAM *)MmMapIoSpaceEx(
+            ramPhys, MAGI_SDIO_RAMOOPS_SIZE, PAGE_READWRITE | PAGE_NOCACHE);
+        if (mapped) {
+            KeAcquireSpinLock(&g_MagiSdioRamoopsLock, &oldIrql);
+            fdo->RamoopsBase = mapped;
+            KeReleaseSpinLock(&g_MagiSdioRamoopsLock, oldIrql);
+        }
+    }
+
+    /* Cache SWT6621S firmware blobs in NonPagedPool during PrepareHardware so D0Entry never touches disk. */
+    if (!fdo->FwDramBuf) {
+        (VOID)SkwCacheFirmwareBlob(
+            L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_DRAM_SDIO.bin",
+            &fdo->FwDramBuf,
+            &fdo->FwDramLen,
+            &fdo->FwDramPadded);
+    }
+    if (!fdo->FwIramBuf) {
+        (VOID)SkwCacheFirmwareBlob(
+            L"\\SystemRoot\\System32\\drivers\\MagiFw\\SWT6621S_IRAM_SDIO.bin",
+            &fdo->FwIramBuf,
+            &fdo->FwIramLen,
+            &fdo->FwIramPadded);
+    }
 
     SdioPowerAndProbeLocked(fdo);
+    fdo->NeedHardwareReinit = FALSE;
     KeReleaseMutex(&fdo->BusIoLock, FALSE);
 
-    (VOID)MagiSdioEnumerateChildren(fdo);
+    {
+        NTSTATUS enumSt = MagiSdioEnumerateChildren(fdo);
+        if (!NT_SUCCESS(enumSt)) {
+            SdioLogHex32(fdo, "MAGISDIO: EnumChildren fail=", (ULONG)enumSt);
+            return enumSt;
+        }
+    }
     SdioRamoopsLog(fdo, "MAGISDIO: PrepareHardware OK\n");
     return STATUS_SUCCESS;
 }
@@ -1662,7 +2451,65 @@ static NTSTATUS MagiSdioD0Entry(
     _In_ WDF_POWER_DEVICE_STATE PreviousState)
 {
     PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx(Device);
+    NTSTATUS           resumeSt = STATUS_SUCCESS;
     UNREFERENCED_PARAMETER(PreviousState);
+
+    /* Re-initialize DW-MSHC, card, cached firmware, and active CP services when resuming from Dx. */
+    (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
+    if (fdo->NeedHardwareReinit && fdo->SdioBase) {
+        ULONG   svcIdx;
+        BOOLEAN hadCachedFw = (fdo->FwDramBuf != NULL && fdo->FwIramBuf != NULL) ? TRUE : FALSE;
+        KIRQL   oldIrql;
+
+        KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+        fdo->SdioDetected   = FALSE;
+        fdo->FirmwareLoaded = FALSE;
+        KeReleaseSpinLock(&fdo->PortLock, oldIrql);
+        InterlockedExchange(&fdo->CpReady, 0);
+
+        SdioPowerAndProbeLocked(fdo);
+        if (fdo->SdioDetected && fdo->FirmwareLoaded) {
+            for (svcIdx = 0u; svcIdx < (ULONG)MagiSdioServiceCount; svcIdx++) {
+                if (fdo->SvcState.refcount[svcIdx] > 0u) {
+                    MAGI_SDIO_SERVICE svc = (MAGI_SDIO_SERVICE)svcIdx;
+                    UCHAR   svcCmd = magisdio_svc_cmd_byte(svc, true);
+                    BOOLEAN svcOk  = FALSE;
+                    if (svc == MagiSdioServiceBt && fdo->IsRk3562Hw && fdo->Gpio0Base) {
+                        SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, TRUE);
+                    }
+                    if (SkwPowerOnServiceMemLocked(fdo, svc) &&
+                        SdioCmd52Locked(fdo, TRUE, 0u, SKW_FN0_CP_SVC_CMD_REG, svcCmd, NULL)) {
+                        svcOk = TRUE;
+                    }
+                    if (!svcOk) {
+                        SdioLogHex32(fdo, "MAGISDIO: D0Entry SVC fail=", (ULONG)svcCmd);
+                        RtlZeroMemory(&fdo->SvcState, sizeof(fdo->SvcState));
+                        if (fdo->IsRk3562Hw && fdo->Gpio0Base) {
+                            SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
+                        }
+                        resumeSt = STATUS_IO_DEVICE_ERROR;
+                        break;
+                    }
+                }
+            }
+        } else {
+            RtlZeroMemory(&fdo->SvcState, sizeof(fdo->SvcState));
+            if (fdo->IsRk3562Hw && fdo->Gpio0Base) {
+                SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
+            }
+            if (hadCachedFw && fdo->IsRk3562Hw) {
+                resumeSt = STATUS_IO_DEVICE_ERROR;
+            }
+        }
+        if (NT_SUCCESS(resumeSt)) {
+            fdo->NeedHardwareReinit = FALSE;
+        }
+    }
+    KeReleaseMutex(&fdo->BusIoLock, FALSE);
+
+    if (!NT_SUCCESS(resumeSt)) {
+        return resumeSt;
+    }
 
     /* KMDF connects interrupts prior to EvtDeviceD0Entry only when an interrupt resource was assigned. */
     if (fdo->HasInterruptResource) {
@@ -1697,7 +2544,15 @@ static NTSTATUS MagiSdioD0ExitPreInterruptsDisabled(
     KIRQL              oldIrql;
     UNREFERENCED_PARAMETER(TargetState);
 
+    /* Atomically clear BusActive and flush TxRing under PortLock so no callback can re-arm timers/work items. */
+    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
     InterlockedExchange(&fdo->BusActive, 0);
+    if (fdo->TxRing) {
+        fdo->TxRing->Head  = 0u;
+        fdo->TxRing->Tail  = 0u;
+        fdo->TxRing->Count = 0u;
+    }
+    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
 
     /* Mask & W1C SDIO card IRQ while interrupt is still connected to quiesce ISR before draining. */
     if (fdo->Interrupt && InterlockedCompareExchange(&fdo->InterruptConnected, 1, 1) != 0) {
@@ -1708,6 +2563,7 @@ static NTSTATUS MagiSdioD0ExitPreInterruptsDisabled(
                 WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_INTMASK), mask & ~DWMMC_INT_SDIO);
             }
             WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_RINTSTS), DWMMC_INT_SDIO);
+            (VOID)READ_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_INTMASK));
         }
         WdfInterruptReleaseLock(fdo->Interrupt);
     }
@@ -1717,21 +2573,15 @@ static NTSTATUS MagiSdioD0ExitPreInterruptsDisabled(
     }
     KeFlushQueuedDpcs();
 
-    /* Serialize with any in-flight QueuePortPacket at DISPATCH_LEVEL and drop stale queued TX. */
-    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
-    if (fdo->TxRing) {
-        fdo->TxRing->Head  = 0u;
-        fdo->TxRing->Tail  = 0u;
-        fdo->TxRing->Count = 0u;
-    }
-    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
-
     /* Drain both work items and synchronous bus I/O BEFORE EvtInterruptDisable disconnects GSIV 89. */
     if (fdo->RxWorkItem) {
         WdfWorkItemFlush(fdo->RxWorkItem);
     }
     if (fdo->TxWorkItem) {
         WdfWorkItemFlush(fdo->TxWorkItem);
+    }
+    if (fdo->RxPollTimer) {
+        WdfTimerStop(fdo->RxPollTimer, TRUE);
     }
     (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
     KeReleaseMutex(&fdo->BusIoLock, FALSE);
@@ -1746,11 +2596,8 @@ static NTSTATUS MagiSdioD0Exit(
     KIRQL              oldIrql;
     UNREFERENCED_PARAMETER(TargetState);
 
-    InterlockedExchange(&fdo->BusActive, 0);
-    KeFlushQueuedDpcs();
-
-    /* Serialize with any in-flight QueuePortPacket at DISPATCH_LEVEL and drop stale queued TX. */
     KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+    InterlockedExchange(&fdo->BusActive, 0);
     if (fdo->TxRing) {
         fdo->TxRing->Head  = 0u;
         fdo->TxRing->Tail  = 0u;
@@ -1758,15 +2605,40 @@ static NTSTATUS MagiSdioD0Exit(
     }
     KeReleaseSpinLock(&fdo->PortLock, oldIrql);
 
+    if (fdo->RxPollTimer) {
+        WdfTimerStop(fdo->RxPollTimer, TRUE);
+    }
+    KeFlushQueuedDpcs();
+
     if (fdo->RxWorkItem) {
         WdfWorkItemFlush(fdo->RxWorkItem);
     }
     if (fdo->TxWorkItem) {
         WdfWorkItemFlush(fdo->TxWorkItem);
     }
+    if (fdo->RxPollTimer) {
+        WdfTimerStop(fdo->RxPollTimer, TRUE);
+    }
 
-    /* Barrier: wait for any in-flight synchronous SendPortPacket/SetServiceState MMIO to finish. */
+    /* Barrier: wait for any in-flight synchronous SendPortPacket/SetServiceState MMIO to finish, then power down Dx. */
     (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
+    if (fdo->SdioBase) {
+        WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_CLKENA), 0u);
+        (VOID)DwMmcUpdateClockNoWaitPrvLocked(fdo);
+        WRITE_REGISTER_ULONG((volatile ULONG *)(fdo->SdioBase + DWMMC_PWREN), 0u);
+    }
+    if (fdo->IsRk3562Hw && fdo->Gpio0Base) {
+        SdioSetGpio0(fdo, SKW_BT_WAKE_PIN, FALSE);
+        SdioSetGpio0(fdo, SKW_WIFI_RST_PIN, FALSE);
+    }
+    InterlockedExchange(&fdo->RxIrqPending, 0);
+    fdo->RxNextPktNum       = 0u;
+    fdo->NeedHardwareReinit = TRUE;
+    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+    fdo->SdioDetected   = FALSE;
+    fdo->FirmwareLoaded = FALSE;
+    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
+    InterlockedExchange(&fdo->CpReady, 0);
     KeReleaseMutex(&fdo->BusIoLock, FALSE);
     InterlockedExchange(&fdo->InterruptConnected, 0);
     return STATUS_SUCCESS;
@@ -1776,34 +2648,39 @@ static NTSTATUS MagiSdioReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated)
 {
-    PMAGI_SDIO_FDO_CTX fdo = MagiSdioGetFdoCtx(Device);
-    volatile UCHAR *   sdioBase = NULL;
-    SIZE_T             sdioLen  = 0u;
-    volatile UCHAR *   gpioBase = NULL;
-    SIZE_T             gpioLen  = 0u;
-    KIRQL              oldIrql;
+    PMAGI_SDIO_FDO_CTX        fdo = MagiSdioGetFdoCtx(Device);
+    volatile UCHAR *          sdioBase = NULL;
+    SIZE_T                    sdioLen  = 0u;
+    volatile UCHAR *          gpioBase = NULL;
+    SIZE_T                    gpioLen  = 0u;
+    volatile MAGI_SDIO_PRAM * ramoopsBase = NULL;
+    KIRQL                     oldIrql;
 
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
-    InterlockedExchange(&fdo->BusActive, 0);
-    InterlockedExchange(&fdo->InterruptEnabled, 0);
-    InterlockedExchange(&fdo->InterruptConnected, 0);
-    if (fdo->RxPollTimer) {
-        WdfTimerStop(fdo->RxPollTimer, TRUE);
-    }
-    KeFlushQueuedDpcs();
     KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+    InterlockedExchange(&fdo->BusActive, 0);
     if (fdo->TxRing) {
         fdo->TxRing->Head  = 0u;
         fdo->TxRing->Tail  = 0u;
         fdo->TxRing->Count = 0u;
     }
     KeReleaseSpinLock(&fdo->PortLock, oldIrql);
+
+    InterlockedExchange(&fdo->InterruptEnabled, 0);
+    InterlockedExchange(&fdo->InterruptConnected, 0);
+    if (fdo->RxPollTimer) {
+        WdfTimerStop(fdo->RxPollTimer, TRUE);
+    }
+    KeFlushQueuedDpcs();
     if (fdo->RxWorkItem) {
         WdfWorkItemFlush(fdo->RxWorkItem);
     }
     if (fdo->TxWorkItem) {
         WdfWorkItemFlush(fdo->TxWorkItem);
+    }
+    if (fdo->RxPollTimer) {
+        WdfTimerStop(fdo->RxPollTimer, TRUE);
     }
 
     (VOID)KeWaitForSingleObject(&fdo->BusIoLock, Executive, KernelMode, FALSE, NULL);
@@ -1815,10 +2692,20 @@ static NTSTATUS MagiSdioReleaseHardware(
         SdioSetGpio0(fdo, SKW_WIFI_RST_PIN, FALSE);
     }
     RtlZeroMemory(&fdo->SvcState, sizeof(fdo->SvcState));
+    InterlockedExchange(&fdo->RxIrqPending, 0);
+    fdo->RxNextPktNum         = 0u;
     fdo->HasInterruptResource = FALSE;
+    fdo->NeedHardwareReinit   = FALSE;
+    KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
     fdo->SdioDetected         = FALSE;
     fdo->FirmwareLoaded       = FALSE;
+    KeReleaseSpinLock(&fdo->PortLock, oldIrql);
+    InterlockedExchange(&fdo->CpReady, 0);
     fdo->IsRk3562Hw           = FALSE;
+    KeAcquireSpinLock(&g_MagiSdioRamoopsLock, &oldIrql);
+    ramoopsBase      = fdo->RamoopsBase;
+    fdo->RamoopsBase = NULL;
+    KeReleaseSpinLock(&g_MagiSdioRamoopsLock, oldIrql);
     sdioBase            = fdo->SdioBase;
     sdioLen             = fdo->SdioLen;
     fdo->SdioBase       = NULL;
@@ -1829,6 +2716,9 @@ static NTSTATUS MagiSdioReleaseHardware(
     fdo->Gpio0Len       = 0u;
     KeReleaseMutex(&fdo->BusIoLock, FALSE);
 
+    if (ramoopsBase) {
+        MmUnmapIoSpace((PVOID)ramoopsBase, MAGI_SDIO_RAMOOPS_SIZE);
+    }
     if (sdioBase && sdioLen > 0u) {
         MmUnmapIoSpace((PVOID)sdioBase, sdioLen);
     }
@@ -1859,6 +2749,18 @@ static VOID MagiSdioFdoDestroy(_In_ WDFOBJECT DeviceObject)
     if (fdo->TxDrainBuf) {
         ExFreePoolWithTag(fdo->TxDrainBuf, MAGI_SDIO_POOL_TAG);
         fdo->TxDrainBuf = NULL;
+    }
+    if (fdo->FwDramBuf) {
+        ExFreePoolWithTag(fdo->FwDramBuf, MAGI_SDIO_POOL_TAG);
+        fdo->FwDramBuf    = NULL;
+        fdo->FwDramLen    = 0u;
+        fdo->FwDramPadded = 0u;
+    }
+    if (fdo->FwIramBuf) {
+        ExFreePoolWithTag(fdo->FwIramBuf, MAGI_SDIO_POOL_TAG);
+        fdo->FwIramBuf    = NULL;
+        fdo->FwIramLen    = 0u;
+        fdo->FwIramPadded = 0u;
     }
 }
 
@@ -1902,6 +2804,7 @@ static NTSTATUS MagiSdioDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT
     fdo->Device     = device;
     fdo->SdioVid    = SKW6621S_SDIO_VENDOR_ID;
     fdo->SdioPid    = SKW6621S_SDIO_DEVICE_ID;
+    fdo->RxNextPktNum = 0u;
     /* Locally administered unicast MAC for bring-up (02:4D:41:47:49:01 = "MAGI"). */
     fdo->MacAddr[0] = 0x02u;
     fdo->MacAddr[1] = 0x4Du;
@@ -1922,7 +2825,7 @@ static NTSTATUS MagiSdioDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT
 
     fdo->TxRing     = (PMAGI_SDIO_TX_RING)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MAGI_SDIO_TX_RING), MAGI_SDIO_POOL_TAG);
     fdo->TxFrameBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAGI_SDIO_MAX_FRAME_BYTES, MAGI_SDIO_POOL_TAG);
-    fdo->RxFrameBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAGI_SDIO_MAX_FRAME_BYTES, MAGI_SDIO_POOL_TAG);
+    fdo->RxFrameBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAGI_SDIO_RX_BUF_BYTES, MAGI_SDIO_POOL_TAG);
     fdo->TxDrainBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, MAGI_SDIO_MAX_PACKET_BYTES, MAGI_SDIO_POOL_TAG);
     if (!fdo->TxRing || !fdo->TxFrameBuf || !fdo->RxFrameBuf || !fdo->TxDrainBuf) {
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1956,7 +2859,8 @@ static NTSTATUS MagiSdioDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT
         return st;
     }
 
-    WDF_TIMER_CONFIG_INIT_PERIODIC(&tcfg, MagiSdioRxPollTimer, 10u);
+    /* One-shot fallback timer (re-armed on RX stall, DAT1 backoff, or polling-only mode). */
+    WDF_TIMER_CONFIG_INIT(&tcfg, MagiSdioRxPollTimer);
     tcfg.AutomaticSerialization = FALSE;
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;

@@ -2,7 +2,7 @@
 /*
  * Shared kernel-mode bus interface between magisdio.sys (SeekWave SWT6621S SDIO bus
  * FDO/enumerator on ACPI\RKCP6621) and its child function drivers:
- *   - magiwifi.sys (MAGISDIO\SKW6621_WIFI, NDIS 6.80 miniport)
+ *   - magiwifi.sys (MAGISDIO\SKW6621_WIFI, WiFiCx 1.2 + NetAdapterCx 2.5)
  *   - magibt.sys   (MAGISDIO\SKW6621_BT, KMDF BTHX lower filter)
  */
 #pragma once
@@ -10,18 +10,20 @@
 #include <stdint.h>
 
 #define MAGI_SDIO_IFACE_VERSION_1    1u
-#define MAGI_SDIO_MAX_PORTS          8u
-#define MAGI_SDIO_MAX_PACKET_BYTES   2048u
+#define MAGI_SDIO_MAX_PORTS          12u
+/* SeekWave SV6160LITE SDIO2 slot is 1536 bytes: 4B header + 1528B max payload + 4B EOF. */
+#define MAGI_SDIO_MAX_PACKET_BYTES   1528u
 
-/* SeekWave SWT6621S logical SDIO channel/port assignments. */
-#define MAGI_SDIO_PORT_LOOPCHECK     0u
-#define MAGI_SDIO_PORT_WIFI_CMD      1u
+/* SeekWave SWT6621S (SV6160LITE, SDIO2) logical SDIO channel/port assignments. */
+#define MAGI_SDIO_PORT_LOOPCHECK     1u
 #define MAGI_SDIO_PORT_BT_CMD        2u
 #define MAGI_SDIO_PORT_BT_AUDIO      3u
-#define MAGI_SDIO_PORT_WIFI_DATA0    4u
+#define MAGI_SDIO_PORT_BT_ISOC       4u
 #define MAGI_SDIO_PORT_BT_DATA       5u
-#define MAGI_SDIO_PORT_WIFI_DATA1    6u
-#define MAGI_SDIO_PORT_CP_LOG        7u
+#define MAGI_SDIO_PORT_WIFI_CMD      6u
+#define MAGI_SDIO_PORT_WIFI_DATA0    7u
+#define MAGI_SDIO_PORT_WIFI_DATA1    8u
+#define MAGI_SDIO_PORT_CP_LOG        9u
 
 /* Per-child allowed logical port bitmasks enforced by magisdio.sys. */
 #define MAGI_SDIO_WIFI_PORT_MASK     ((1u << MAGI_SDIO_PORT_WIFI_CMD) | \
@@ -29,10 +31,11 @@
                                       (1u << MAGI_SDIO_PORT_WIFI_DATA1))
 #define MAGI_SDIO_BT_PORT_MASK       ((1u << MAGI_SDIO_PORT_BT_CMD) | \
                                       (1u << MAGI_SDIO_PORT_BT_AUDIO) | \
+                                      (1u << MAGI_SDIO_PORT_BT_ISOC) | \
                                       (1u << MAGI_SDIO_PORT_BT_DATA))
 
-/* SeekWave SWT6621S packet header flags. */
-#define MAGI_SDIO_PKT_FLAG_EOF       0x01u
+/* SeekWave SWT6621S SDIO2 packet header byte-2 EOF marker (0x00800000 LE). */
+#define MAGI_SDIO_PKT_FLAG_EOF       0x80u
 
 /* Child PDO hardware IDs enumerated by magisdio.sys. */
 #define MAGI_SDIO_HWID_WIFI_W        L"MAGISDIO\\SKW6621_WIFI"
@@ -64,7 +67,11 @@ typedef struct _MAGI_SDIO_BUS_INFO {
     BOOLEAN FirmwareLoaded;
 } MAGI_SDIO_BUS_INFO, *PMAGI_SDIO_BUS_INFO;
 
-/* RX callback invoked at PASSIVE_LEVEL outside BusIoLock under per-port EX_RUNDOWN_REF. */
+/*
+ * RX callback invoked by magisdio.sys at PASSIVE_LEVEL outside BusIoLock under per-port
+ * EX_RUNDOWN_REF. Callbacks MUST NOT invoke RegisterPort or UnregisterPort (re-entering
+ * PortRegLock / waiting on the same EX_RUNDOWN_REF will deadlock).
+ */
 typedef VOID (*PFN_MAGI_SDIO_RX_CALLBACK)(
     _In_opt_ PVOID ClientContext,
     _In_ UCHAR Port,
@@ -102,6 +109,7 @@ typedef NTSTATUS (*PFN_MAGI_SDIO_QUEUE_PORT_PACKET)(
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length);
 
+/* Snapshot current SDIO bus identity and link/firmware readiness (safe at <= DISPATCH_LEVEL). */
 typedef NTSTATUS (*PFN_MAGI_SDIO_QUERY_BUS_INFO)(
     _In_ PVOID Context,
     _Out_ PMAGI_SDIO_BUS_INFO OutInfo);

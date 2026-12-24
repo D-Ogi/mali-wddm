@@ -9,7 +9,7 @@ Class       = System
 ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %MagiMfg%
 CatalogFile = magisdio.cat
-DriverVer   = 12/23/2026,0.2.0.0
+DriverVer   = 12/23/2026,0.3.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -22,9 +22,9 @@ DefaultDestDir = 13
 magisdio.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0...16299
+%MagiMfg% = Standard,NTARM64.10.0...22000
 
-[Standard.NTARM64.10.0...16299]
+[Standard.NTARM64.10.0...22000]
 %MagiSdio.DeviceDesc% = MagiSdio_Inst, ACPI\RKCP6621
 
 [MagiSdio_Inst.NTARM64]

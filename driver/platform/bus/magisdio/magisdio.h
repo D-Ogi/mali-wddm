@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 /*
- * Clean-room RK3562 Synopsys DW-MSHC SDIO (0xFF890000) + SeekWave SWT6621S (1FFE:6621)
- * register definitions, CMD52/CMD53 encoders, CIS parser, packet framing, and service
- * reference-counting state machine (pure C11, host unit-testable).
+ * Clean-room RK3562 Synopsys DW-MSHC SDIO (0xFF890000) + SeekWave SWT6621S (1FFE:6621,
+ * SV6160LITE SDIO2) register definitions, CMD52/CMD53 encoders, CIS parser, SDIO2 packet
+ * framing/demux, and CP service reference-counting state machine (pure C11, host-testable).
  */
 #pragma once
 
@@ -28,9 +28,10 @@
 #define DWMMC_MINTSTS         0x040u
 #define DWMMC_RINTSTS         0x044u
 #define DWMMC_STATUS          0x048u
-#define DWMMC_FIFOTH          0x04Cu
 #define DWMMC_VERID           0x06Cu
 #define DWMMC_DATA            0x200u
+
+#define DWMMC_STATUS_DATA_BUSY (1u << 9)
 
 #define DWMMC_CTRL_INT_ENABLE (1u << 4)
 #define DWMMC_CMD_START       (1u << 31)
@@ -64,7 +65,7 @@
 #define RK_GPIO_DDR_L               0x0008u
 #define RK_GPIO_DDR_H               0x000Cu
 
-/* SeekWave SWT6621S SDIO identity, pins, and Function 1 registers. */
+/* SeekWave SWT6621S (SV6160LITE) SDIO identity, pins, and Function 0 / Function 1 registers. */
 #define SKW6621S_SDIO_VENDOR_ID     0x1FFEu
 #define SKW6621S_SDIO_DEVICE_ID     0x6621u
 #define SKW_WIFI_VBAT_PIN           0u   /* GPIO0_A0 */
@@ -72,24 +73,60 @@
 #define SKW_WIFI_HOST_WAKE_PIN      12u  /* GPIO0_B4 */
 #define SKW_BT_WAKE_PIN             23u  /* GPIO0_C7 */
 
-#define SKW_FN1_DATA_FIFO_REG       0x000Fu
-#define SKW_FN1_RX_LEN_LO_REG       0x0108u
-#define SKW_FN1_RX_LEN_HI_REG       0x0109u
-#define SKW_FN1_RX_STATUS_REG       0x010Au
-#define SKW_FN1_SRAM_ADDR0_REG      0x015Cu
-#define SKW_FN1_SRAM_ADDR1_REG      0x015Du
-#define SKW_FN1_SRAM_ADDR2_REG      0x015Eu
-#define SKW_FN1_SRAM_ADDR3_REG      0x015Fu
-#define SKW_FN1_CP_SVC_CTRL_REG     0x0160u
-#define SKW_FN1_CP_BOOT_KICK_REG    0x0161u
+/* Function 0 (CCCR / FBR1 / vendor control registers, accessed via CMD52 Fn0). */
+#define SKW_FN0_CCCR_IEN_REG        0x0004u
+#define SKW_FN0_CCCR_INT_PEND_REG   0x0005u
+#define SKW_FN0_CCCR_IO_ABORT_REG   0x0006u
+#define SKW_FN0_CCCR_BUS_IF_REG     0x0007u
+#define SKW_FN0_CCCR_INT_EXT_REG    0x0016u
+#define SKW_FN0_SRAM_ADDR0_REG      0x015Cu
+#define SKW_FN0_SRAM_ADDR1_REG      0x015Du
+#define SKW_FN0_SRAM_ADDR2_REG      0x015Eu
+#define SKW_FN0_SRAM_ADDR3_REG      0x015Fu
+#define SKW_FN0_CP_DL_DONE_REG      0x0160u
+#define SKW_FN0_CP_MEM_PWR_SEL_REG  0x0164u
+#define SKW_FN0_CP_DMA_TYPE_REG     0x0165u
+#define SKW_FN0_CP_NOSLEEP_REG      0x0167u
+#define SKW_FN0_CP_MEM_PWR_ACK_REG  0x0180u
+#define SKW_FN0_CP_SVC_CMD_REG      0x01B0u
+
+/* Function 1 CMD53 transfer addresses. */
+#define SKW_FN1_SRAM_FIFO_REG       0x000Fu /* incr_addr=true: CP SRAM read/write & FW download */
+#define SKW_FN1_SDMA_FIFO_REG       0x0020u /* incr_addr=false: runtime SDMA packet TX/RX */
+
+/* CP shared SRAM addresses on SV6160LITE / SWT6621S. */
+#define SKW_SRAM_CHIP_ID_ADDR       0x40000000u
+#define SKW_SRAM_SVC_EN_ADDR        0x40100000u
+#define SKW_SRAM_SMEM_PWR_ADDR      0x40108000u
+#define SKW_SRAM_IRAM_ADDR          0x00100000u
+#define SKW_SRAM_DRAM_ADDR          0x20200000u
+
+/* CP service command register (Fn0 0x01B0) bits. */
+#define SKW_CP_SVC_CMD_WIFI_START   0x01u
+#define SKW_CP_SVC_CMD_WIFI_STOP    0x02u
+#define SKW_CP_SVC_CMD_BT_START     0x04u
+#define SKW_CP_SVC_CMD_BT_STOP      0x08u
+#define SKW_CP_SVC_CMD_MEM_POWERON  0x40u
+
+#define SKW_CP_MEM_SEL_WIFI         0x02u
+#define SKW_CP_MEM_SEL_BT           0x03u
 
 #define SKW_CP_SVC_BIT_WIFI         0x01u
 #define SKW_CP_SVC_BIT_BT           0x02u
 
+/* SDIO2 packet framing and SDMA batch geometry (SV6160LITE: slot=1536B, blk=512B). */
 #define MAGI_SDIO_PKT_HDR_BYTES     4u
+#define MAGI_SDIO_PKT_EOF_BYTES     4u
+#define MAGI_SDIO_UCOM_HDR_BYTES    12u
+#define MAGI_SDIO_SDIO2_SLOT_BYTES  1536u
 #define MAGI_SDIO_BLOCK_BYTES       512u
-#define MAGI_SDIO_MAX_FRAME_BYTES   (((MAGI_SDIO_PKT_HDR_BYTES + MAGI_SDIO_MAX_PACKET_BYTES) + \
-                                      (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u))
+/* 64 slots * 1536B + 512B trailer = 98,816B (193 blocks, within SDIO 3.0 511-block CMD53 ceiling). */
+#define MAGI_SDIO_MAX_RX_BATCH      64u
+#define MAGI_SDIO_MAX_RX_HINT       MAGI_SDIO_MAX_RX_BATCH
+#define MAGI_SDIO_RX_BUF_BYTES      ((MAGI_SDIO_MAX_RX_BATCH * MAGI_SDIO_SDIO2_SLOT_BYTES) + MAGI_SDIO_BLOCK_BYTES)
+#define MAGI_SDIO_MAX_FRAME_BYTES   ((((MAGI_SDIO_PKT_HDR_BYTES + ((MAGI_SDIO_MAX_PACKET_BYTES + 3u) & ~3u) + \
+                                        MAGI_SDIO_PKT_EOF_BYTES) + (MAGI_SDIO_BLOCK_BYTES - 1u)) & \
+                                       ~(MAGI_SDIO_BLOCK_BYTES - 1u)))
 
 /* Service reference-counting state (pure C11, host unit-testable). */
 typedef struct magisdio_svc_state {
@@ -106,7 +143,29 @@ bool magisdio_parse_cis_manfid(const uint8_t * cis, uint32_t cis_len, uint16_t *
 /* Check whether a logical port is permitted for a child PDO's port mask. */
 bool magisdio_port_allowed(uint32_t allowed_mask, uint8_t port);
 
-/* Encode a SeekWave logical-port packet with 4-byte LE header and zeroed alignment/block padding.
+/* Return true for SDIO2 ucom/control ports (LOOPCHECK + BT ports 1..5) that carry a 12-byte CP RX header. */
+bool magisdio_is_ucom_port(uint8_t port);
+
+/* Return true if an SDIO2 RX slot carries the EOF sentinel (byte 2 bit 7 set). */
+bool magisdio_rx_slot_is_eof(const uint8_t * slot, uint32_t slot_len);
+
+/* Compute the 512-byte block-aligned SDMA RX read size for pkt_count slots (clamped to 1..MAX_RX_BATCH). */
+uint32_t magisdio_rx_batch_bytes(uint32_t pkt_count);
+
+/* Extract the 32-bit LE next-packet count from the final 4 bytes of an SDMA RX transfer. */
+uint32_t magisdio_rx_batch_next_count(const uint8_t * buf, uint32_t read_bytes);
+
+/* Validate an SDMA RX next-packet count hint (rejects 0xFFFFFFFF bus faults and values > MAX_RX_HINT). */
+bool magisdio_rx_next_count_valid(uint32_t next_count);
+
+/* Encode a SeekWave SWT6621S SDIO2 TX packet:
+ *   [aligned_len_lo, aligned_len_hi, flags, port] + payload (zero-padded to 4B) + [00, 00, 80, 00] EOF trailer
+ *   + optional zero padding to 512-byte SDIO block boundary.
+ * Hardware wire invariant (SV6160LITE SDIO2): the CP TX DMA parser steps by the 16-bit header length
+ * field from offset +4 to locate the 32-bit EOF sentinel (0x00800000), so header length MUST carry the
+ * 4-byte-aligned body stride (`(payload_len + 3) & ~3`). All upper protocols (BT H4, Wi-Fi skw_msg,
+ * Wi-Fi skw_tx_desc) are self-delimiting. By contrast, SDMA RX uses fixed 1536-byte slots, so the CP
+ * may populate exact unaligned byte counts in RX slot headers.
  * Returns total encoded byte length (> 0) on success, or 0 on invalid parameters / insufficient out_cap. */
 uint32_t magisdio_frame_encode(
     uint8_t port,
@@ -117,7 +176,9 @@ uint32_t magisdio_frame_encode(
     uint32_t out_cap,
     bool pad_block_512);
 
-/* Decode a SeekWave logical-port packet frame. Returns true if header and bounds are valid. */
+/* Decode one SeekWave SWT6621S SDIO2 RX slot (up to 1536 bytes).
+ * Rejects EOF sentinels (flags & 0x80). On ucom ports (1..5), strips the 12-byte CP RX header
+ * (returning true with *out_payload_len == 0 for 12-byte credit/ack frames). */
 bool magisdio_frame_decode(
     const uint8_t * frame,
     uint32_t frame_len,
@@ -134,5 +195,11 @@ bool magisdio_svc_update(
     bool * out_hw_toggle,
     bool * out_hw_enabled);
 
-/* Compute the CP service control register byte (BIT0=Wi-Fi, BIT1=BT) from current refcounts. */
+/* Compute the Fn0 0x01B0 service command byte (1 << ((service << 1) | (enable ? 0 : 1))). */
+uint8_t magisdio_svc_cmd_byte(MAGI_SDIO_SERVICE service, bool enable);
+
+/* Compute the Fn0 0x0164 service memory-poweron selector (2=Wi-Fi, 3=BT, 0=invalid). */
+uint8_t magisdio_svc_mem_sel(MAGI_SDIO_SERVICE service);
+
+/* Compute the active-service summary mask (BIT0=Wi-Fi, BIT1=BT) from current refcounts. */
 uint8_t magisdio_svc_mask(const magisdio_svc_state_t * state);

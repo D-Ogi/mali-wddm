@@ -166,17 +166,14 @@ static VOID MagiBtSdioRxCallback(
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length)
 {
-    PMAGI_BT_CTX  ctx = (PMAGI_BT_CTX)ClientContext;
-    UCHAR         pktType;
-    WDFQUEUE      targetQ;
+    PMAGI_BT_CTX   ctx = (PMAGI_BT_CTX)ClientContext;
+    UCHAR          pktType;
+    UCHAR          expectedH4;
+    WDFQUEUE       targetQ;
     MAGI_BT_RING * ring;
-    ULONG         minPayload;
-    ULONG         maxPayload;
-    const UCHAR * payload = Data;
-    ULONG         payloadLen = Length;
-    WDFREQUEST    compReq = NULL;
-    NTSTATUS      compSt = STATUS_SUCCESS;
-    SIZE_T        compInfo = 0u;
+    ULONG          minPayload;
+    ULONG          maxPayload;
+    ULONG          off = 0u;
 
     if (!ctx || !Data || Length == 0u) {
         return;
@@ -184,46 +181,105 @@ static VOID MagiBtSdioRxCallback(
 
     if (Port == MAGI_SDIO_PORT_BT_CMD) {
         pktType    = HciPacketEvent;
+        expectedH4 = H4_TYPE_EVENT;
         targetQ    = ctx->EventReadQueue;
         ring       = &ctx->EventRing;
         minPayload = 2u;
         maxPayload = 257u;
-        if (payloadLen > 1u && payload[0] == H4_TYPE_EVENT &&
-            magi_h4_expected_length(payload, (uint32_t)payloadLen) == (uint32_t)payloadLen) {
-            payload++;
-            payloadLen--;
-        }
     } else if (Port == MAGI_SDIO_PORT_BT_DATA) {
         pktType    = HciPacketAclData;
+        expectedH4 = H4_TYPE_ACL_DATA;
         targetQ    = ctx->AclReadQueue;
         ring       = &ctx->AclRing;
         minPayload = 4u;
         maxPayload = MAGI_BT_MAX_PKT - 1u;
-        if (payloadLen > 1u && payload[0] == H4_TYPE_ACL_DATA &&
-            magi_h4_expected_length(payload, (uint32_t)payloadLen) == (uint32_t)payloadLen) {
-            payload++;
-            payloadLen--;
-        }
     } else {
         return;
     }
 
-    WdfSpinLockAcquire(ctx->RxLock);
-    if (!ctx->RxActive) {
-        /* Transport deactivated; drop late packet safely. */
-    } else if (payloadLen < minPayload || payloadLen > maxPayload ||
-        !BtRingPush(ring, pktType, payload, payloadLen)) {
-        ctx->RxOverflowDrops++;
-    } else if (NT_SUCCESS(WdfIoQueueRetrieveNextRequest(targetQ, &compReq))) {
-        compSt = BtFillReadRequest(compReq, BtRingPeek(ring), &compInfo);
-        if (NT_SUCCESS(compSt)) {
-            BtRingPop(ring);
-        }
-    }
-    WdfSpinLockRelease(ctx->RxLock);
+    /* Demux one or more H4-framed HCI packets (trimming 0..3 trailing SDIO2 zero-pad bytes). */
+    while (off < Length) {
+        ULONG      rem = Length - off;
+        uint32_t   expLen;
+        ULONG      payloadLen;
+        WDFREQUEST compReqs[8];
+        NTSTATUS   compSts[8];
+        SIZE_T     compInfos[8];
+        ULONG      compCount = 0u;
+        ULONG      i;
 
-    if (compReq) {
-        WdfRequestCompleteWithInformation(compReq, compSt, compInfo);
+        /* Skip 1..3 trailing zero-pad bytes after at least one complete H4 packet. */
+        if (off > 0u && rem < 4u && Data[off] == 0u) {
+            BOOLEAN allZero = TRUE;
+            for (i = 0u; i < rem; i++) {
+                if (Data[off + i] != 0u) {
+                    allZero = FALSE;
+                    break;
+                }
+            }
+            if (allZero) {
+                break;
+            }
+        }
+
+        if (Data[off] != expectedH4) {
+            WdfSpinLockAcquire(ctx->RxLock);
+            ctx->RxOverflowDrops++;
+            WdfSpinLockRelease(ctx->RxLock);
+            break;
+        }
+
+        expLen = magi_h4_expected_length(Data + off, (uint32_t)rem);
+        if (expLen < (1u + minPayload) || expLen > (uint32_t)rem || (expLen - 1u) > maxPayload) {
+            WdfSpinLockAcquire(ctx->RxLock);
+            ctx->RxOverflowDrops++;
+            WdfSpinLockRelease(ctx->RxLock);
+            break;
+        }
+
+        payloadLen = (ULONG)(expLen - 1u);
+
+        {
+            BOOLEAN pushed = FALSE;
+            WdfSpinLockAcquire(ctx->RxLock);
+            if (!ctx->RxActive) {
+                /* Transport deactivated; drop late packet safely. */
+            } else if (!BtRingPush(ring, pktType, Data + off + 1u, payloadLen)) {
+                ctx->RxOverflowDrops++;
+            } else {
+                pushed = TRUE;
+            }
+            WdfSpinLockRelease(ctx->RxLock);
+
+            if (pushed) {
+                do {
+                    compCount = 0u;
+                    WdfSpinLockAcquire(ctx->RxLock);
+                    while (ctx->RxActive && compCount < 8u && !BtRingIsEmpty(ring)) {
+                        WDFREQUEST req = NULL;
+                        NTSTATUS   st;
+                        SIZE_T     info = 0u;
+                        if (!NT_SUCCESS(WdfIoQueueRetrieveNextRequest(targetQ, &req))) {
+                            break;
+                        }
+                        st = BtFillReadRequest(req, BtRingPeek(ring), &info);
+                        compReqs[compCount]  = req;
+                        compSts[compCount]   = st;
+                        compInfos[compCount] = info;
+                        compCount++;
+                        if (NT_SUCCESS(st)) {
+                            BtRingPop(ring);
+                        }
+                    }
+                    WdfSpinLockRelease(ctx->RxLock);
+
+                    for (i = 0u; i < compCount; i++) {
+                        WdfRequestCompleteWithInformation(compReqs[i], compSts[i], compInfos[i]);
+                    }
+                } while (compCount == 8u);
+            }
+        }
+        off += (ULONG)expLen;
     }
 }
 
@@ -367,7 +423,7 @@ static VOID MagiBtIoDeviceControl(
 
                 /* Default queue runs at WdfExecutionLevelPassive; TxLock serializes TxBuf + SDIO TX. */
                 WdfWaitLockAcquire(ctx->TxLock, NULL);
-                if (ctx->SdioBound && ctx->TransportReady) {
+                if (ctx->SdioBound && ctx->TransportReady && ctx->ServiceEnabled) {
                     ctx->TxBuf[0] = pktType;
                     RtlCopyMemory(&ctx->TxBuf[1], wr->Data, dataLen);
                     txSt = ctx->SdioIface.SendPortPacket(
@@ -396,26 +452,35 @@ static VOID MagiBtIoDeviceControl(
         case IOCTL_BTHX_READ_HCI:
         {
             SIZE_T inLen = 0u;
+            SIZE_T outLen = 0u;
             const VOID * pktTypePtr = BtGetInputBuffer(Request, &inLen);
-            UCHAR pktType = 0u;
+            PVOID outBuf = BtGetOutputBuffer(Request, &outLen);
+            BTHX_HCI_PACKET_TYPE reqType = HciPacketCommand;
+            ULONG minPayload = 0u;
             WDFQUEUE targetQ = NULL;
             MAGI_BT_RING * ring = NULL;
             BOOLEAN haveData = FALSE;
 
-            /* bthmini.sys passes a 1-byte UCHAR packet-type selector (HciPacketEvent / HciPacketAclData). */
-            if (!pktTypePtr || inLen < sizeof(UCHAR)) {
+            /* bthmini.sys passes a 4-byte BTHX_HCI_PACKET_TYPE selector (HciPacketEvent / HciPacketAclData). */
+            if (!pktTypePtr || inLen != sizeof(BTHX_HCI_PACKET_TYPE)) {
                 status = STATUS_INVALID_PARAMETER;
                 break;
             }
-            pktType = *(const UCHAR *)pktTypePtr;
-            if (pktType == (UCHAR)HciPacketEvent) {
-                targetQ = ctx->EventReadQueue;
-                ring    = &ctx->EventRing;
-            } else if (pktType == (UCHAR)HciPacketAclData) {
-                targetQ = ctx->AclReadQueue;
-                ring    = &ctx->AclRing;
+            RtlCopyMemory(&reqType, pktTypePtr, sizeof(reqType));
+            if (reqType == HciPacketEvent) {
+                targetQ    = ctx->EventReadQueue;
+                ring       = &ctx->EventRing;
+                minPayload = 2u;
+            } else if (reqType == HciPacketAclData) {
+                targetQ    = ctx->AclReadQueue;
+                ring       = &ctx->AclRing;
+                minPayload = 4u;
             } else {
                 status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            if (!outBuf || outLen < FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + minPayload) {
+                status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
 
@@ -555,9 +620,11 @@ static NTSTATUS MagiBtD0Entry(
     if (!ctx->ServiceEnabled) {
         st = ctx->SdioIface.SetServiceState(
             ctx->SdioIface.Header.Context, MagiSdioServiceBt, TRUE);
-        if (NT_SUCCESS(st)) {
-            ctx->ServiceEnabled = TRUE;
+        if (!NT_SUCCESS(st)) {
+            MagiBtDeactivateSdio(ctx);
+            return st;
         }
+        ctx->ServiceEnabled = TRUE;
     }
 
     WdfWaitLockAcquire(ctx->TxLock, NULL);
