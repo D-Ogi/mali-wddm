@@ -31,13 +31,12 @@ $ccFlags = @(
     "-Wno-invalid-token-paste",
     "/D_ARM64_=1", "/DARM64=1", "/D_WIN64=1",
     "/DKMDF_VERSION_MAJOR=1", "/DKMDF_VERSION_MINOR=33",
-    "/DNTDDI_VERSION=0x0A00000C", "/D_WIN32_WINNT=0x0A00",
+    "/DNTDDI_VERSION=0x0A00000B", "/D_WIN32_WINNT=0x0A00",
     "/imsvc", "$wdkRoot\Include\wdf\kmdf\1.33",
     "/imsvc", "$wdkRoot\Include\$KitVersion\km",
     "/imsvc", "$wdkRoot\Include\$KitVersion\km\crt",
     "/imsvc", "$wdkRoot\Include\$KitVersion\shared",
     "/imsvc", "$sdkRoot\Include\$KitVersion\shared",
-    "/imsvc", "$sdkRoot\Include\$KitVersion\um",
     "/I$PSScriptRoot"
 )
 
@@ -58,10 +57,10 @@ $kmdfLib = "$wdkRoot\Lib\wdf\kmdf\ARM64\1.33"
 Write-Host "==> Linking $sysOut ($linkerExe)"
 $linkArgs = @(
     "/NOLOGO", "/MACHINE:ARM64", "/DRIVER", "/SUBSYSTEM:NATIVE,10.00", "/ENTRY:FxDriverEntry",
-    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/NXCOMPAT", "/DYNAMICBASE", "/INTEGRITYCHECK", "/Brepro",
+    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/ALIGN:0x1000", "/NXCOMPAT", "/DYNAMICBASE", "/HIGHENTROPYVA", "/INTEGRITYCHECK", "/Brepro",
     "/LIBPATH:$libDir", "/LIBPATH:$kmdfLib", "/OUT:$sysOut"
 )
-if ($linkerInfo.IsMsvc) { $linkArgs += "/BASE:0x1C0000000" } else { $linkArgs += "/ALIGN:0x1000" }
+if ($linkerInfo.IsMsvc) { $linkArgs += "/BASE:0x1C0000000" } else { $linkArgs += "/TSAWARE:NO" }
 $linkArgs += $objs
 $linkArgs += @("WdfDriverEntry.lib", "WdfLdr.lib", "ntoskrnl.lib", "hal.lib", "bufferoverflowfastfailk.lib", "libcntpr.lib")
 & $linkerExe @linkArgs

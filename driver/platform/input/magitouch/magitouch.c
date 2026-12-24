@@ -56,6 +56,10 @@ typedef struct _MAGI_TOUCH_DEV_CTX {
     ULONG                LastDiagStatus;
     ULONG                LastDiagFwDone;
     ULONG                LastDiagB0;
+    ULONG                TouchSubmits;
+    ULONG                VhfLastErr;
+    BOOLEAN              TouchDiagLogged;
+    ULONG                LastLoggedVhfErr;
     magi_touch_tracker_t Tracker;
 } MAGI_TOUCH_DEV_CTX, *PMAGI_TOUCH_DEV_CTX;
 
@@ -431,6 +435,40 @@ static VOID MagiTouchRecordDiagLocked(
     }
 }
 
+static VOID MagiTouchRecordSubmitDiagLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
+{
+    WDFKEY  hKey = NULL;
+    BOOLEAN needWrite;
+    DECLARE_CONST_UNICODE_STRING(uSubmits, L"TouchSubmits");
+    DECLARE_CONST_UNICODE_STRING(uVhfErr, L"VhfLastErr");
+
+    if (!Ctx || !Ctx->Device) {
+        return;
+    }
+    /* Write once on first successful touch report or when VhfLastErr changes (zero periodic churn). */
+    needWrite = ((!Ctx->TouchDiagLogged && Ctx->TouchSubmits > 0u) ||
+                 (Ctx->VhfLastErr != Ctx->LastLoggedVhfErr)) ? TRUE : FALSE;
+    if (!needWrite) {
+        return;
+    }
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Ctx->Device,
+            PLUGPLAY_REGKEY_DEVICE,
+            KEY_SET_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &hKey))) {
+        NTSTATUS st1 = WdfRegistryAssignULong(hKey, &uSubmits, Ctx->TouchSubmits);
+        NTSTATUS st2 = WdfRegistryAssignULong(hKey, &uVhfErr, Ctx->VhfLastErr);
+        WdfRegistryClose(hKey);
+        if (NT_SUCCESS(st1) && NT_SUCCESS(st2)) {
+            if (Ctx->TouchSubmits > 0u) {
+                Ctx->TouchDiagLogged = TRUE;
+            }
+            Ctx->LastLoggedVhfErr = Ctx->VhfLastErr;
+        }
+    }
+}
+
 /* RK3562 ACPI DSDT exposes I2C2 (0xFFA10000) directly; CRU GATE_CON19 (0xFF10034C) and
  * IOC_GRF GPIO0 (0xFF080000) are pre-mapped once in PrepareHardware and use atomic write-masked writes. */
 static BOOLEAN Rk3562EnableI2c2ClockAndPinsLocked(_In_ PMAGI_TOUCH_DEV_CTX Ctx)
@@ -560,10 +598,55 @@ static ULONG GslEnsureFirmwareCachedLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
     return 0u;
 }
 
+static BOOLEAN GslResetChipLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
+{
+    UCHAR cmd;
+    UCHAR zeros4[4] = { 0u, 0u, 0u, 0u };
+
+    cmd = 0x88u;
+    if (!RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u) ||
+        !MagiTouchSleepMsCancelable(Ctx, 10u)) {
+        return FALSE;
+    }
+    cmd = 0x04u;
+    if (!RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, 0xE4u, &cmd, 1u) ||
+        !MagiTouchSleepMsCancelable(Ctx, 10u)) {
+        return FALSE;
+    }
+    if (!RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_POWER, zeros4, 4u) ||
+        !MagiTouchSleepMsCancelable(Ctx, 10u)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Silead GSL3673 startup_chip sequence verified on DOOGEE U10 (incar_ts.ko):
+ * release MCU reset (0xE0 = 0x00), wait 10 ms, then issue the 5x internal page
+ * 0x01FE0000 / reg 0x78 = 0x80000005 scan-enable kick (5 ms each) + 50 ms settle. */
+static BOOLEAN GslStartupChipLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
+{
+    static const UCHAR pageWake[4] = { 0x00u, 0x00u, 0xFEu, 0x01u };
+    static const UCHAR scanKick[4] = { 0x05u, 0x00u, 0x00u, 0x80u };
+    UCHAR cmd = 0x00u;
+    ULONG kick;
+
+    if (!RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u) ||
+        !MagiTouchSleepMsCancelable(Ctx, 10u)) {
+        return FALSE;
+    }
+    for (kick = 0u; kick < 5u; kick++) {
+        if (!RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, 0xF0u, pageWake, 4u) ||
+            !RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, 0x78u, scanKick, 4u) ||
+            !MagiTouchSleepMsCancelable(Ctx, 5u)) {
+            return FALSE;
+        }
+    }
+    return MagiTouchSleepMsCancelable(Ctx, 50u);
+}
+
 static VOID GslDownloadFirmwareLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
 {
     UCHAR   cmd;
-    UCHAR   zeros4[4] = { 0u, 0u, 0u, 0u };
     UCHAR   b0Buf[4]  = { 0u, 0u, 0u, 0u };
     ULONG   diagStatus;
     ULONG   fwDone  = 0u;
@@ -615,12 +698,12 @@ static VOID GslDownloadFirmwareLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_IPD), RK_I2C_IPD_ALL);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->I2cBase + RK_I2C_CLKDIV), RK3562_I2C2_CLKDIV_SAFE);
 
-    /* Silead GSL3673 clear_reg sequence. */
+    /* Silead GSL3673 clear_reg sequence (matches DOOGEE U10 incar_ts: 0xE0=0x88, 0x80=0x03, 0xE4=0x04, 0xE0=0x00). */
     diagStatus = 2u;
     cmd = 0x88u;
     fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
     if (fwOk && MagiTouchSleepMsCancelable(Ctx, 20u)) {
-        cmd = 0x01u;
+        cmd = 0x03u;
         fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, 0x80u, &cmd, 1u);
     } else {
         fwOk = FALSE;
@@ -638,29 +721,17 @@ static VOID GslDownloadFirmwareLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
         fwOk = FALSE;
     }
 
-    /* Silead GSL3673 reset_chip sequence (single 4-byte write at 0xBC..0xBF). */
+    /* Silead GSL3673 pre-download reset_chip sequence. */
     if (fwOk && MagiTouchSleepMsCancelable(Ctx, 20u)) {
         diagStatus = 3u;
-        cmd = 0x88u;
-        fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
-    } else {
-        fwOk = FALSE;
-    }
-    if (fwOk && MagiTouchSleepMsCancelable(Ctx, 10u)) {
-        cmd = 0x04u;
-        fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, 0xE4u, &cmd, 1u);
-    } else {
-        fwOk = FALSE;
-    }
-    if (fwOk && MagiTouchSleepMsCancelable(Ctx, 10u)) {
-        fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_POWER, zeros4, 4u);
+        fwOk = GslResetChipLocked(Ctx);
     } else {
         fwOk = FALSE;
     }
 
     /* Download cached {offset, val} firmware entries, coalescing up to 7 contiguous 4-byte writes
      * (28 B <= 30 B I2C TX FIFO limit) per transaction for ~7x faster download (< 0.5 s). */
-    if (fwOk && MagiTouchSleepMsCancelable(Ctx, 10u)) {
+    if (fwOk) {
         diagStatus = 4u;
         i = 0u;
         while (i < Ctx->FwEntryCount) {
@@ -693,15 +764,15 @@ static VOID GslDownloadFirmwareLocked(_Inout_ PMAGI_TOUCH_DEV_CTX Ctx)
             i     += nRun;
             fwDone = (ULONG)i;
         }
-    } else {
-        fwOk = FALSE;
     }
 
-    /* Silead GSL3673 startup_chip and verified 0xB0 == 0x5A5A5A5A readback. */
+    /* Silead GSL3673 post-download startup_chip -> reset_chip -> startup_chip calibration
+     * sequence (matches DOOGEE U10 incar_ts init_chip), followed by 0xB0 == 0x5A5A5A5A verify. */
     if (fwOk && MagiTouchIsD0Active(Ctx)) {
         diagStatus = 5u;
-        cmd = 0x00u;
-        fwOk = RkI2cWriteBytesLocked(Ctx, GSL3673_I2C_ADDR, GSL_REG_STATUS, &cmd, 1u);
+        fwOk = GslStartupChipLocked(Ctx) &&
+               GslResetChipLocked(Ctx) &&
+               GslStartupChipLocked(Ctx);
     } else {
         fwOk = FALSE;
     }
@@ -896,13 +967,20 @@ static VOID MagiTouchPollTimer(_In_ WDFTIMER Timer)
             frameOk = TRUE;
             ctx->ConsecutiveErrors = 0u;
             if (report.contact_count > 0u) {
+                NTSTATUS vhfSt;
                 nextMs              = MAGI_TOUCH_POLL_ACTIVE_MS;
                 pkt.reportBuffer    = (PUCHAR)&report;
                 pkt.reportBufferLen = sizeof(report);
                 pkt.reportId        = MAGI_TOUCH_REPORT_ID;
-                if (NT_SUCCESS(VhfReadReportSubmit(ctx->VhfHandle, &pkt))) {
+                vhfSt               = VhfReadReportSubmit(ctx->VhfHandle, &pkt);
+                if (NT_SUCCESS(vhfSt)) {
                     ctx->Tracker = nextTracker;
+                    ctx->TouchSubmits++;
+                    ctx->VhfLastErr = 0u;
+                } else {
+                    ctx->VhfLastErr = (ULONG)vhfSt;
                 }
+                MagiTouchRecordSubmitDiagLocked(ctx);
             } else {
                 ctx->Tracker = nextTracker;
                 nextMs       = MAGI_TOUCH_POLL_IDLE_MS;

@@ -9,7 +9,7 @@ Class       = Bluetooth
 ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
 Provider    = %MagiMfg%
 CatalogFile = magibt.cat
-DriverVer   = 12/23/2026,0.2.0.0
+DriverVer   = 12/24/2026,0.3.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -22,9 +22,9 @@ DefaultDestDir = 13
 magibt.sys = 1
 
 [Manufacturer]
-%MagiMfg% = Standard,NTARM64.10.0...16299
+%MagiMfg% = Standard,NTARM64.10.0...22000
 
-[Standard.NTARM64.10.0...16299]
+[Standard.NTARM64.10.0...22000]
 %MagiBt.DeviceDesc% = MagiBt_Inst, MAGISDIO\SKW6621_BT
 
 [MagiBt_Inst.NTARM64]

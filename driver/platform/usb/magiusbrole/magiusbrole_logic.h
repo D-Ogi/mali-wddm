@@ -9,11 +9,9 @@
 #include <stdint.h>
 
 /* Synopsys DWC3 USB DRD controller (ACPI\RKCP0D10, USB0).
- * Full BAR is 0xFE500000 (4 MB); magiusbrole maps strictly the 4 KB DWC3
- * global/device control page at 0xFE50C000 (0xC000..0xCFFF), never colliding
- * with the xHCI register block at 0x0000..0xC0FF. */
-#define MAGI_DWC3_PHYS_BASE          0xFE500000ULL
-#define MAGI_DWC3_FULL_LEN           0x00400000u
+ * Full BAR is 0xFE500000 (4 MB); magiusbrole maps the 4 KB page at 0xFE50C000
+ * and accesses strictly DWC3 global/device registers at +0x110..+0x70C
+ * (abs 0xC110..0xC70C), never touching xHCI operational registers below 0xC100. */
 #define MAGI_DWC3_GLOBAL_PHYS        0xFE50C000ULL
 #define MAGI_DWC3_GLOBAL_LEN         0x00001000u
 
@@ -67,17 +65,26 @@
 
 /* RK817 PMIC on I2C0 (7-bit address 0x20).
  * HARD SAFETY RULE: NEVER write any RK817 register other than 0xB4 with
- * 0x44 (OTG_SWITCH ON) or 0x40 (OTG_SWITCH OFF). */
+ * 0x44 (OTG_SWITCH ON) or 0x40 (OTG_SWITCH OFF). Register 0xF0 is read-only. */
 #define MAGI_RK817_I2C_ADDR          0x20u
 #define MAGI_RK817_REG_POWER_EN3     0xB4u
 #define MAGI_RK817_OTG_SWITCH_ON     0x44u /* BIT6 write-mask | BIT2 OTG_SWITCH=1 */
 #define MAGI_RK817_OTG_SWITCH_OFF    0x40u /* BIT6 write-mask | BIT2 OTG_SWITCH=0 */
+#define MAGI_RK817_REG_SYS_STS       0xF0u /* Read-only System Status register */
+#define MAGI_RK817_SYS_STS_PLUG_IN   0x40u /* BIT6: external VBUS / charger present */
 
 /* HUSB320 Type-C CC controller on I2C0 (7-bit address 0x21). */
-#define MAGI_HUSB320_I2C_ADDR        0x21u
-#define MAGI_HUSB320_REG_PORTROLE    0x03u
-#define MAGI_HUSB320_PORTROLE_SRC    0x01u /* Host / Source / DFP (Rp pull-up) */
-#define MAGI_HUSB320_PORTROLE_SNK    0x02u /* Device / Sink / UFP (Rd pull-down) */
+#define MAGI_HUSB320_I2C_ADDR            0x21u
+#define MAGI_HUSB320_REG_PORTROLE        0x03u
+#define MAGI_HUSB320_PORTROLE_PRESERVE   0xC8u /* Preserve [7] rsvd, [6] ORIENTDEB, [3] AUDIOACC */
+#define MAGI_HUSB320_PORTROLE_MASK       0x37u /* Mutable role bits: [5:4] TRY + [2:0] DRP/SNK/SRC */
+#define MAGI_HUSB320_PORTROLE_SRC        0x01u /* Host / Source / DFP (Rp pull-up) */
+#define MAGI_HUSB320_PORTROLE_SNK        0x02u /* Device / Sink / UFP (Rd pull-down) */
+#define MAGI_HUSB320_REG_STATUS          0x11u /* Read-only STATUS register */
+#define MAGI_HUSB320_STATUS_ATTACH       0x01u /* BIT0: 1 = attached state, 0 = unattached */
+#define MAGI_HUSB320_STATUS_VSAFE0V      0x40u /* BIT6: 1 = VBUS at vSafe0V, 0 = not vSafe0V */
+#define MAGI_HUSB320_REG_TYPE            0x13u /* Read-only TYPE register */
+#define MAGI_HUSB320_TYPE_SOURCE         0x08u /* BIT3: 1 = Attached.SRC (debounced Sink Rd) */
 
 /* RK3562 SARADC v2 (0xFF730000) and PERI_CRU (0xFF130000). */
 #define MAGI_SARADC_PHYS             0xFF730000ULL

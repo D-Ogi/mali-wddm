@@ -9,7 +9,7 @@ Class       = USB
 ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
 Provider    = %MagiMfg%
 CatalogFile = magiusbrole.cat
-DriverVer   = 12/24/2026,0.1.0.0
+DriverVer   = 12/24/2026,0.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -25,6 +25,7 @@ magiusbrole.sys = 1
 %MagiMfg% = Standard,NTARM64.10.0...22000
 
 [Standard.NTARM64.10.0...22000]
+%MagiUsbRole.DeviceDesc% = MagiUsbRole_Inst, ACPI\VEN_RKCP&DEV_0D10
 %MagiUsbRole.DeviceDesc% = MagiUsbRole_Inst, ACPI\RKCP0D10
 
 [MagiUsbRole_Inst.NTARM64]

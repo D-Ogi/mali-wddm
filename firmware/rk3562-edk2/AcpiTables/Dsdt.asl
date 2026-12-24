@@ -148,13 +148,15 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             })
         }
 
-        /* I2C0 bus hosting RK817 PMIC (0x20) and HUSB320 Type-C (0x21). */
+        /* I2C0 bus hosting RK817 PMIC (0x20) and HUSB320 Type-C (0x21). Keep disabled
+         * (_STA = 0) while magiusbrole.sys directly owns RK817 OTG_SWITCH + HUSB320 CC
+         * so no second Windows driver concurrently accesses 0xFF200000 without arbitration. */
         Device (I2C0)
         {
             Name (_HID, "RKCP0200")
             Name (_UID, 0)
             Name (_CCA, 0)
-            Method (_STA, 0, NotSerialized) { Return (0x0F) }
+            Method (_STA, 0, NotSerialized) { Return (0x00) }
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0xFF200000, 0x00001000)

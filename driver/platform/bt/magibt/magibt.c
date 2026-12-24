@@ -718,8 +718,8 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoDeviceControl         = MagiBtIoDeviceControl;
     qcfg.EvtIoInternalDeviceControl = MagiBtIoDeviceControl;
+    /* WdfIoQueueCreate automatically parents the queue to device and rejects non-NULL ParentObject. */
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-    attrs.ParentObject   = device;
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
     status = WdfIoQueueCreate(device, &qcfg, &attrs, WDF_NO_HANDLE);
     if (!NT_SUCCESS(status)) {
@@ -739,6 +739,7 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     WDF_DRIVER_CONFIG_INIT(&cfg, MagiBtDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
 }

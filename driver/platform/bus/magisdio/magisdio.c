@@ -96,6 +96,7 @@ typedef struct _MAGI_SDIO_FDO_CTX {
     ULONG                 RxNextPktNum;
     USHORT                SdioVid;
     USHORT                SdioPid;
+    ULONG                 VerId;
     ULONG                 ClockKhz;
     UCHAR                 BusWidth;
     UCHAR                 MacAddr[6];
@@ -1216,7 +1217,8 @@ static VOID SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
         if (!SdioEnableRk3562ClocksAndPins(Fdo)) {
             return;
         }
-        verId = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_VERID));
+        verId      = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_VERID));
+        Fdo->VerId = verId;
         SdioLogHex32(Fdo, "MAGISDIO: DWMMC_VERID=", verId);
         if (verId == 0x00000000u || verId == 0xFFFFFFFFu) {
             SdioRamoopsLog(Fdo, "MAGISDIO: invalid DWMMC_VERID\n");
@@ -2171,7 +2173,7 @@ static NTSTATUS MagiSdioIfaceQueuePortPacket(
 
     fdo = pdoCtx->Parent;
     KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
-    if (!fdo->TxRing || !fdo->SdioBase || !fdo->SdioDetected || !fdo->FirmwareLoaded ||
+    if (!fdo->TxRing || !fdo->SdioDetected || !fdo->FirmwareLoaded ||
         InterlockedCompareExchange(&fdo->BusActive, 1, 1) == 0) {
         st = STATUS_DEVICE_NOT_READY;
     } else if (fdo->TxRing->Count >= MAGI_SDIO_TX_RING_SLOTS) {
@@ -2362,6 +2364,36 @@ static NTSTATUS MagiSdioEnumerateChildren(_In_ PMAGI_SDIO_FDO_CTX Fdo)
 
 /* ==================== KMDF PnP / Power Lifecycle ==================== */
 
+static VOID MagiSdioRecordDiag(
+    _In_ WDFDEVICE Device,
+    _In_ ULONG VerId,
+    _In_ BOOLEAN SdioDetected,
+    _In_ BOOLEAN FirmwareLoaded,
+    _In_ NTSTATUS EnumStatus)
+{
+    WDFKEY hKey = NULL;
+    DECLARE_CONST_UNICODE_STRING(uVerId, L"VerId");
+    DECLARE_CONST_UNICODE_STRING(uSdio, L"SdioDetected");
+    DECLARE_CONST_UNICODE_STRING(uFw, L"FirmwareLoaded");
+    DECLARE_CONST_UNICODE_STRING(uEnum, L"EnumStatus");
+
+    if (!Device) {
+        return;
+    }
+    if (NT_SUCCESS(WdfDeviceOpenRegistryKey(
+            Device,
+            PLUGPLAY_REGKEY_DEVICE,
+            KEY_SET_VALUE,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &hKey))) {
+        (VOID)WdfRegistryAssignULong(hKey, &uVerId, VerId);
+        (VOID)WdfRegistryAssignULong(hKey, &uSdio, SdioDetected ? 1u : 0u);
+        (VOID)WdfRegistryAssignULong(hKey, &uFw, FirmwareLoaded ? 1u : 0u);
+        (VOID)WdfRegistryAssignULong(hKey, &uEnum, (ULONG)EnumStatus);
+        WdfRegistryClose(hKey);
+    }
+}
+
 static NTSTATUS MagiSdioPrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -2431,15 +2463,28 @@ static NTSTATUS MagiSdioPrepareHardware(
             &fdo->FwIramPadded);
     }
 
-    SdioPowerAndProbeLocked(fdo);
-    fdo->NeedHardwareReinit = FALSE;
-    KeReleaseMutex(&fdo->BusIoLock, FALSE);
-
     {
-        NTSTATUS enumSt = MagiSdioEnumerateChildren(fdo);
-        if (!NT_SUCCESS(enumSt)) {
-            SdioLogHex32(fdo, "MAGISDIO: EnumChildren fail=", (ULONG)enumSt);
-            return enumSt;
+        ULONG   diagVerId = 0u;
+        BOOLEAN diagSdio  = FALSE;
+        BOOLEAN diagFw    = FALSE;
+        KIRQL   oldIrql;
+
+        SdioPowerAndProbeLocked(fdo);
+        fdo->NeedHardwareReinit = FALSE;
+        diagVerId = fdo->VerId;
+        KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
+        diagSdio = fdo->SdioDetected;
+        diagFw   = fdo->FirmwareLoaded;
+        KeReleaseSpinLock(&fdo->PortLock, oldIrql);
+        KeReleaseMutex(&fdo->BusIoLock, FALSE);
+
+        {
+            NTSTATUS enumSt = MagiSdioEnumerateChildren(fdo);
+            MagiSdioRecordDiag(Device, diagVerId, diagSdio, diagFw, enumSt);
+            if (!NT_SUCCESS(enumSt)) {
+                SdioLogHex32(fdo, "MAGISDIO: EnumChildren fail=", (ULONG)enumSt);
+                return enumSt;
+            }
         }
     }
     SdioRamoopsLog(fdo, "MAGISDIO: PrepareHardware OK\n");
@@ -2696,6 +2741,7 @@ static NTSTATUS MagiSdioReleaseHardware(
     fdo->RxNextPktNum         = 0u;
     fdo->HasInterruptResource = FALSE;
     fdo->NeedHardwareReinit   = FALSE;
+    fdo->VerId                = 0u;
     KeAcquireSpinLock(&fdo->PortLock, &oldIrql);
     fdo->SdioDetected         = FALSE;
     fdo->FirmwareLoaded       = FALSE;
@@ -2834,9 +2880,10 @@ static NTSTATUS MagiSdioDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT
     WDF_INTERRUPT_CONFIG_INIT(&intCfg, MagiSdioEvtInterruptIsr, MagiSdioEvtInterruptDpc);
     intCfg.EvtInterruptEnable  = MagiSdioEvtInterruptEnable;
     intCfg.EvtInterruptDisable = MagiSdioEvtInterruptDisable;
-    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
-    attrs.ParentObject = device;
-    st = WdfInterruptCreate(device, &intCfg, &attrs, &fdo->Interrupt);
+    /* WdfInterruptCreate automatically parents the interrupt object to device;
+     * specifying ParentObject without AutomaticSerialization fails with
+     * STATUS_WDF_PARENT_ASSIGNMENT_NOT_ALLOWED. */
+    st = WdfInterruptCreate(device, &intCfg, WDF_NO_OBJECT_ATTRIBUTES, &fdo->Interrupt);
     if (!NT_SUCCESS(st)) {
         return st;
     }
@@ -2870,6 +2917,7 @@ static NTSTATUS MagiSdioDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
+    ExInitializeDriverRuntime(DrvRtPoolNxOptIn);
     KeInitializeSpinLock(&g_MagiSdioRamoopsLock);
     WDF_DRIVER_CONFIG_INIT(&cfg, MagiSdioDeviceAdd);
     return WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &cfg, WDF_NO_HANDLE);
