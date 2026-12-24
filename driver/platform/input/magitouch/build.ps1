@@ -57,7 +57,7 @@ $kmdfLib = "$wdkRoot\Lib\wdf\kmdf\ARM64\1.33"
 Write-Host "==> Linking $sysOut ($linkerExe)"
 $linkArgs = @(
     "/NOLOGO", "/MACHINE:ARM64", "/DRIVER", "/SUBSYSTEM:NATIVE,10.00", "/ENTRY:FxDriverEntry",
-    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/NXCOMPAT", "/DYNAMICBASE", "/INTEGRITYCHECK", "/Brepro",
+    "/NODEFAULTLIB", "/RELEASE", "/OPT:REF", "/OPT:ICF", "/NXCOMPAT", "/DYNAMICBASE", "/HIGHENTROPYVA", "/INTEGRITYCHECK", "/Brepro",
     "/LIBPATH:$libDir", "/LIBPATH:$kmdfLib", "/OUT:$sysOut"
 )
 if ($linkerInfo.IsMsvc) { $linkArgs += "/BASE:0x1C0000000" } else { $linkArgs += "/ALIGN:0x1000" }

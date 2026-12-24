@@ -121,52 +121,163 @@ bool magi_touch_parse_gsl_packet(
         return false;
     }
 
-    for (i = 0u; i < count; i++) {
-        /* GSL3673 packet layout starting at byte 4 (4 bytes per finger):
-         *   [0..1]: Y[11:0] (little-endian)
-         *   [2..3]: X[11:0] | (finger_id[3:0] << 12) */
-        const uint8_t * p = &raw[4u + (i * 4u)];
-        uint16_t y;
-        uint16_t xw;
-        uint16_t x;
-        uint8_t  id;
-        uint8_t  cid;
-        bool     dup = false;
+    {
+        uint16_t raw_x[MAGI_TOUCH_MAX_CONTACTS];
+        uint16_t raw_y[MAGI_TOUCH_MAX_CONTACTS];
+        uint8_t  raw_id[MAGI_TOUCH_MAX_CONTACTS];
+        bool     has_hw_id   = false;
+        bool     has_zero_id = false;
 
-        /* Reject partial-chunk all-0xFF bus fault in an individual finger slot. */
-        if (p[0] == 0xFFu && p[1] == 0xFFu && p[2] == 0xFFu && p[3] == 0xFFu) {
-            return false;
-        }
-        y  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
-        xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-        x  = (uint16_t)(xw & 0x0FFFu);
-        id = (uint8_t)((xw >> 12) & 0x0Fu);
+        for (i = 0u; i < count; i++) {
+            /* GSL3673 packet layout starting at byte 4 (4 bytes per finger):
+             *   [0..1]: Y[11:0] (little-endian)
+             *   [2..3]: X[11:0] | (finger_id[3:0] << 12)
+             * DOOGEE U10 panel is mounted 180 degrees rotated relative to VOP2 scanout
+             * (screen_x = 799 - clamp(x), screen_y = 1279 - clamp(y)). */
+            const uint8_t * p = &raw[4u + (i * 4u)];
+            uint16_t y;
+            uint16_t xw;
+            uint16_t x;
+            uint8_t  id;
 
-        /* Silead GSL3673 assigns 1-based finger IDs (1..15); reject entire corrupt packet on id == 0
-         * so transient zeroed bus glitches never synthesize false lift-offs for active fingers. */
-        if (id == 0u) {
-            return false;
-        }
-        cid = (uint8_t)(id - 1u);
+            /* Reject partial-chunk all-0xFF bus fault in an individual finger slot. */
+            if (p[0] == 0xFFu && p[1] == 0xFFu && p[2] == 0xFFu && p[3] == 0xFFu) {
+                return false;
+            }
+            y  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
+            xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+            x  = (uint16_t)(xw & 0x0FFFu);
+            id = (uint8_t)((xw >> 12) & 0x0Fu);
 
-        if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
-        if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
+            if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
+            if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
+            raw_x[i]  = (uint16_t)(MAGI_TOUCH_MAX_X - x);
+            raw_y[i]  = (uint16_t)(MAGI_TOUCH_MAX_Y - y);
+            raw_id[i] = id;
 
-        for (j = 0u; j < cur_count; j++) {
-            if (cur[j].contact_id == cid) {
-                dup = true;
-                break;
+            if (id == 0u) {
+                has_zero_id = true;
+            } else {
+                has_hw_id = true;
             }
         }
-        if (dup) {
-            continue;
+
+        /* Reject mixed corrupt packets that combine hardware IDs with zeroed IDs. */
+        if (has_hw_id && has_zero_id) {
+            return false;
         }
 
-        cur[cur_count].flags      = MAGI_TOUCH_FLAG_ACTIVE;
-        cur[cur_count].contact_id = cid;
-        cur[cur_count].x          = x;
-        cur[cur_count].y          = y;
-        cur_count++;
+        if (!has_zero_id) {
+            /* Hardware-assigned 1-based finger IDs (1..15 -> contact_id 0..14). */
+            for (i = 0u; i < count; i++) {
+                uint8_t cid = (uint8_t)(raw_id[i] - 1u);
+                bool    dup = false;
+
+                for (j = 0u; j < cur_count; j++) {
+                    if (cur[j].contact_id == cid) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+
+                cur[cur_count].flags      = MAGI_TOUCH_FLAG_ACTIVE;
+                cur[cur_count].contact_id = cid;
+                cur[cur_count].x          = raw_x[i];
+                cur[cur_count].y          = raw_y[i];
+                cur_count++;
+            }
+        } else {
+            /* GSL_NOID firmware (DOOGEE U10 gsl3673_u10.fw reports id == 0 for every finger):
+             * match active contacts to tracker->prev[] by greedy minimum squared distance,
+             * then assign fresh contact IDs (avoiding any ID still in prev[] to prevent
+             * release/active contact_id collisions inside the same HID report). */
+            bool     pt_matched[MAGI_TOUCH_MAX_CONTACTS];
+            bool     prev_used[MAGI_TOUCH_MAX_CONTACTS];
+            uint8_t  pt_cid[MAGI_TOUCH_MAX_CONTACTS];
+            uint16_t reserved_ids = 0u;
+
+            memset(pt_matched, 0, sizeof(pt_matched));
+            memset(prev_used, 0, sizeof(prev_used));
+            memset(pt_cid, 0, sizeof(pt_cid));
+
+            if (tracker) {
+                for (j = 0u; j < MAGI_TOUCH_MAX_CONTACTS; j++) {
+                    if (tracker->prev[j].valid && tracker->prev[j].contact_id <= MAGI_TOUCH_MAX_CONTACT_ID) {
+                        reserved_ids |= (uint16_t)(1u << tracker->prev[j].contact_id);
+                    }
+                }
+
+                for (;;) {
+                    uint32_t best_dist = MAGI_TOUCH_NN_MAX_DIST_SQ + 1u;
+                    uint8_t  best_i    = MAGI_TOUCH_MAX_CONTACTS;
+                    uint8_t  best_p    = MAGI_TOUCH_MAX_CONTACTS;
+
+                    for (i = 0u; i < count; i++) {
+                        if (pt_matched[i]) {
+                            continue;
+                        }
+                        for (j = 0u; j < MAGI_TOUCH_MAX_CONTACTS; j++) {
+                            uint32_t dx;
+                            uint32_t dy;
+                            uint32_t dist_sq;
+                            if (prev_used[j] || !tracker->prev[j].valid) {
+                                continue;
+                            }
+                            dx = (raw_x[i] >= tracker->prev[j].x)
+                                     ? (uint32_t)(raw_x[i] - tracker->prev[j].x)
+                                     : (uint32_t)(tracker->prev[j].x - raw_x[i]);
+                            dy = (raw_y[i] >= tracker->prev[j].y)
+                                     ? (uint32_t)(raw_y[i] - tracker->prev[j].y)
+                                     : (uint32_t)(tracker->prev[j].y - raw_y[i]);
+                            dist_sq = dx * dx + dy * dy;
+                            if (dist_sq < best_dist) {
+                                best_dist = dist_sq;
+                                best_i    = i;
+                                best_p    = j;
+                            }
+                        }
+                    }
+
+                    if (best_i >= count || best_p >= MAGI_TOUCH_MAX_CONTACTS) {
+                        break;
+                    }
+                    pt_matched[best_i] = true;
+                    prev_used[best_p]  = true;
+                    pt_cid[best_i]     = tracker->prev[best_p].contact_id;
+                }
+            }
+
+            for (i = 0u; i < count; i++) {
+                uint8_t cid;
+                if (pt_matched[i]) {
+                    cid = pt_cid[i];
+                } else {
+                    uint8_t cand = 0u;
+                    bool    found = false;
+                    for (cand = 0u; cand <= MAGI_TOUCH_MAX_CONTACT_ID; cand++) {
+                        if ((reserved_ids & (uint16_t)(1u << cand)) == 0u) {
+                            reserved_ids |= (uint16_t)(1u << cand);
+                            cid   = cand;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        /* All 16 IDs are reserved by simultaneous release+down saturation; skip until next frame. */
+                        continue;
+                    }
+                }
+
+                cur[cur_count].flags      = MAGI_TOUCH_FLAG_ACTIVE;
+                cur[cur_count].contact_id = cid;
+                cur[cur_count].x          = raw_x[i];
+                cur[cur_count].y          = raw_y[i];
+                cur_count++;
+            }
+        }
     }
 
     /* Pass 1: Emit explicit lift-off entries (Tip=0, Confidence=1) FIRST for any previously

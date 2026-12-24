@@ -6,6 +6,7 @@
  */
 
 #include <ntddk.h>
+#define WDF_TYPE_DEFAULT_SECTION_NAME ".rdata"
 #include <wdf.h>
 #include <vhf.h>
 

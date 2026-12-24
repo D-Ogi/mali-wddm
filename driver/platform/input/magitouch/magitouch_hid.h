@@ -9,8 +9,11 @@
 #include <stdint.h>
 
 #define MAGI_TOUCH_MAX_CONTACTS   10u
+#define MAGI_TOUCH_MAX_CONTACT_ID 15u
 #define MAGI_TOUCH_MAX_X          799u
 #define MAGI_TOUCH_MAX_Y          1279u
+/* Max squared pixel travel per frame (~240 px in 10 ms) for GSL_NOID nearest-neighbor ID matching. */
+#define MAGI_TOUCH_NN_MAX_DIST_SQ (240u * 240u)
 #define MAGI_TOUCH_REPORT_ID      0x01u
 #define MAGI_TOUCH_FEATURE_MAX_ID 0x02u
 
@@ -71,7 +74,7 @@
 #pragma pack(push, 1)
 typedef struct magi_hid_contact {
     uint8_t  flags;      /* bit 0 = Tip Switch, bit 1 = Confidence */
-    uint8_t  contact_id; /* 0..14 (matching HID Logical Maximum 15) */
+    uint8_t  contact_id; /* 0..15 (HW IDs 1..15 -> 0..14; GSL_NOID -> 0..15; HID Logical Max 15) */
     uint16_t x;          /* 0..799 */
     uint16_t y;          /* 0..1279 */
 } magi_hid_contact_t;
