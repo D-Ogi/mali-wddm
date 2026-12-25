@@ -89,6 +89,8 @@ typedef struct _MAGI_SDIO_FDO_CTX {
     SIZE_T                PeriCruLen;
     volatile UCHAR *      Gpio1IocBase;
     SIZE_T                Gpio1IocLen;
+    volatile UCHAR *      Gpio0IocBase;
+    SIZE_T                Gpio0IocLen;
     volatile MAGI_SDIO_PRAM * RamoopsBase;
     BOOLEAN               IsRk3562Hw;
     BOOLEAN               HasInterruptResource;
@@ -109,6 +111,17 @@ typedef struct _MAGI_SDIO_FDO_CTX {
     UCHAR                 CpGpioCfg;
     BOOLEAN               HasCpIrqSeq;
     ULONG                 BootReadyMs;
+    ULONG                 DiagChipIdW0;
+    ULONG                 DiagBootTmoPseg;
+    ULONG                 DiagBootTmoRint;
+    ULONG                 DiagBootPreRint;
+    ULONG                 DiagBootGpio0Ext;
+    ULONG                 DiagCpAonTick0;
+    ULONG                 DiagCpAonTick1;
+    ULONG                 DiagCpBootTrace0;
+    ULONG                 DiagCpMainStage;
+    ULONG                 DiagDramBytes;
+    ULONG                 DiagIramBytes;
     USHORT                SdioVid;
     USHORT                SdioPid;
     ULONG                 VerId;
@@ -1069,14 +1082,15 @@ static BOOLEAN SkwSramReadLocked(
         return FALSE;
     }
     /* SV6160LITE AHB Direct-Transfer port (Fn1 0x000F) auto-increments the target address
-     * from Fn0 0x015C..0x015F and requires CMD53 byte mode (<= 512 B per transfer, BlockMode=FALSE). */
+     * from Fn0 0x015C..0x015F: 1-block CMD53 for 512 B chunks, byte-mode for < 512 B tail. */
     if (!SkwSetSramAddressLocked(Fdo, Addr)) {
         return FALSE;
     }
     while (off < Len) {
-        ULONG chunk = magisdio_sram_next_chunk(Len, off);
+        ULONG   chunk     = magisdio_sram_next_chunk(Len, off);
+        BOOLEAN blockMode = (chunk == MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
         if (chunk == 0u ||
-            !SdioCmd53ReadLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf + off, chunk, FALSE, TRUE)) {
+            !SdioCmd53ReadLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf + off, chunk, blockMode, TRUE)) {
             return FALSE;
         }
         off += chunk;
@@ -1095,14 +1109,16 @@ static BOOLEAN SkwSramWriteLocked(
     if (!Buf || !magisdio_sram_range_valid(Addr, Len)) {
         return FALSE;
     }
-    /* SV6160LITE AHB Direct-Transfer port (Fn1 0x000F) requires CMD53 byte mode (<= 512 B). */
+    /* SV6160LITE AHB Direct-Transfer port (Fn1 0x000F): 1-block CMD53 for 512 B chunks,
+     * byte-mode CMD53 for < 512 B tail (matches SV6160LITE SDIO DT framing). */
     if (!SkwSetSramAddressLocked(Fdo, Addr)) {
         return FALSE;
     }
     while (off < Len) {
-        ULONG chunk = magisdio_sram_next_chunk(Len, off);
+        ULONG   chunk     = magisdio_sram_next_chunk(Len, off);
+        BOOLEAN blockMode = (chunk == MAGI_SDIO_BLOCK_BYTES) ? TRUE : FALSE;
         if (chunk == 0u ||
-            !SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf + off, chunk, FALSE, TRUE)) {
+            !SdioCmd53WriteLocked(Fdo, 1u, SKW_FN1_SRAM_FIFO_REG, Buf + off, chunk, blockMode, TRUE)) {
             return FALSE;
         }
         off += chunk;
@@ -1114,18 +1130,21 @@ static BOOLEAN SkwVerifyChipIdLocked(_In_ PMAGI_SDIO_FDO_CTX Fdo)
 {
     UCHAR chipId[16];
 
-    /* Cold boot reads the 16-byte chip ID at 0x40000000 via byte-mode DT read and does NOT
+    /* Cold boot reads the 16-byte chip ID at 0x40000000 via AHB DT read and does NOT
      * touch 0x40100000/0x40108000 (those SMEM dump registers are only for post-assert dumps). */
     RtlZeroMemory(chipId, sizeof(chipId));
     if (!SkwSramReadLocked(Fdo, SKW_SRAM_CHIP_ID_ADDR, chipId, sizeof(chipId))) {
         SdioRamoopsLog(Fdo, "MAGISDIO: CHIP ID read fail\n");
         return FALSE;
     }
-    if (!magisdio_validate_chip_id(chipId, (uint32_t)sizeof(chipId))) {
+    {
         ULONG word0 = 0u;
         RtlCopyMemory(&word0, chipId, sizeof(word0));
-        SdioLogHex32(Fdo, "MAGISDIO: CHIP ID invalid w0=", word0);
-        return FALSE;
+        Fdo->DiagChipIdW0 = word0;
+        if (!magisdio_validate_chip_id(chipId, (uint32_t)sizeof(chipId))) {
+            SdioLogHex32(Fdo, "MAGISDIO: CHIP ID invalid w0=", word0);
+            return FALSE;
+        }
     }
     {
         char msg[48];
@@ -1275,7 +1294,7 @@ static BOOLEAN SkwDownloadCachedBlobLocked(
         !magisdio_sram_readback_bounds(RawLen, (uint32_t)sizeof(verifyBuf), &headLen, &checkTail, &tailOff, &tailLen)) {
         return FALSE;
     }
-    /* Download exact unpadded 4-byte-aligned firmware image in <= 512 B CMD53 byte-mode chunks. */
+    /* Download exact unpadded 4-byte-aligned firmware image in <= 512 B CMD53 chunks (1-block for 512 B, byte-mode for tail). */
     if (!SkwSramWriteLocked(Fdo, TargetAddr, Buf, RawLen)) {
         return FALSE;
     }
@@ -1304,7 +1323,7 @@ static BOOLEAN SdioEnableRk3562ClocksAndPins(_In_ PMAGI_SDIO_FDO_CTX Fdo)
     if (!Fdo->IsRk3562Hw) {
         return TRUE;
     }
-    if (!Fdo->PeriCruBase || !Fdo->Gpio1IocBase) {
+    if (!Fdo->PeriCruBase || !Fdo->Gpio1IocBase || !Fdo->Gpio0IocBase) {
         return FALSE;
     }
 
@@ -1318,6 +1337,15 @@ static BOOLEAN SdioEnableRk3562ClocksAndPins(_In_ PMAGI_SDIO_FDO_CTX Fdo)
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio1IocBase + RK3562_GPIO1C_IOMUX_SEL_L), 0xFFF01110u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio1IocBase + RK3562_GPIO1C_IOMUX_SEL_H), 0x0FFF0111u);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio1IocBase + RK3562_GPIO1C_PULL), 0x3FFC1554u);
+    /* Board /sdio-pwrseq wifi-rx-h: GPIO1_D1 mux=0 (GPIO), bias pull-up (01). */
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio1IocBase + RK3562_GPIO1D_IOMUX_SEL_L), 0x00F00000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio1IocBase + RK3562_GPIO1D_PULL), 0x000C0004u);
+    /* Ensure GPIO0 Wi-Fi/BT control pins {0, 11, 12, 21, 23} are mux=0 (GPIO) using atomic
+     * HIWORD_UPDATE masks disjoint from magitouch pins (B5/B6/B7/C3). */
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0IocBase + RK3562_GPIO0A_IOMUX_SEL_L), 0x000F0000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0IocBase + RK3562_GPIO0B_IOMUX_SEL_L), 0xF0000000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0IocBase + RK3562_GPIO0B_IOMUX_SEL_H), 0x000F0000u);
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0IocBase + RK3562_GPIO0C_IOMUX_SEL_H), 0xF0F00000u);
     return TRUE;
 }
 
@@ -1430,7 +1458,18 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
     KIRQL   initIrql;
 
     InterlockedExchange(&Fdo->SdioMmioReady, 0);
-    Fdo->BootReadyMs = 0u;
+    Fdo->BootReadyMs      = 0u;
+    Fdo->DiagChipIdW0     = 0u;
+    Fdo->DiagBootTmoPseg  = 0u;
+    Fdo->DiagBootTmoRint  = 0u;
+    Fdo->DiagBootPreRint  = 0u;
+    Fdo->DiagBootGpio0Ext = 0u;
+    Fdo->DiagCpAonTick0   = 0u;
+    Fdo->DiagCpAonTick1   = 0u;
+    Fdo->DiagCpBootTrace0 = 0u;
+    Fdo->DiagCpMainStage  = 0u;
+    Fdo->DiagDramBytes    = 0u;
+    Fdo->DiagIramBytes    = 0u;
     KeAcquireSpinLock(&Fdo->PortLock, &initIrql);
     Fdo->SdioDetected   = FALSE;
     Fdo->FirmwareLoaded = FALSE;
@@ -1717,13 +1756,14 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                         Fdo->FwDramPadded,
                         SKW_SRAM_DRAM_ADDR,
                         &dramBytes) &&
-                    SkwDownloadCachedBlobLocked(
-                        Fdo,
-                        Fdo->FwIramBuf,
-                        Fdo->FwIramLen,
-                        Fdo->FwIramPadded,
-                        SKW_SRAM_IRAM_ADDR,
-                        &iramBytes)) {
+                    ((Fdo->DiagDramBytes = dramBytes),
+                     SkwDownloadCachedBlobLocked(
+                         Fdo,
+                         Fdo->FwIramBuf,
+                         Fdo->FwIramLen,
+                         Fdo->FwIramPadded,
+                         SKW_SRAM_IRAM_ADDR,
+                         &iramBytes))) {
                     /* Baseline CP IRQ sequence counter (Fn0 0x0181) before kicking CP boot.
                      * Match SV6160LITE boot protocol: never write Fn0 0x0161 on cold first boot;
                      * restore saved CpGpioCfg on Dx resume only when previously observed from 0x0182. */
@@ -1732,18 +1772,33 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                         BOOLEAN ienOk              = FALSE;
                         BOOLEAN bootOk             = FALSE;
                         BOOLEAN dat1ClearedPreBoot = FALSE;
-                        UCHAR   initSeq     = 0u;
-                        UCHAR   savedGpio   = 0u;
+                        BOOLEAN cpWakePreHigh      = TRUE;
+                        UCHAR   initSeq            = 0u;
+                        UCHAR   initGpioSts        = 0u;
+                        UCHAR   savedGpio          = 0u;
                         KIRQL   cfgIrql;
 
                         KeAcquireSpinLock(&Fdo->PortLock, &cfgIrql);
                         savedGpio = Fdo->CpGpioCfg;
                         KeReleaseSpinLock(&Fdo->PortLock, cfgIrql);
 
-                        Fdo->LastCpIrqSeq = 0u;
-                        Fdo->HasCpIrqSeq  = FALSE;
-                        Fdo->BootReadyMs  = 0u;
+                        Fdo->LastCpIrqSeq     = 0u;
+                        Fdo->HasCpIrqSeq      = FALSE;
+                        Fdo->BootReadyMs      = 0u;
+                        Fdo->DiagIramBytes    = iramBytes;
+                        Fdo->DiagBootTmoPseg  = 0u;
+                        Fdo->DiagBootTmoRint  = 0u;
+                        Fdo->DiagBootPreRint  = 0u;
+                        Fdo->DiagBootGpio0Ext = 0u;
+                        Fdo->DiagCpAonTick0   = 0u;
+                        Fdo->DiagCpAonTick1   = 0u;
+                        Fdo->DiagCpBootTrace0 = 0u;
+                        Fdo->DiagCpMainStage  = 0u;
+                        /* Capture pre-boot baselines (IRQ seq, Fn0 0x0182, GPIO0_C5) BEFORE
+                         * writing CP_DL_DONE so fast CP boot or thread preemption cannot race them. */
+                        (VOID)SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_GPIO_STS_REG, 0u, &initGpioSts);
                         if (Fdo->IsRk3562Hw && Fdo->Gpio0Base) {
+                            cpWakePreHigh = SdioReadGpio0(Fdo, SKW_WIFI_CP_WAKE_PIN);
                             if (SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_IRQ_SEQ_REG, 0u, &initSeq)) {
                                 Fdo->LastCpIrqSeq = initSeq;
                                 Fdo->HasCpIrqSeq  = TRUE;
@@ -1752,7 +1807,10 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                 gpioCfgOk = SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_GPIO_CFG_REG, savedGpio, NULL);
                             }
                         }
-                        if (gpioCfgOk) {
+                        /* CRITICAL: Restore Fn0 0x015C..0x015F (SRAM_ADDR) back to IRAM base
+                         * 0x00100000 after IRAM tail readback verification so SV6160LITE ROM
+                         * releases CP at the Cortex-M4 vector table rather than the tail offset. */
+                        if (gpioCfgOk && SkwSetSramAddressLocked(Fdo, SKW_SRAM_IRAM_ADDR)) {
                             ienOk = SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x03u, NULL);
                             if (ienOk) {
                                 BOOLEAN rintClearOk = TRUE;
@@ -1760,6 +1818,7 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                     ULONG rintRb;
                                     WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS), DWMMC_INT_SDIO);
                                     rintRb = READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS));
+                                    Fdo->DiagBootPreRint = rintRb;
                                     if (rintRb == 0xFFFFFFFFu) {
                                         rintClearOk = FALSE;
                                     } else {
@@ -1769,26 +1828,25 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                 if (rintClearOk) {
                                     bootOk = SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CP_DL_DONE_REG, 0x01u, NULL);
                                 }
-                                if (!bootOk) {
-                                    (VOID)SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x00u, NULL);
-                                }
+
                             }
                         }
                         if (bootOk) {
                             KIRQL     oldIrql;
-                            ULONGLONG bootStart    = KeQueryInterruptTime();
-                            ULONGLONG bootDeadline = bootStart + MAGI_SDIO_MS_TO_100NS(800u);
-                            BOOLEAN   cpSignaled   = FALSE;
-                            ULONG     elapsedMs    = 0u;
-                            UCHAR     cpGpio       = 0u;
+                            ULONGLONG bootStart     = KeQueryInterruptTime();
+                            ULONGLONG bootDeadline  = bootStart + MAGI_SDIO_MS_TO_100NS(1500u);
+                            BOOLEAN   cpSignaled    = FALSE;
+                            ULONG     elapsedMs     = 0u;
+                            UCHAR     cpGpio        = 0u;
 
-                            /* SV6160LITE takes ~240 ms after CP_DL_DONE to finish boot and raise its
-                             * initial LOOPCHECK IRQ (CCCR INT_PEND bit 1 or Fn0 0x0181 step).
-                             * Wait against real interrupt time (up to 800 ms) and fail closed if the
-                             * CP never signals ready so children never issue commands to a dead CP. */
+                            /* SV6160LITE takes ~240 ms after CP_DL_DONE to finish boot, write
+                             * Fn0 0x0182 (GPIO mode 1..3; mode 3 = nosleep in-band DAT1 fallback),
+                             * and raise its initial LOOPCHECK IRQ (CCCR INT_PEND bit 1,
+                             * DWMMC_INT_SDIO, Fn0 0x0181 step, or GPIO0_C5). */
                             for (;;) {
                                 UCHAR intPend = 0u;
                                 UCHAR curSeq  = 0u;
+                                UCHAR curGpio = 0u;
 
                                 SdioSleepMs(10u);
                                 if (SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CCCR_INT_PEND_REG, 0u, &intPend) &&
@@ -1806,6 +1864,15 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                      (!Fdo->HasCpIrqSeq && curSeq != 0u))) {
                                     cpSignaled = TRUE;
                                 }
+                                if (!cpSignaled &&
+                                    SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_GPIO_STS_REG, 0u, &curGpio) &&
+                                    curGpio >= 1u && curGpio <= 3u && curGpio != initGpioSts) {
+                                    cpSignaled = TRUE;
+                                }
+                                if (!cpSignaled && !cpWakePreHigh && Fdo->IsRk3562Hw && Fdo->Gpio0Base &&
+                                    SdioReadGpio0(Fdo, SKW_WIFI_CP_WAKE_PIN)) {
+                                    cpSignaled = TRUE;
+                                }
                                 if (cpSignaled) {
                                     SdioSleepMs(20u);
                                     break;
@@ -1818,9 +1885,15 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                             Fdo->BootReadyMs = elapsedMs;
                             if (cpSignaled) {
                                 if (Fdo->IsRk3562Hw && Fdo->Gpio0Base &&
-                                    SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_GPIO_STS_REG, 0u, &cpGpio) &&
-                                    cpGpio <= 2u) {
-                                    savedGpio = cpGpio;
+                                    SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_GPIO_STS_REG, 0u, &cpGpio)) {
+                                    /* Modes 1 and 2 enable external GPIO0_C5 IRQ; mode 3 is CP
+                                     * nosleep fallback using in-band DAT1 (stored as 0u so
+                                     * RxPollTimer uses in-band sweep and Dx resume stays clean). */
+                                    if (cpGpio <= 2u) {
+                                        savedGpio = cpGpio;
+                                    } else if (cpGpio == 3u) {
+                                        savedGpio = 0u;
+                                    }
                                 }
                                 KeAcquireSpinLock(&Fdo->PortLock, &oldIrql);
                                 Fdo->CpGpioCfg      = savedGpio;
@@ -1836,6 +1909,7 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                 UCHAR dbgExt  = 0u;
                                 UCHAR dbgSeq  = 0u;
                                 UCHAR dbgGpio = 0u;
+                                UCHAR tmp4[4];
                                 ULONG dbgRint = Fdo->SdioBase
                                                     ? READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_RINTSTS))
                                                     : 0u;
@@ -1843,12 +1917,37 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                                 (VOID)SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CCCR_INT_EXT_REG, 0u, &dbgExt);
                                 (VOID)SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_IRQ_SEQ_REG, 0u, &dbgSeq);
                                 (VOID)SdioCmd52Locked(Fdo, FALSE, 0u, SKW_FN0_CP_GPIO_STS_REG, 0u, &dbgGpio);
-                                (VOID)SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x00u, NULL);
+                                Fdo->DiagBootTmoPseg =
+                                    ((ULONG)dbgPend << 24) | ((ULONG)dbgExt << 16) | ((ULONG)dbgSeq << 8) | (ULONG)dbgGpio;
+                                Fdo->DiagBootTmoRint = dbgRint;
+                                if (Fdo->Gpio0Base) {
+                                    Fdo->DiagBootGpio0Ext =
+                                        READ_REGISTER_ULONG((volatile ULONG *)(Fdo->Gpio0Base + RK_GPIO_EXT_PORT));
+                                }
+                                /* Sample CP AON 32 kHz counter (0x40100508) twice 10 ms apart, plus
+                                 * SystemInit trace (0x40102000) and main() stage (0x001074D4).
+                                 * Short-circuit if the SDIO/AHB bus is dead to avoid compounding waits. */
+                                if (dbgRint != 0xFFFFFFFFu) {
+                                    RtlZeroMemory(tmp4, sizeof(tmp4));
+                                    if (SkwSramReadLocked(Fdo, SKW_SRAM_AON_TICK_ADDR, tmp4, sizeof(tmp4))) {
+                                        RtlCopyMemory(&Fdo->DiagCpAonTick0, tmp4, sizeof(Fdo->DiagCpAonTick0));
+                                        SdioSleepMs(10u);
+                                        RtlZeroMemory(tmp4, sizeof(tmp4));
+                                        if (SkwSramReadLocked(Fdo, SKW_SRAM_AON_TICK_ADDR, tmp4, sizeof(tmp4))) {
+                                            RtlCopyMemory(&Fdo->DiagCpAonTick1, tmp4, sizeof(Fdo->DiagCpAonTick1));
+                                            RtlZeroMemory(tmp4, sizeof(tmp4));
+                                            if (SkwSramReadLocked(Fdo, SKW_SRAM_BOOT_TRACE0_ADDR, tmp4, sizeof(tmp4))) {
+                                                RtlCopyMemory(&Fdo->DiagCpBootTrace0, tmp4, sizeof(Fdo->DiagCpBootTrace0));
+                                                RtlZeroMemory(tmp4, sizeof(tmp4));
+                                                if (SkwSramReadLocked(Fdo, SKW_SRAM_MAIN_STAGE_ADDR, tmp4, sizeof(tmp4))) {
+                                                    RtlCopyMemory(&Fdo->DiagCpMainStage, tmp4, sizeof(Fdo->DiagCpMainStage));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 SdioLogHex32(Fdo, "MAGISDIO: BOOT_TMO_MS=", elapsedMs);
-                                SdioLogHex32(
-                                    Fdo,
-                                    "MAGISDIO: TMO_PSEG=",
-                                    ((ULONG)dbgPend << 24) | ((ULONG)dbgExt << 16) | ((ULONG)dbgSeq << 8) | (ULONG)dbgGpio);
+                                SdioLogHex32(Fdo, "MAGISDIO: TMO_PSEG=", Fdo->DiagBootTmoPseg);
                                 SdioLogHex32(Fdo, "MAGISDIO: TMO_RINT=", dbgRint);
                                 SdioRamoopsLog(Fdo, "MAGISDIO: CP boot ready timeout\n");
                             }
@@ -1871,7 +1970,9 @@ static NTSTATUS SdioPowerAndProbeLocked(_Inout_ PMAGI_SDIO_FDO_CTX Fdo)
                 KeReleaseSpinLock(&Fdo->PortLock, chkIrql);
                 if (!fwLoaded) {
                     if (Fdo->SdioBase && InterlockedCompareExchange(&Fdo->SdioMmioReady, 1, 1) != 0) {
-                        (VOID)SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x00u, NULL);
+                        if (READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_STATUS)) != 0xFFFFFFFFu) {
+                            (VOID)SdioCmd52Locked(Fdo, TRUE, 0u, SKW_FN0_CCCR_IEN_REG, 0x00u, NULL);
+                        }
                         WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK), 0u);
                         (VOID)READ_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_INTMASK));
                         WRITE_REGISTER_ULONG((volatile ULONG *)(Fdo->SdioBase + DWMMC_CLKENA), 0u);
@@ -3028,13 +3129,25 @@ static VOID MagiSdioRecordDiag(
     _In_ UCHAR CpGpioCfg,
     _In_ NTSTATUS EnumStatus)
 {
-    WDFKEY hKey = NULL;
+    WDFKEY             hKey = NULL;
+    PMAGI_SDIO_FDO_CTX fdo  = Device ? MagiSdioGetFdoCtx(Device) : NULL;
     DECLARE_CONST_UNICODE_STRING(uVerId, L"VerId");
     DECLARE_CONST_UNICODE_STRING(uSdio, L"SdioDetected");
     DECLARE_CONST_UNICODE_STRING(uFw, L"FirmwareLoaded");
     DECLARE_CONST_UNICODE_STRING(uBootMs, L"BootReadyMs");
     DECLARE_CONST_UNICODE_STRING(uCpGpio, L"CpGpioCfg");
     DECLARE_CONST_UNICODE_STRING(uEnum, L"EnumStatus");
+    DECLARE_CONST_UNICODE_STRING(uChipIdW0, L"ChipIdW0");
+    DECLARE_CONST_UNICODE_STRING(uTmoPseg, L"BootTmoPseg");
+    DECLARE_CONST_UNICODE_STRING(uTmoRint, L"BootTmoRint");
+    DECLARE_CONST_UNICODE_STRING(uPreRint, L"BootPreRint");
+    DECLARE_CONST_UNICODE_STRING(uGpio0Ext, L"BootGpio0Ext");
+    DECLARE_CONST_UNICODE_STRING(uAon0, L"CpAonTick0");
+    DECLARE_CONST_UNICODE_STRING(uAon1, L"CpAonTick1");
+    DECLARE_CONST_UNICODE_STRING(uTrace0, L"CpBootTrace0");
+    DECLARE_CONST_UNICODE_STRING(uMainStg, L"CpMainStage");
+    DECLARE_CONST_UNICODE_STRING(uDramB, L"DramBytes");
+    DECLARE_CONST_UNICODE_STRING(uIramB, L"IramBytes");
 
     if (!Device) {
         return;
@@ -3051,6 +3164,33 @@ static VOID MagiSdioRecordDiag(
         (VOID)WdfRegistryAssignULong(hKey, &uBootMs, BootReadyMs);
         (VOID)WdfRegistryAssignULong(hKey, &uCpGpio, (ULONG)CpGpioCfg);
         (VOID)WdfRegistryAssignULong(hKey, &uEnum, (ULONG)EnumStatus);
+        if (fdo) {
+            ULONG chipIdW0, tmoPseg, tmoRint, preRint, gpio0Ext, aon0, aon1, trace0, mainStg, dramB, iramB;
+            SdioLockMutex(&fdo->BusIoLock);
+            chipIdW0 = fdo->DiagChipIdW0;
+            tmoPseg  = fdo->DiagBootTmoPseg;
+            tmoRint  = fdo->DiagBootTmoRint;
+            preRint  = fdo->DiagBootPreRint;
+            gpio0Ext = fdo->DiagBootGpio0Ext;
+            aon0     = fdo->DiagCpAonTick0;
+            aon1     = fdo->DiagCpAonTick1;
+            trace0   = fdo->DiagCpBootTrace0;
+            mainStg  = fdo->DiagCpMainStage;
+            dramB    = fdo->DiagDramBytes;
+            iramB    = fdo->DiagIramBytes;
+            SdioUnlockMutex(&fdo->BusIoLock);
+            (VOID)WdfRegistryAssignULong(hKey, &uChipIdW0, chipIdW0);
+            (VOID)WdfRegistryAssignULong(hKey, &uTmoPseg, tmoPseg);
+            (VOID)WdfRegistryAssignULong(hKey, &uTmoRint, tmoRint);
+            (VOID)WdfRegistryAssignULong(hKey, &uPreRint, preRint);
+            (VOID)WdfRegistryAssignULong(hKey, &uGpio0Ext, gpio0Ext);
+            (VOID)WdfRegistryAssignULong(hKey, &uAon0, aon0);
+            (VOID)WdfRegistryAssignULong(hKey, &uAon1, aon1);
+            (VOID)WdfRegistryAssignULong(hKey, &uTrace0, trace0);
+            (VOID)WdfRegistryAssignULong(hKey, &uMainStg, mainStg);
+            (VOID)WdfRegistryAssignULong(hKey, &uDramB, dramB);
+            (VOID)WdfRegistryAssignULong(hKey, &uIramB, iramB);
+        }
         WdfRegistryClose(hKey);
     }
 }
@@ -3144,6 +3284,18 @@ static NTSTATUS MagiSdioPrepareHardware(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         fdo->Gpio1IocLen = 0x1000u;
+    }
+    if (fdo->IsRk3562Hw && !fdo->Gpio0IocBase) {
+        PHYSICAL_ADDRESS ioc0Phys;
+        ioc0Phys.QuadPart = (LONGLONG)RK3562_GPIO0_IOC_PHYS;
+        fdo->Gpio0IocBase = (volatile UCHAR *)MmMapIoSpaceEx(ioc0Phys, 0x1000u, PAGE_READWRITE | PAGE_NOCACHE);
+        if (!fdo->Gpio0IocBase) {
+            SdioRamoopsLog(fdo, "MAGISDIO: GPIO0_IOC MMIO map failed\n");
+            SdioUnlockMutex(&fdo->BusIoLock);
+            MagiSdioRecordDiag(Device, 0u, FALSE, FALSE, 0u, 0u, STATUS_INSUFFICIENT_RESOURCES);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        fdo->Gpio0IocLen = 0x1000u;
     }
 
     /* Cache external board-extracted SWT6621S vendor firmware blobs in NonPagedPool during
@@ -3479,6 +3631,8 @@ static NTSTATUS MagiSdioReleaseHardware(
     SIZE_T                    periCruLen   = 0u;
     volatile UCHAR *          gpio1IocBase = NULL;
     SIZE_T                    gpio1IocLen  = 0u;
+    volatile UCHAR *          gpio0IocBase = NULL;
+    SIZE_T                    gpio0IocLen  = 0u;
     volatile MAGI_SDIO_PRAM * ramoopsBase = NULL;
     KIRQL                     oldIrql;
 
@@ -3578,6 +3732,21 @@ static NTSTATUS MagiSdioReleaseHardware(
     gpio1IocLen         = fdo->Gpio1IocLen;
     fdo->Gpio1IocBase   = NULL;
     fdo->Gpio1IocLen    = 0u;
+    gpio0IocBase        = fdo->Gpio0IocBase;
+    gpio0IocLen         = fdo->Gpio0IocLen;
+    fdo->Gpio0IocBase   = NULL;
+    fdo->Gpio0IocLen    = 0u;
+    fdo->DiagChipIdW0     = 0u;
+    fdo->DiagBootTmoPseg  = 0u;
+    fdo->DiagBootTmoRint  = 0u;
+    fdo->DiagBootPreRint  = 0u;
+    fdo->DiagBootGpio0Ext = 0u;
+    fdo->DiagCpAonTick0   = 0u;
+    fdo->DiagCpAonTick1   = 0u;
+    fdo->DiagCpBootTrace0 = 0u;
+    fdo->DiagCpMainStage  = 0u;
+    fdo->DiagDramBytes    = 0u;
+    fdo->DiagIramBytes    = 0u;
     SdioUnlockMutex(&fdo->BusIoLock);
 
     if (ramoopsBase) {
@@ -3594,6 +3763,9 @@ static NTSTATUS MagiSdioReleaseHardware(
     }
     if (gpio1IocBase && gpio1IocLen > 0u) {
         MmUnmapIoSpace((PVOID)gpio1IocBase, gpio1IocLen);
+    }
+    if (gpio0IocBase && gpio0IocLen > 0u) {
+        MmUnmapIoSpace((PVOID)gpio0IocBase, gpio0IocLen);
     }
     return STATUS_SUCCESS;
 }

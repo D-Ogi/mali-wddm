@@ -58,7 +58,14 @@
 #define RK3562_GPIO1_IOC_PHYS       0xFF060000ULL
 #define RK3562_GPIO1C_IOMUX_SEL_L   0x0010u
 #define RK3562_GPIO1C_IOMUX_SEL_H   0x0014u
+#define RK3562_GPIO1D_IOMUX_SEL_L   0x0018u
 #define RK3562_GPIO1C_PULL          0x0088u
+#define RK3562_GPIO1D_PULL          0x008Cu
+#define RK3562_GPIO0_IOC_PHYS       0xFF080000ULL
+#define RK3562_GPIO0A_IOMUX_SEL_L   0x0000u
+#define RK3562_GPIO0B_IOMUX_SEL_L   0x0008u
+#define RK3562_GPIO0B_IOMUX_SEL_H   0x000Cu
+#define RK3562_GPIO0C_IOMUX_SEL_H   0x0014u
 #define RK3562_GPIO0_PHYS           0xFF260000ULL
 #define RK_GPIO_DR_L                0x0000u
 #define RK_GPIO_DR_H                0x0004u
@@ -105,6 +112,9 @@
 #define SKW_SRAM_SMEM_PWR_ADDR      0x40108000u
 #define SKW_SRAM_IRAM_ADDR          0x00100000u
 #define SKW_SRAM_DRAM_ADDR          0x20200000u
+#define SKW_SRAM_AON_TICK_ADDR      0x40100508u
+#define SKW_SRAM_BOOT_TRACE0_ADDR   0x40102000u
+#define SKW_SRAM_MAIN_STAGE_ADDR    0x001074D4u /* DOOGEE U10 SWT6621S IRAM diag checkpoint (read-only on timeout) */
 
 /* CP service command register (Fn0 0x01B0) bits. */
 #define SKW_CP_SVC_CMD_WIFI_START   0x01u
@@ -223,7 +233,7 @@ bool magisdio_patch_iram_nv(
 bool magisdio_validate_chip_id(const uint8_t * chip_id, uint32_t len);
 
 /* Validate AHB Direct-Transfer SRAM range (4-byte aligned addr/len, non-zero, no wrap)
- * and compute the next CMD53 byte-mode chunk length (<= MAGI_SDIO_BLOCK_BYTES). */
+ * and compute the next CMD53 chunk length (<= MAGI_SDIO_BLOCK_BYTES; 512 B uses 1-block CMD53). */
 bool magisdio_sram_range_valid(uint32_t addr, uint32_t len);
 uint32_t magisdio_sram_next_chunk(uint32_t total_len, uint32_t offset);
 

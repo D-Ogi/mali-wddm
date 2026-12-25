@@ -9,7 +9,7 @@ Class       = USB
 ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
 Provider    = %MagiMfg%
 CatalogFile = magiusbrole.cat
-DriverVer   = 12/25/2026,0.6.0.0
+DriverVer   = 12/25/2026,0.6.1.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -33,6 +33,12 @@ CopyFiles = MagiUsbRole_CopyFiles
 
 [MagiUsbRole_CopyFiles]
 magiusbrole.sys
+
+[MagiUsbRole_Inst.NTARM64.HW]
+AddReg = MagiUsbRole_HW_AddReg
+
+[MagiUsbRole_HW_AddReg]
+HKR,,RoleSwitchMode,0x00010001,3
 
 [MagiUsbRole_Inst.NTARM64.Services]
 AddService = magiusbrole, 0x00000002, MagiUsbRole_Service_Inst
