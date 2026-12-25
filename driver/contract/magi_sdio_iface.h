@@ -67,8 +67,9 @@ typedef struct _MAGI_SDIO_BUS_INFO {
 
 /*
  * RX callback invoked by magisdio.sys at PASSIVE_LEVEL outside BusIoLock under per-port
- * EX_RUNDOWN_REF. Callbacks MUST NOT invoke RegisterPort or UnregisterPort (re-entering
- * PortRegLock / waiting on the same EX_RUNDOWN_REF will deadlock).
+ * EX_RUNDOWN_REF (while RxWorkLock is held). Callbacks MUST NOT invoke RegisterPort,
+ * UnregisterPort, or SetServiceState (re-entering PortRegLock/EX_RUNDOWN_REF deadlocks,
+ * and SetServiceState(Enable=TRUE) waits for RxWorkItem to drain WIFIREADY/BTREADY).
  */
 _IRQL_requires_(PASSIVE_LEVEL)
 typedef VOID (*PFN_MAGI_SDIO_RX_CALLBACK)(

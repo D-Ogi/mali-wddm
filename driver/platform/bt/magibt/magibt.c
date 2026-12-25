@@ -54,6 +54,15 @@ typedef struct _MAGI_BT_CTX {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_BT_CTX, MagiBtGetCtx)
 
+DRIVER_INITIALIZE DriverEntry;
+static EVT_WDF_DRIVER_DEVICE_ADD MagiBtDeviceAdd;
+static EVT_WDF_DEVICE_PREPARE_HARDWARE MagiBtPrepareHardware;
+static EVT_WDF_DEVICE_RELEASE_HARDWARE MagiBtReleaseHardware;
+static EVT_WDF_DEVICE_D0_ENTRY MagiBtD0Entry;
+static EVT_WDF_DEVICE_D0_EXIT MagiBtD0Exit;
+static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL MagiBtIoDeviceControl;
+static EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL MagiBtIoInternalDeviceControl;
+
 static __inline BOOLEAN BtRingIsEmpty(_In_ const MAGI_BT_RING * Ring)
 {
     return (Ring->Count == 0u) ? TRUE : FALSE;
@@ -160,6 +169,7 @@ static NTSTATUS BtFillReadRequest(
 }
 
 /* RX callback invoked by magisdio.sys at PASSIVE_LEVEL under EX_RUNDOWN_REF. */
+_IRQL_requires_(PASSIVE_LEVEL)
 static VOID MagiBtSdioRxCallback(
     _In_opt_ PVOID ClientContext,
     _In_ UCHAR Port,
@@ -327,7 +337,7 @@ static VOID MagiBtDeactivateSdio(_Inout_ PMAGI_BT_CTX Ctx)
     WdfSpinLockRelease(Ctx->RxLock);
 }
 
-static VOID MagiBtIoDeviceControl(
+static VOID MagiBtDispatchIoControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
     _In_ SIZE_T OutputBufferLength,
@@ -390,8 +400,9 @@ static VOID MagiBtIoDeviceControl(
             if (caps && outLen >= sizeof(BTHX_CAPABILITIES)) {
                 RtlZeroMemory(caps, sizeof(*caps));
                 caps->MaxAclTransferInSize = MAGI_BT_MAX_PKT - 1u;
-                caps->ScoSupport           = ScoSupportNone;
-                caps->MaxScoChannels       = 0u;
+                /* Windows bthmini.sys requires ScoSupportHCIBypass (2) and MaxScoChannels == 1 for BTHX v1. */
+                caps->ScoSupport           = ScoSupportHCIBypass;
+                caps->MaxScoChannels       = 1u;
                 caps->IsDeviceIdleCapable  = FALSE;
                 caps->IsDeviceWakeCapable  = FALSE;
                 info = sizeof(BTHX_CAPABILITIES);
@@ -524,6 +535,29 @@ static VOID MagiBtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, info);
 }
 
+_Use_decl_annotations_
+static VOID MagiBtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ SIZE_T OutputBufferLength,
+    _In_ SIZE_T InputBufferLength,
+    _In_ ULONG IoControlCode)
+{
+    MagiBtDispatchIoControl(Queue, Request, OutputBufferLength, InputBufferLength, IoControlCode);
+}
+
+_Use_decl_annotations_
+static VOID MagiBtIoInternalDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ SIZE_T OutputBufferLength,
+    _In_ SIZE_T InputBufferLength,
+    _In_ ULONG IoControlCode)
+{
+    MagiBtDispatchIoControl(Queue, Request, OutputBufferLength, InputBufferLength, IoControlCode);
+}
+
+_Use_decl_annotations_
 static NTSTATUS MagiBtPrepareHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesRaw,
@@ -576,6 +610,7 @@ static NTSTATUS MagiBtPrepareHardware(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS MagiBtD0Entry(
     _In_ WDFDEVICE Device,
     _In_ WDF_POWER_DEVICE_STATE PreviousState)
@@ -633,6 +668,7 @@ static NTSTATUS MagiBtD0Entry(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS MagiBtD0Exit(
     _In_ WDFDEVICE Device,
     _In_ WDF_POWER_DEVICE_STATE TargetState)
@@ -643,6 +679,7 @@ static NTSTATUS MagiBtD0Exit(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS MagiBtReleaseHardware(
     _In_ WDFDEVICE Device,
     _In_ WDFCMRESLIST ResourcesTranslated)
@@ -671,6 +708,7 @@ static NTSTATUS MagiBtReleaseHardware(
     return STATUS_SUCCESS;
 }
 
+_Use_decl_annotations_
 static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     WDF_PNPPOWER_EVENT_CALLBACKS pnp;
@@ -717,7 +755,7 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchParallel);
     qcfg.EvtIoDeviceControl         = MagiBtIoDeviceControl;
-    qcfg.EvtIoInternalDeviceControl = MagiBtIoDeviceControl;
+    qcfg.EvtIoInternalDeviceControl = MagiBtIoInternalDeviceControl;
     /* WdfIoQueueCreate automatically parents the queue to device and rejects non-NULL ParentObject. */
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ExecutionLevel = WdfExecutionLevelPassive;
@@ -736,6 +774,7 @@ static NTSTATUS MagiBtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT D
     return WdfIoQueueCreate(device, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, &ctx->AclReadQueue);
 }
 
+_Use_decl_annotations_
 NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING RegistryPath)
 {
     WDF_DRIVER_CONFIG cfg;
