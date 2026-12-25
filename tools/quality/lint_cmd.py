@@ -243,6 +243,27 @@ def lint_cmd_bytes(raw: bytes, path_label: str = "<input>") -> List[Finding]:
                     )
                 )
 
+        # CMD010: trailing odd backslash(es) immediately before a closing quote in findstr /C:"...\"
+        # (Windows CRT argv parser treats \" as an escaped literal quote, swallowing subsequent args and hanging on stdin)
+        if re.search(r"\bfindstr(?:\.exe)?\b", line, re.IGNORECASE):
+            for qm in re.finditer(r'/[Cc]:"([^"]*)"', line):
+                inner = qm.group(1)
+                bs = 0
+                for ch in reversed(inner):
+                    if ch == "\\":
+                        bs += 1
+                    else:
+                        break
+                if (bs % 2) == 1:
+                    findings.append(
+                        Finding(
+                            path_label,
+                            lineno,
+                            "CMD010",
+                            'findstr /C:"...\\" ends with an odd number of backslashes before closing quote (escapes quote in CRT argv and hangs on stdin)',
+                        )
+                    )
+
         # Check `for /f ... in ('...') do` command string hazards
         for fm in _RE_FOR_F_CMD.finditer(line):
             fvar = fm.group(1)

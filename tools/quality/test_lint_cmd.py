@@ -124,5 +124,14 @@ class TestLintCmd(unittest.TestCase):
             self.assertEqual(lint_cmd.lint_cmd_file(p), [], msg=f"Unexpected findings in {p}")
 
 
+    def test_cmd010_findstr_trailing_backslash_quote(self) -> None:
+        bad = b'@echo off\r\nC:\\Windows\\System32\\findstr.exe /I /C:"Enum\\URS\\" X:\\qu.txt\r\n'
+        codes = [f.code for f in lint_cmd.lint_cmd_bytes(bad, "bad_fs.cmd")]
+        self.assertIn("CMD010", codes)
+
+        ok = b'@echo off\r\nC:\\Windows\\System32\\findstr.exe /I /C:"Enum\\URS" X:\\qu.txt\r\n'
+        self.assertEqual(lint_cmd.lint_cmd_bytes(ok, "ok_fs.cmd"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
