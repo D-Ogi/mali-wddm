@@ -524,46 +524,6 @@ static BOOLEAN Rk817SetOtgVbusLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx, _In_ BOO
     return FALSE;
 }
 
-static BOOLEAN Husb320SetPortRoleLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx, _In_ BOOLEAN HostMode)
-{
-    const UCHAR role = HostMode ? (UCHAR)MAGI_HUSB320_PORTROLE_SRC : (UCHAR)MAGI_HUSB320_PORTROLE_SNK;
-    UCHAR       curVal = 0u;
-    BOOLEAN     readOk = FALSE;
-    UCHAR       newVal;
-    ULONG       attempt;
-
-    /* Preserve unrelated PORTROLE (0x03) bits [7] rsvd, [6] ORIENTDEB, and [3] AUDIOACC
-     * while clearing [5:4] TRY and [2:0] DRP/SNK/SRC. */
-    for (attempt = 0u; attempt < 2u; attempt++) {
-        if (RkI2c0ReadReg8Locked(Ctx, MAGI_HUSB320_I2C_ADDR, MAGI_HUSB320_REG_PORTROLE, &curVal)) {
-            readOk = TRUE;
-            break;
-        }
-        if (attempt + 1u < 2u) {
-            MagiUsbSleepMs(1u);
-        }
-    }
-    if (!readOk) {
-        Ctx->LastHwError |= MAGI_HWERR_HUSB320_WRITE;
-        return FALSE;
-    }
-
-    newVal = (UCHAR)((curVal & MAGI_HUSB320_PORTROLE_PRESERVE) | role);
-    if (newVal == curVal) {
-        return TRUE;
-    }
-    for (attempt = 0u; attempt < 2u; attempt++) {
-        if (RkI2c0WriteReg8Locked(Ctx, MAGI_HUSB320_I2C_ADDR, MAGI_HUSB320_REG_PORTROLE, newVal)) {
-            return TRUE;
-        }
-        if (attempt + 1u < 2u) {
-            MagiUsbSleepMs(1u);
-        }
-    }
-    Ctx->LastHwError |= MAGI_HWERR_HUSB320_WRITE;
-    return FALSE;
-}
-
 static BOOLEAN Husb320ReadReg8RetryLocked(
     _Inout_ PMAGI_USBROLE_DEV_CTX Ctx,
     _In_ UCHAR Reg,
@@ -581,6 +541,104 @@ static BOOLEAN Husb320ReadReg8RetryLocked(
     }
     Ctx->LastHwError |= MAGI_HWERR_I2C0_FAULT;
     return FALSE;
+}
+
+static BOOLEAN Husb320RmwReg8Locked(
+    _Inout_ PMAGI_USBROLE_DEV_CTX Ctx,
+    _In_ UCHAR Reg,
+    _In_ UCHAR ClearMask,
+    _In_ UCHAR SetBits)
+{
+    UCHAR   curVal = 0u;
+    BOOLEAN readOk = FALSE;
+    UCHAR   newVal;
+    ULONG   attempt;
+
+    for (attempt = 0u; attempt < 2u; attempt++) {
+        if (RkI2c0ReadReg8Locked(Ctx, MAGI_HUSB320_I2C_ADDR, Reg, &curVal)) {
+            readOk = TRUE;
+            break;
+        }
+        if (attempt + 1u < 2u) {
+            MagiUsbSleepMs(1u);
+        }
+    }
+    if (!readOk) {
+        Ctx->LastHwError |= MAGI_HWERR_HUSB320_WRITE;
+        return FALSE;
+    }
+
+    newVal = (UCHAR)((curVal & (UCHAR)(~ClearMask)) | (SetBits & ClearMask));
+    if (newVal == curVal) {
+        return TRUE;
+    }
+    for (attempt = 0u; attempt < 2u; attempt++) {
+        if (RkI2c0WriteReg8Locked(Ctx, MAGI_HUSB320_I2C_ADDR, Reg, newVal)) {
+            return TRUE;
+        }
+        if (attempt + 1u < 2u) {
+            MagiUsbSleepMs(1u);
+        }
+    }
+    Ctx->LastHwError |= MAGI_HWERR_HUSB320_WRITE;
+    return FALSE;
+}
+
+static BOOLEAN Husb320VerifyConfigLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx, _In_ BOOLEAN HostMode)
+{
+    const UCHAR expectedRole = HostMode ? (UCHAR)MAGI_HUSB320_PORTROLE_SRC : (UCHAR)MAGI_HUSB320_PORTROLE_SNK;
+    UCHAR       portRole = 0u;
+    UCHAR       ctrl = 0u;
+    UCHAR       ctrl1 = 0u;
+
+    if (!Husb320ReadReg8RetryLocked(Ctx, MAGI_HUSB320_REG_PORTROLE, &portRole) ||
+        !Husb320ReadReg8RetryLocked(Ctx, MAGI_HUSB320_REG_CONTROL, &ctrl) ||
+        !Husb320ReadReg8RetryLocked(Ctx, MAGI_HUSB320_REG_CONTROL1, &ctrl1)) {
+        return FALSE;
+    }
+    return ((portRole & MAGI_HUSB320_PORTROLE_MASK) == expectedRole &&
+            (ctrl & MAGI_HUSB320_CTRL_CFG_MASK) == MAGI_HUSB320_CTRL_CFG_VALUE &&
+            (ctrl1 & MAGI_HUSB320_CTRL1_CFG_MASK) == MAGI_HUSB320_CTRL1_CFG_VALUE)
+               ? TRUE
+               : FALSE;
+}
+
+static BOOLEAN Husb320SetPortRoleLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx, _In_ BOOLEAN HostMode)
+{
+    const UCHAR role = HostMode ? (UCHAR)MAGI_HUSB320_PORTROLE_SRC : (UCHAR)MAGI_HUSB320_PORTROLE_SNK;
+
+    /* 1. Program CONTROL (0x04): 1.5 A Rp source current (HOST_CUR=10b; POR default 00b
+     *    has no Rp pull-up) and INT_MASK=1 (polled mode), preserving [7:3]. */
+    if (!Husb320RmwReg8Locked(
+            Ctx,
+            MAGI_HUSB320_REG_CONTROL,
+            MAGI_HUSB320_CTRL_CFG_MASK,
+            MAGI_HUSB320_CTRL_CFG_VALUE)) {
+        return FALSE;
+    }
+
+    /* 2. Program PORTROLE (0x03): SRC (0x01) or SNK (0x02), preserving [7] rsvd,
+     *    [6] ORIENTDEB, and [3] AUDIOACC while clearing [5:4] TRY and [2:0] DRP/SNK/SRC. */
+    if (!Husb320RmwReg8Locked(
+            Ctx,
+            MAGI_HUSB320_REG_PORTROLE,
+            MAGI_HUSB320_PORTROLE_MASK,
+            role)) {
+        return FALSE;
+    }
+
+    /* 3. Program CONTROL1 (0x05): ENABLE=1 (exit POR I2CDisable state so CC state machine
+     *    runs and reports STATUS.ATTACH / TYPE.SOURCE) and AUTO_SNK_EN=0, preserving [7:5]
+     *    and [2:0] TCCDEB. */
+    if (!Husb320RmwReg8Locked(
+            Ctx,
+            MAGI_HUSB320_REG_CONTROL1,
+            MAGI_HUSB320_CTRL1_CFG_MASK,
+            MAGI_HUSB320_CTRL1_CFG_VALUE)) {
+        return FALSE;
+    }
+
+    return TRUE;
 }
 
 static BOOLEAN Rk817ReadSysStsRetryLocked(
@@ -2303,7 +2361,7 @@ static NTSTATUS MagiUsbD0Entry(
                 magi_volup_detector_init(&ctx->VolUpDetector);
             }
 
-            if (ctx->HwNeedsRestore || dwc3Reset) {
+            if (ctx->HwNeedsRestore || dwc3Reset || (ctx->SxVerifyPending && ctx->HostVbusActive)) {
                 ctx->LastHwError &= ~MAGI_HWERR_ROLE_MASK;
                 if (ctx->ReportedRole == UrsRoleHost &&
                     (MagiUsbIsLeavingS0(ctx) ||
@@ -2334,7 +2392,7 @@ static NTSTATUS MagiUsbD0Entry(
                 }
             } else if (ctx->ReportedRole == UrsRoleHost) {
                 /* DWC3 intact: restore HUSB320 SRC over I2C0-only if CcNeedsRestore was set
-                 * or if HUSB320 PORTROLE drifted across Sx (only while SxVerifyPending and
+                 * or if HUSB320 PORTROLE/CONTROL/CONTROL1 drifted across Sx (only while SxVerifyPending and
                  * !HostVbusActive, never dropping live VBUS or touching DWC3). Latch
                  * CcNeedsRestore on write failure or S0-exit/toggle suppression so PollTimer
                  * retries once allowed. */
@@ -2343,9 +2401,7 @@ static NTSTATUS MagiUsbD0Entry(
                         !(ctx->TogglePending && ctx->DesiredRole != UrsRoleHost)) {
                         BOOLEAN needSrcWrite = ctx->CcNeedsRestore;
                         if (!needSrcWrite && ctx->SxVerifyPending) {
-                            UCHAR portRole = 0u;
-                            if (!Husb320ReadReg8RetryLocked(ctx, MAGI_HUSB320_REG_PORTROLE, &portRole) ||
-                                (portRole & MAGI_HUSB320_PORTROLE_MASK) != MAGI_HUSB320_PORTROLE_SRC) {
+                            if (!Husb320VerifyConfigLocked(ctx, TRUE)) {
                                 needSrcWrite = TRUE;
                             }
                         }
@@ -2367,11 +2423,8 @@ static NTSTATUS MagiUsbD0Entry(
                 /* Function mode with DWC3 intact after Sx: verify HUSB320 PORTROLE did not
                  * power-cycle back to DRP or drift TRY bits, re-parking in SNK over I2C0
                  * without halting DWC3; latch CcNeedsRestore on transient I2C failure. */
-                UCHAR   portRole     = 0u;
                 BOOLEAN needSnkWrite = ctx->CcNeedsRestore;
-                if (!needSnkWrite &&
-                    (!Husb320ReadReg8RetryLocked(ctx, MAGI_HUSB320_REG_PORTROLE, &portRole) ||
-                     (portRole & MAGI_HUSB320_PORTROLE_MASK) != MAGI_HUSB320_PORTROLE_SNK)) {
+                if (!needSnkWrite && !Husb320VerifyConfigLocked(ctx, FALSE)) {
                     needSnkWrite = TRUE;
                 }
                 if (needSnkWrite) {
@@ -2643,7 +2696,9 @@ static VOID MagiUsbSystemPowerCallback(
 
         WdfWaitLockAcquire(ctx->HwLock, NULL);
         if (!ctx->D0Powered && !ctx->InD3Final && ctx->I2c0Base) {
-            (VOID)MagiUsbQuiesceI2cOnlyLocked(ctx);
+            if (!MagiUsbQuiesceI2cOnlyLocked(ctx)) {
+                ctx->HwNeedsRestore = TRUE;
+            }
             ctx->SxVerifyPending = TRUE;
             ctx->I2c0Ready       = FALSE;
             ctx->SaradcReady     = FALSE;

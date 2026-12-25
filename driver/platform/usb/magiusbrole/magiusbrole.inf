@@ -9,7 +9,7 @@ Class       = USB
 ClassGuid   = {36fc9e60-c465-11cf-8056-444553540000}
 Provider    = %MagiMfg%
 CatalogFile = magiusbrole.cat
-DriverVer   = 12/24/2026,0.2.0.0
+DriverVer   = 12/25/2026,0.3.0.0
 PnpLockdown = 1
 
 [DestinationDirs]

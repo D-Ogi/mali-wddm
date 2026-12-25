@@ -80,6 +80,17 @@
 #define MAGI_HUSB320_PORTROLE_MASK       0x37u /* Mutable role bits: [5:4] TRY + [2:0] DRP/SNK/SRC */
 #define MAGI_HUSB320_PORTROLE_SRC        0x01u /* Host / Source / DFP (Rp pull-up) */
 #define MAGI_HUSB320_PORTROLE_SNK        0x02u /* Device / Sink / UFP (Rd pull-down) */
+#define MAGI_HUSB320_REG_CONTROL         0x04u /* CONTROL: [2:1] HOST_CUR, [0] INT_MASK */
+#define MAGI_HUSB320_CTRL_HOST_CUR_MASK  0x06u /* [2:1]: 00=rsvd, 01=80uA, 10=180uA(1.5A), 11=330uA */
+#define MAGI_HUSB320_CTRL_HOST_CUR_1500  0x04u /* 10b = 1.5 A Rp (DOOGEE U10 dfp_power=2) */
+#define MAGI_HUSB320_CTRL_INT_MASK       0x01u /* [0]: 1 = mask all INT_N interrupts (polled mode) */
+#define MAGI_HUSB320_CTRL_CFG_MASK       (MAGI_HUSB320_CTRL_HOST_CUR_MASK | MAGI_HUSB320_CTRL_INT_MASK)
+#define MAGI_HUSB320_CTRL_CFG_VALUE      (MAGI_HUSB320_CTRL_HOST_CUR_1500 | MAGI_HUSB320_CTRL_INT_MASK)
+#define MAGI_HUSB320_REG_CONTROL1        0x05u /* CONTROL1: [4] AUTO_SNK_EN, [3] ENABLE, [2:0] TCCDEB */
+#define MAGI_HUSB320_CTRL1_AUTO_SNK_EN   0x10u /* [4]: 0 = disable weak-VDD auto-sink override */
+#define MAGI_HUSB320_CTRL1_ENABLE        0x08u /* [3]: 1 = enable I2C mode (0 = I2CDisable POR default) */
+#define MAGI_HUSB320_CTRL1_CFG_MASK      (MAGI_HUSB320_CTRL1_AUTO_SNK_EN | MAGI_HUSB320_CTRL1_ENABLE)
+#define MAGI_HUSB320_CTRL1_CFG_VALUE     MAGI_HUSB320_CTRL1_ENABLE
 #define MAGI_HUSB320_REG_STATUS          0x11u /* Read-only STATUS register */
 #define MAGI_HUSB320_STATUS_ATTACH       0x01u /* BIT0: 1 = attached state, 0 = unattached */
 #define MAGI_HUSB320_STATUS_VSAFE0V      0x40u /* BIT6: 1 = VBUS at vSafe0V, 0 = not vSafe0V */

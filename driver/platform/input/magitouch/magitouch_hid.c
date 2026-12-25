@@ -129,30 +129,30 @@ bool magi_touch_parse_gsl_packet(
         bool     has_zero_id = false;
 
         for (i = 0u; i < count; i++) {
-            /* GSL3673 packet layout starting at byte 4 (4 bytes per finger):
-             *   [0..1]: Y[11:0] (little-endian)
-             *   [2..3]: X[11:0] | (finger_id[3:0] << 12)
-             * DOOGEE U10 panel is mounted 180 degrees rotated relative to VOP2 scanout
-             * (screen_x = 799 - clamp(x), screen_y = 1279 - clamp(y)). */
+            /* GSL3673 packet layout starting at byte 4 (4 bytes per finger) on DOOGEE U10
+             * (verified live against portrait 800x1280 VOP2 scanout and incar_ts.ko XY_SWAP):
+             *   [0..1]: X[11:0] (little-endian, 0..799, inverted along panel X)
+             *   [2..3]: Y[11:0] (0..1279, non-inverted) | (finger_id[3:0] << 12)
+             * Resulting screen coordinates: screen_x = 799 - clamp(x), screen_y = clamp(y). */
             const uint8_t * p = &raw[4u + (i * 4u)];
-            uint16_t y;
-            uint16_t xw;
             uint16_t x;
+            uint16_t yw;
+            uint16_t y;
             uint8_t  id;
 
             /* Reject partial-chunk all-0xFF bus fault in an individual finger slot. */
             if (p[0] == 0xFFu && p[1] == 0xFFu && p[2] == 0xFFu && p[3] == 0xFFu) {
                 return false;
             }
-            y  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
-            xw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
-            x  = (uint16_t)(xw & 0x0FFFu);
-            id = (uint8_t)((xw >> 12) & 0x0Fu);
+            x  = (uint16_t)(((uint16_t)p[0] | ((uint16_t)p[1] << 8)) & 0x0FFFu);
+            yw = (uint16_t)((uint16_t)p[2] | ((uint16_t)p[3] << 8));
+            y  = (uint16_t)(yw & 0x0FFFu);
+            id = (uint8_t)((yw >> 12) & 0x0Fu);
 
             if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
             if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
             raw_x[i]  = (uint16_t)(MAGI_TOUCH_MAX_X - x);
-            raw_y[i]  = (uint16_t)(MAGI_TOUCH_MAX_Y - y);
+            raw_y[i]  = y;
             raw_id[i] = id;
 
             if (id == 0u) {
