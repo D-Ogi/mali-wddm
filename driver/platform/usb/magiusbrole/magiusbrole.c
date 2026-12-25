@@ -83,6 +83,8 @@ typedef struct _MAGI_USBROLE_DEV_CTX {
     BOOLEAN               HasReportedInitialRole;
     BOOLEAN               TogglePending;
     BOOLEAN               ToggleReported;
+    BOOLEAN               ToggleWasUserVolUp;
+    BOOLEAN               PrevAutoDrpUserOverride;
     BOOLEAN               DiagDirty;
     BOOLEAN               DiagWriteRole;
     BOOLEAN               PowerReturnDeferred; /* Guarded by PollLock: PowerCb(1) arrived while D0ExitInProgress == 1. */
@@ -93,6 +95,7 @@ typedef struct _MAGI_USBROLE_DEV_CTX {
     volatile LONG         SystemLeavingS0;
     volatile LONG         D0ExitInProgress;
     volatile LONG         RoleSeq;
+    volatile LONG         LastEventRole;
     volatile LONG         DiagWorkQueued;
     volatile LONG         WakeWorkQueued;
     URS_ROLE              CurrentRole;
@@ -106,6 +109,7 @@ typedef struct _MAGI_USBROLE_DEV_CTX {
     ULONGLONG             I2cBackoffUntilMs;
     ULONGLONG             WakeRetryAfterMs;
     ULONGLONG             ToggleTimestampMs;
+    ULONGLONG             HostVbusDischargeUntilMs;
     ULONG                 SaradcFailCount;
     ULONGLONG             SaradcBackoffUntilMs;
     ULONG                 DiagFailCount;
@@ -117,7 +121,8 @@ typedef struct _MAGI_USBROLE_DEV_CTX {
     ULONG                 LastDiagToggles;
     ULONG                 LastDiagSetRoles;
     ULONG                 LastDiagHwErr;
-    magi_volup_detector_t VolUpDetector;
+    magi_volup_detector_t     VolUpDetector;
+    magi_usb_autodrp_state_t  AutoDrp;
 } MAGI_USBROLE_DEV_CTX, *PMAGI_USBROLE_DEV_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_USBROLE_DEV_CTX, MagiUsbRoleGetCtx)
@@ -140,6 +145,22 @@ static VOID MagiUsbMarkDiagDirtyLocked(_Inout_opt_ PMAGI_USBROLE_DEV_CTX Ctx, _I
 static URS_HARDWARE_EVENT MagiUsbRoleToHwEvent(_In_ URS_ROLE Role)
 {
     return (Role == UrsRoleFunction) ? UrsHardwareEventIdFloat : UrsHardwareEventIdGround;
+}
+
+static URS_ROLE MagiUsbHwEventToRole(_In_ URS_HARDWARE_EVENT Event)
+{
+    if (Event == UrsHardwareEventIdFloat) {
+        return UrsRoleFunction;
+    }
+    if (Event == UrsHardwareEventIdGround) {
+        return UrsRoleHost;
+    }
+    return UrsRoleNone;
+}
+
+static URS_ROLE MagiUsbGetLastEventRole(_In_opt_ PMAGI_USBROLE_DEV_CTX Ctx)
+{
+    return Ctx ? (URS_ROLE)ReadAcquire(&Ctx->LastEventRole) : UrsRoleNone;
 }
 
 static BOOLEAN MagiUsbIsD0Active(_In_opt_ PMAGI_USBROLE_DEV_CTX Ctx)
@@ -1470,22 +1491,30 @@ _IRQL_requires_(PASSIVE_LEVEL)
 static VOID MagiUsbServiceHostVbusLocked(
     _Inout_ PMAGI_USBROLE_DEV_CTX Ctx,
     _In_ ULONGLONG NowMs,
-    _In_ BOOLEAN AllowVbusOn)
+    _In_ BOOLEAN AllowVbusOn,
+    _In_ BOOLEAN AllowAutoDrp,
+    _Out_ BOOLEAN * AutoSwitchToFunction)
 {
     UCHAR   husbSt = 0u;
     UCHAR   husbType = 0u;
+    UCHAR   pmicSt = 0u;
+    BOOLEAN havePmicSt = FALSE;
     ULONG   prevErr = Ctx->LastHwError;
     BOOLEAN sinkAttached;
 
+    *AutoSwitchToFunction = FALSE;
+
     if (!Husb320ReadReg8RetryLocked(Ctx, MAGI_HUSB320_REG_STATUS, &husbSt) ||
         !Husb320ReadReg8RetryLocked(Ctx, MAGI_HUSB320_REG_TYPE, &husbType)) {
+        magi_usb_autodrp_reset_debounce(&Ctx->AutoDrp);
         MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
         /* Fail-safe: if HUSB320 is persistently unreadable while VBUS boost is active,
          * attempt to drop OTG_SWITCH back to safe cold-socket state. */
         if (Ctx->HostVbusActive && Ctx->I2cFailCount >= MAGI_I2C_FAIL_THRESHOLD) {
             if (Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-                Ctx->HostVbusActive  = FALSE;
-                Ctx->LastHwError    &= ~MAGI_HWERR_RK817_WRITE;
+                Ctx->HostVbusActive           = FALSE;
+                Ctx->HostVbusDischargeUntilMs = MagiUsbNowMs() + MAGI_USBROLE_VSAFE0V_TIMEOUT_MS;
+                Ctx->LastHwError             &= ~MAGI_HWERR_RK817_WRITE;
             }
         }
         if (Ctx->LastHwError != prevErr) {
@@ -1504,51 +1533,50 @@ static VOID MagiUsbServiceHostVbusLocked(
 
         if (sinkAttached && !Ctx->HostVbusActive) {
             if (AllowVbusOn) {
-                UCHAR pmicSt = 0u;
                 if (!Rk817ReadSysStsRetryLocked(Ctx, &pmicSt)) {
                     rk817Fault = TRUE;
                     MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
-                } else if ((husbSt & MAGI_HUSB320_STATUS_VSAFE0V) != 0u &&
-                           (pmicSt & MAGI_RK817_SYS_STS_PLUG_IN) == 0u) {
-                    /* Debounced Sink (Rd) present AND VBUS confirmed at vSafe0V with no external supply. */
-                    Ctx->LastHwError &= ~MAGI_HWERR_I2C0_FAULT;
-                    if (Rk817SetOtgVbusLocked(Ctx, TRUE)) {
-                        Ctx->HostVbusActive  = TRUE;
-                        Ctx->I2cQuiesced     = FALSE;
-                        Ctx->LastHwError    &= ~(MAGI_HWERR_EXT_VBUS_BLOCKED | MAGI_HWERR_RK817_WRITE);
-                    } else {
-                        if (Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-                            Ctx->HostVbusActive = FALSE;
-                        } else {
-                            /* Write(TRUE) may have been ACKed before STOP timeout and rollback failed:
-                             * conservatively latch HostVbusActive=TRUE so detach/fault recovery keeps
-                             * retrying OTG_SWITCH OFF until confirmed off. */
-                            Ctx->HostVbusActive = TRUE;
-                            Ctx->I2cQuiesced    = FALSE;
-                        }
-                        rk817Fault = TRUE;
-                        MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
-                    }
                 } else {
-                    /* External 5V VBUS present on rail: refuse OTG boost to avoid back-powering. */
-                    Ctx->LastHwError &= ~MAGI_HWERR_I2C0_FAULT;
-                    Ctx->LastHwError |= MAGI_HWERR_EXT_VBUS_BLOCKED;
+                    havePmicSt = TRUE;
+                    if ((husbSt & MAGI_HUSB320_STATUS_VSAFE0V) != 0u &&
+                        (pmicSt & MAGI_RK817_SYS_STS_PLUG_IN) == 0u) {
+                        /* Debounced Sink (Rd) present AND VBUS confirmed at vSafe0V with no external supply. */
+                        Ctx->HostVbusDischargeUntilMs = 0ULL;
+                        if (Rk817SetOtgVbusLocked(Ctx, TRUE)) {
+                            Ctx->HostVbusActive  = TRUE;
+                            Ctx->I2cQuiesced     = FALSE;
+                            Ctx->LastHwError    &= ~(MAGI_HWERR_EXT_VBUS_BLOCKED | MAGI_HWERR_RK817_WRITE);
+                        } else {
+                            if (Rk817SetOtgVbusLocked(Ctx, FALSE)) {
+                                Ctx->HostVbusActive           = FALSE;
+                                Ctx->HostVbusDischargeUntilMs = MagiUsbNowMs() + MAGI_USBROLE_VSAFE0V_TIMEOUT_MS;
+                            } else {
+                                /* Write(TRUE) may have been ACKed before STOP timeout and rollback failed:
+                                 * conservatively latch HostVbusActive=TRUE so detach/fault recovery keeps
+                                 * retrying OTG_SWITCH OFF until confirmed off. */
+                                Ctx->HostVbusActive = TRUE;
+                                Ctx->I2cQuiesced    = FALSE;
+                            }
+                            rk817Fault = TRUE;
+                            MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
+                        }
+                    } else {
+                        /* External 5V VBUS present on rail: refuse OTG boost to avoid back-powering. */
+                        Ctx->LastHwError |= MAGI_HWERR_EXT_VBUS_BLOCKED;
+                    }
                 }
-            } else {
-                Ctx->LastHwError &= ~MAGI_HWERR_I2C0_FAULT;
             }
         } else if (!sinkAttached && Ctx->HostVbusActive) {
             /* Sink detached: immediately disable 5V boost to return receptacle to cold socket (vSafe0V). */
-            Ctx->LastHwError &= ~MAGI_HWERR_I2C0_FAULT;
             if (Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-                Ctx->HostVbusActive  = FALSE;
-                Ctx->LastHwError    &= ~MAGI_HWERR_RK817_WRITE;
+                Ctx->HostVbusActive           = FALSE;
+                Ctx->HostVbusDischargeUntilMs = MagiUsbNowMs() + MAGI_USBROLE_VSAFE0V_TIMEOUT_MS;
+                Ctx->LastHwError             &= ~MAGI_HWERR_RK817_WRITE;
             } else {
                 rk817Fault = TRUE;
                 MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
             }
         } else {
-            Ctx->LastHwError &= ~MAGI_HWERR_I2C0_FAULT;
             if (sinkAttached &&
                 Ctx->HostVbusActive &&
                 (Ctx->LastHwError & MAGI_HWERR_RK817_WRITE) != 0u &&
@@ -1556,8 +1584,9 @@ static VOID MagiUsbServiceHostVbusLocked(
                 /* Reconcile conservative HostVbusActive=TRUE latch from an earlier double RK817
                  * write+rollback fault once I2C0 recovers and VBUS is confirmed at vSafe0V. */
                 if (Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-                    Ctx->HostVbusActive  = FALSE;
-                    Ctx->LastHwError    &= ~MAGI_HWERR_RK817_WRITE;
+                    Ctx->HostVbusActive           = FALSE;
+                    Ctx->HostVbusDischargeUntilMs = MagiUsbNowMs() + MAGI_USBROLE_VSAFE0V_TIMEOUT_MS;
+                    Ctx->LastHwError             &= ~MAGI_HWERR_RK817_WRITE;
                 } else {
                     rk817Fault = TRUE;
                     MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
@@ -1569,7 +1598,48 @@ static VOID MagiUsbServiceHostVbusLocked(
             }
         }
 
+        /* Auto-DRP Host -> Function detection in the same unified I2C0 poll tick so RK817
+         * fault/backoff accounting stays consistent across both HUSB320 and RK817, and
+         * post-shutoff VBUS discharge blanking prevents self-triggering on Sink detach. */
+        if (!AllowAutoDrp || rk817Fault) {
+            magi_usb_autodrp_reset_debounce(&Ctx->AutoDrp);
+        } else if (Ctx->HostVbusActive) {
+            (VOID)magi_usb_autodrp_update(&Ctx->AutoDrp, MAGI_USB_ROLE_HOST, true, false);
+        } else {
+            if (!havePmicSt) {
+                if (!Rk817ReadSysStsRetryLocked(Ctx, &pmicSt)) {
+                    rk817Fault = TRUE;
+                    magi_usb_autodrp_reset_debounce(&Ctx->AutoDrp);
+                    MagiUsbRecordI2cFaultLocked(Ctx, NowMs);
+                } else {
+                    havePmicSt = TRUE;
+                }
+            }
+            if (havePmicSt) {
+                BOOLEAN extVbus = ((pmicSt & MAGI_RK817_SYS_STS_PLUG_IN) != 0u) ? TRUE : FALSE;
+                BOOLEAN discharging;
+                if ((husbSt & MAGI_HUSB320_STATUS_VSAFE0V) != 0u && !extVbus) {
+                    Ctx->HostVbusDischargeUntilMs = 0ULL;
+                }
+                discharging = (Ctx->HostVbusDischargeUntilMs != 0ULL &&
+                               NowMs < Ctx->HostVbusDischargeUntilMs)
+                                  ? TRUE
+                                  : FALSE;
+                if (discharging) {
+                    (VOID)magi_usb_autodrp_update(&Ctx->AutoDrp, MAGI_USB_ROLE_HOST, true, extVbus ? true : false);
+                } else {
+                    Ctx->HostVbusDischargeUntilMs = 0ULL;
+                    if (magi_usb_autodrp_update(
+                            &Ctx->AutoDrp, MAGI_USB_ROLE_HOST, false, extVbus ? true : false) ==
+                        MAGI_USB_ROLE_FUNCTION) {
+                        *AutoSwitchToFunction = TRUE;
+                    }
+                }
+            }
+        }
+
         if (!rk817Fault) {
+            Ctx->LastHwError      &= ~MAGI_HWERR_I2C0_FAULT;
             Ctx->I2cFailCount      = 0u;
             Ctx->I2cBackoffUntilMs = 0ULL;
         }
@@ -1645,15 +1715,19 @@ static NTSTATUS MagiUsbQuiesceHardwareLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
 /* Prepare DWC3 for Host teardown/transition WITHOUT energizing 5V VBUS or asserting HUSB320 SRC
  * (used when a user-selected toggle away from Host is pending or system is leaving S0). */
 _IRQL_requires_(PASSIVE_LEVEL)
-static NTSTATUS MagiUsbApplySafeHostNoVbusLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
+static NTSTATUS MagiUsbApplySafeHostNoVbusLocked(
+    _Inout_ PMAGI_USBROLE_DEV_CTX Ctx,
+    _In_ BOOLEAN AlreadyDischarged)
 {
     Ctx->HwQuiesced  = FALSE;
     Ctx->I2cQuiesced = FALSE;
-    if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-        return STATUS_IO_DEVICE_ERROR;
+    if (!AlreadyDischarged) {
+        if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
+            return STATUS_IO_DEVICE_ERROR;
+        }
+        Ctx->HostVbusActive = FALSE;
+        MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
     }
-    Ctx->HostVbusActive = FALSE;
-    MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
     if (!Husb320SetPortRoleLocked(Ctx, FALSE)) {
         return STATUS_IO_DEVICE_ERROR;
     }
@@ -1669,7 +1743,8 @@ static NTSTATUS MagiUsbApplySafeHostNoVbusLocked(_Inout_ PMAGI_USBROLE_DEV_CTX C
 _IRQL_requires_(PASSIVE_LEVEL)
 static NTSTATUS MagiUsbApplyRoleHardwareLocked(
     _Inout_ PMAGI_USBROLE_DEV_CTX Ctx,
-    _In_ URS_ROLE Role)
+    _In_ URS_ROLE Role,
+    _In_ BOOLEAN AlreadyDischarged)
 {
     switch (Role) {
     case UrsRoleHost:
@@ -1679,11 +1754,13 @@ static NTSTATUS MagiUsbApplyRoleHardwareLocked(
          *    HUSB320 PORTROLE=SRC enters ErrorRecovery. OTG_SWITCH is energized strictly by
          *    MagiUsbServiceHostVbusLocked once HUSB320 debounces Sink Rd (Attached.SRC) and
          *    confirms vSafe0V / no external 5V VBUS. */
-        if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-            return STATUS_IO_DEVICE_ERROR;
+        if (!AlreadyDischarged) {
+            if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            Ctx->HostVbusActive = FALSE;
+            MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
         }
-        Ctx->HostVbusActive = FALSE;
-        MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
         /* 2. Halt Device mode cleanly if active; set PRTCAPDIR=1 + SUSPHY=0. */
         if (!Dwc3ConfigureHostLocked(Ctx)) {
             return STATUS_DEVICE_NOT_READY;
@@ -1700,12 +1777,14 @@ static NTSTATUS MagiUsbApplyRoleHardwareLocked(
         Ctx->HwQuiesced  = FALSE;
         Ctx->I2cQuiesced = FALSE;
         /* 1. Disable 5V VBUS first (reg 0xB4 = 0x40); abort if boost might still be ON. */
-        if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
-            return STATUS_IO_DEVICE_ERROR;
+        if (!AlreadyDischarged) {
+            if (!Rk817SetOtgVbusLocked(Ctx, FALSE)) {
+                return STATUS_IO_DEVICE_ERROR;
+            }
+            Ctx->HostVbusActive = FALSE;
+            /* 2. Wait for own VBUS discharge to vSafe0V (up to Type-C tSafe0V = 650 ms) before SNK/Rd. */
+            MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
         }
-        Ctx->HostVbusActive = FALSE;
-        /* 2. Wait for own VBUS discharge to vSafe0V (up to Type-C tSafe0V = 650 ms) before SNK/Rd. */
-        MagiUsbWaitVbusDischargeForSinkLocked(Ctx);
         /* 3. Switch Type-C CC controller to Sink/UFP (Rd). */
         if (!Husb320SetPortRoleLocked(Ctx, FALSE)) {
             return STATUS_IO_DEVICE_ERROR;
@@ -1888,24 +1967,41 @@ static NTSTATUS MagiUsbSetRole(WDFDEVICE Device, URS_ROLE Role)
     {
         ULONGLONG nowMs       = MagiUsbNowMs();
         BOOLEAN   freshToggle = (ctx->TogglePending &&
-                                 nowMs >= ctx->ToggleTimestampMs &&
-                                 (nowMs - ctx->ToggleTimestampMs) < MAGI_TOGGLE_PROTECT_MS)
+                                 (!ctx->ToggleReported ||
+                                  (nowMs >= ctx->ToggleTimestampMs &&
+                                   (nowMs - ctx->ToggleTimestampMs) < MAGI_TOGGLE_PROTECT_MS)))
                                     ? TRUE
                                     : FALSE;
         if (Role == UrsRoleHost || Role == UrsRoleFunction) {
             if (!freshToggle || Role == ctx->DesiredRole) {
-                ctx->DesiredRole    = Role;
-                ctx->TogglePending  = FALSE;
-                ctx->ToggleReported = FALSE;
+                if (ctx->TogglePending && ctx->ToggleWasUserVolUp && Role != ctx->DesiredRole) {
+                    magi_usb_autodrp_set_user_override(
+                        &ctx->AutoDrp, ctx->PrevAutoDrpUserOverride ? true : false);
+                }
+                ctx->DesiredRole        = Role;
+                ctx->TogglePending      = FALSE;
+                ctx->ToggleReported     = FALSE;
+                ctx->ToggleWasUserVolUp = FALSE;
                 (VOID)InterlockedIncrement(&ctx->RoleSeq);
             } else if (Role == UrsRoleHost && ctx->DesiredRole != UrsRoleHost) {
                 staleHostWhileSwitchingAway = TRUE;
             }
         } else if (!freshToggle) {
-            ctx->TogglePending  = FALSE;
-            ctx->ToggleReported = FALSE;
+            if (ctx->TogglePending) {
+                if (ctx->ToggleWasUserVolUp) {
+                    magi_usb_autodrp_set_user_override(
+                        &ctx->AutoDrp, ctx->PrevAutoDrpUserOverride ? true : false);
+                }
+                if (ctx->ReportedRole == UrsRoleHost || ctx->ReportedRole == UrsRoleFunction) {
+                    ctx->DesiredRole = ctx->ReportedRole;
+                }
+            }
+            ctx->TogglePending      = FALSE;
+            ctx->ToggleReported     = FALSE;
+            ctx->ToggleWasUserVolUp = FALSE;
             (VOID)InterlockedIncrement(&ctx->RoleSeq);
         }
+        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
     }
 
     /* Never energize 5V VBUS or leave it energized for Host when a toggle away from Host is
@@ -1933,13 +2029,13 @@ static NTSTATUS MagiUsbSetRole(WDFDEVICE Device, URS_ROLE Role)
 
     ctx->LastHwError &= ~MAGI_HWERR_ROLE_MASK;
     if (suppressHostVbus) {
-        status              = MagiUsbApplySafeHostNoVbusLocked(ctx);
+        status              = MagiUsbApplySafeHostNoVbusLocked(ctx, FALSE);
         ctx->CurrentRole    = UrsRoleNone;
         ctx->HwNeedsRestore = NT_SUCCESS(status) ? FALSE : TRUE;
         ctx->CcNeedsRestore = TRUE;
         ctx->ReportedRole   = NT_SUCCESS(status) ? UrsRoleHost : UrsRoleNone;
     } else {
-        status = MagiUsbApplyRoleHardwareLocked(ctx, Role);
+        status = MagiUsbApplyRoleHardwareLocked(ctx, Role, FALSE);
         if (NT_SUCCESS(status)) {
             ctx->CurrentRole    = Role;
             ctx->HwNeedsRestore = FALSE;
@@ -1986,6 +2082,7 @@ static BOOLEAN MagiUsbReportEventIfCurrent(
     if (MagiUsbIsUrsEventsArmed(Ctx) &&
         InterlockedCompareExchange(&Ctx->RoleSeq, 0, 0) == ExpectedSeq) {
         UrsReportHardwareEvent(Ctx->Device, Event);
+        InterlockedExchange(&Ctx->LastEventRole, (LONG)MagiUsbHwEventToRole(Event));
         sent = TRUE;
     }
     WdfWaitLockRelease(Ctx->UrsEventLock);
@@ -2029,10 +2126,22 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
             ctx->ToggleReported &&
             nowMs >= ctx->ToggleTimestampMs &&
             (nowMs - ctx->ToggleTimestampMs) >= MAGI_TOGGLE_PROTECT_MS) {
-            ctx->TogglePending  = FALSE;
-            ctx->ToggleReported = FALSE;
+            BOOLEAN failedToApply = (ctx->DesiredRole != ctx->ReportedRole) ? TRUE : FALSE;
+            ctx->TogglePending    = FALSE;
+            ctx->ToggleReported   = FALSE;
             if (ctx->ReportedRole == UrsRoleHost || ctx->ReportedRole == UrsRoleFunction) {
                 ctx->DesiredRole = ctx->ReportedRole;
+            }
+            if (ctx->ToggleWasUserVolUp) {
+                if (failedToApply) {
+                    magi_usb_autodrp_set_user_override(
+                        &ctx->AutoDrp, ctx->PrevAutoDrpUserOverride ? true : false);
+                } else {
+                    magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+                }
+                ctx->ToggleWasUserVolUp = FALSE;
+            } else {
+                magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
             }
         }
 
@@ -2052,12 +2161,18 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
             }
             next                   = magi_usb_role_toggle(cur);
             nextRole               = (next == MAGI_USB_ROLE_HOST) ? UrsRoleHost : UrsRoleFunction;
-            ctx->DesiredRole       = nextRole;
-            ctx->TogglePending     = TRUE;
-            ctx->ToggleReported    = TRUE; /* Claimed for delivery; reverted if UrsReportHardwareEvent is skipped. */
-            ctx->ToggleTimestampMs = nowMs;
-            expectedSeq            = InterlockedIncrement(&ctx->RoleSeq);
+            BOOLEAN wasUserVolUpPending = (ctx->TogglePending && ctx->ToggleWasUserVolUp) ? TRUE : FALSE;
+            ctx->DesiredRole            = nextRole;
+            ctx->TogglePending          = TRUE;
+            ctx->ToggleReported         = TRUE; /* Claimed for delivery; reverted if UrsReportHardwareEvent is skipped. */
+            ctx->ToggleTimestampMs      = nowMs;
+            expectedSeq                 = InterlockedIncrement(&ctx->RoleSeq);
             ctx->ToggleCount++;
+            if (!wasUserVolUpPending) {
+                ctx->PrevAutoDrpUserOverride = ctx->AutoDrp.user_override ? TRUE : FALSE;
+            }
+            ctx->ToggleWasUserVolUp = TRUE;
+            magi_usb_autodrp_set_user_override(&ctx->AutoDrp, true);
             triggered              = TRUE;
             MagiUsbMarkDiagDirtyLocked(ctx, FALSE);
         }
@@ -2070,14 +2185,30 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
             MagiUsbIsUrsEventsArmed(ctx) &&
             !MagiUsbIsLeavingS0(ctx)) {
             if ((ctx->DesiredRole == UrsRoleHost || ctx->DesiredRole == UrsRoleFunction) &&
-                ctx->DesiredRole != ctx->ReportedRole) {
+                (ctx->DesiredRole != MagiUsbGetLastEventRole(ctx) ||
+                 ctx->DesiredRole != ctx->ReportedRole)) {
                 ctx->ToggleReported    = TRUE;
                 ctx->ToggleTimestampMs = nowMs;
                 expectedSeq            = InterlockedIncrement(&ctx->RoleSeq);
                 nextRole               = ctx->DesiredRole;
                 triggered              = TRUE;
             } else {
-                ctx->TogglePending = FALSE;
+                BOOLEAN failedToApply = (ctx->DesiredRole != ctx->ReportedRole) ? TRUE : FALSE;
+                ctx->TogglePending    = FALSE;
+                if (ctx->ReportedRole == UrsRoleHost || ctx->ReportedRole == UrsRoleFunction) {
+                    ctx->DesiredRole = ctx->ReportedRole;
+                }
+                if (ctx->ToggleWasUserVolUp) {
+                    if (failedToApply) {
+                        magi_usb_autodrp_set_user_override(
+                            &ctx->AutoDrp, ctx->PrevAutoDrpUserOverride ? true : false);
+                    } else {
+                        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+                    }
+                    ctx->ToggleWasUserVolUp = FALSE;
+                } else {
+                    magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+                }
             }
         }
 
@@ -2091,12 +2222,19 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
                 ctx->VbusPollDiv = 0u;
                 if (ctx->ReportedRole == UrsRoleHost) {
                     BOOLEAN sxPendingInDx = (ctx->SxVerifyPending && !ctx->D0Powered) ? TRUE : FALSE;
-                    BOOLEAN allowVbusOn   = (!sxPendingInDx &&
-                                             !ctx->TogglePending &&
-                                             ctx->DesiredRole == UrsRoleHost)
-                                                ? TRUE
-                                                : FALSE;
+                    BOOLEAN hostEventSynced = (ctx->TogglePending &&
+                                               ctx->ToggleReported &&
+                                               ctx->DesiredRole == UrsRoleHost &&
+                                               MagiUsbGetLastEventRole(ctx) == UrsRoleHost)
+                                                  ? TRUE
+                                                  : FALSE;
+                    BOOLEAN allowVbusOn     = (!sxPendingInDx &&
+                                               (!ctx->TogglePending || hostEventSynced) &&
+                                               ctx->DesiredRole == UrsRoleHost)
+                                                  ? TRUE
+                                                  : FALSE;
                     if (!sxPendingInDx && ctx->CcNeedsRestore && !ctx->HwNeedsRestore && !ctx->HostVbusActive) {
+                        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
                         /* Restore HUSB320 SRC over I2C0-only after an aborted S0 exit once D0
                          * state is known (never overwrites HUSB320 DRP evidence while SxVerifyPending
                          * in Dx before MagiUsbD0Entry probes DWC3/HUSB320). */
@@ -2119,8 +2257,26 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
                             }
                         }
                     } else if (!ctx->HwNeedsRestore) {
-                        MagiUsbServiceHostVbusLocked(ctx, nowMs, allowVbusOn);
+                        BOOLEAN allowAutoDrp = (!sxPendingInDx &&
+                                                allowVbusOn &&
+                                                !ctx->CcNeedsRestore &&
+                                                MagiUsbIsUrsEventsArmed(ctx))
+                                                   ? TRUE
+                                                   : FALSE;
+                        BOOLEAN autoToFn     = FALSE;
+                        MagiUsbServiceHostVbusLocked(ctx, nowMs, allowVbusOn, allowAutoDrp, &autoToFn);
+                        if (autoToFn) {
+                            nextRole                = UrsRoleFunction;
+                            ctx->DesiredRole        = nextRole;
+                            ctx->TogglePending      = TRUE;
+                            ctx->ToggleReported     = TRUE;
+                            ctx->ToggleWasUserVolUp = FALSE;
+                            ctx->ToggleTimestampMs  = nowMs;
+                            expectedSeq             = InterlockedIncrement(&ctx->RoleSeq);
+                            triggered               = TRUE;
+                        }
                     } else if (ctx->HostVbusActive) {
+                        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
                         /* HwNeedsRestore == TRUE while HostVbusActive == TRUE (e.g. D0Exit
                          * VBUS-off failed transiently on I2C0): retry I2C0-only VBUS shutoff
                          * without touching DWC3 MMIO. */
@@ -2134,11 +2290,14 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
                         if (ctx->LastHwError != prevErr) {
                             MagiUsbMarkDiagDirtyLocked(ctx, FALSE);
                         }
+                    } else {
+                        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
                     }
                 } else if (ctx->ReportedRole == UrsRoleFunction &&
                            ctx->CcNeedsRestore &&
                            !ctx->HwNeedsRestore &&
                            !(ctx->SxVerifyPending && !ctx->D0Powered)) {
+                    magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
                     /* Retry HUSB320 SNK restore in Function mode over I2C0-only (never touches
                      * DWC3) if D0Entry hit a transient I2C fault while verifying/parking CC.
                      * When own OTG boost was never active (!HostVbusActive), skip the 650 ms
@@ -2166,6 +2325,41 @@ static VOID MagiUsbPollTimerCallback(WDFTIMER Timer)
                     if (ctx->LastHwError != prevErr) {
                         MagiUsbMarkDiagDirtyLocked(ctx, FALSE);
                     }
+                } else if (ctx->ReportedRole == UrsRoleFunction &&
+                           !ctx->CcNeedsRestore &&
+                           !ctx->HwNeedsRestore &&
+                           !(ctx->SxVerifyPending && !ctx->D0Powered) &&
+                           !ctx->TogglePending &&
+                           ctx->DesiredRole == UrsRoleFunction &&
+                           MagiUsbIsUrsEventsArmed(ctx)) {
+                    UCHAR pmicSt  = 0u;
+                    ULONG prevErr = ctx->LastHwError;
+                    if (Rk817ReadSysStsRetryLocked(ctx, &pmicSt)) {
+                        BOOLEAN extVbus = ((pmicSt & MAGI_RK817_SYS_STS_PLUG_IN) != 0u) ? TRUE : FALSE;
+                        magi_usb_role_t autoNext = magi_usb_autodrp_update(
+                            &ctx->AutoDrp, MAGI_USB_ROLE_FUNCTION, false, extVbus ? true : false);
+                        ctx->I2cFailCount      = 0u;
+                        ctx->I2cBackoffUntilMs = 0ULL;
+                        ctx->LastHwError      &= ~MAGI_HWERR_I2C0_FAULT;
+                        if (autoNext == MAGI_USB_ROLE_HOST) {
+                            nextRole                = UrsRoleHost;
+                            ctx->DesiredRole        = nextRole;
+                            ctx->TogglePending      = TRUE;
+                            ctx->ToggleReported     = TRUE;
+                            ctx->ToggleWasUserVolUp = FALSE;
+                            ctx->ToggleTimestampMs  = nowMs;
+                            expectedSeq             = InterlockedIncrement(&ctx->RoleSeq);
+                            triggered               = TRUE;
+                        }
+                    } else {
+                        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+                        MagiUsbRecordI2cFaultLocked(ctx, nowMs);
+                    }
+                    if (ctx->LastHwError != prevErr) {
+                        MagiUsbMarkDiagDirtyLocked(ctx, FALSE);
+                    }
+                } else if (ctx->ReportedRole == UrsRoleFunction) {
+                    magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
                 } else if (ctx->D0Powered && ctx->ReportedRole == UrsRoleNone && !ctx->HwQuiesced) {
                     /* Retry quiesce in D0 if an earlier EvtUrsSetRole failed mid-transition
                      * so 5V VBUS cannot remain energized with no active child PDO. */
@@ -2409,7 +2603,10 @@ static NTSTATUS MagiUsbPrepareHardware(
     InterlockedExchange(&ctx->UrsEventsArmed, 0);
     InterlockedExchange(&ctx->PollAllowed, 0);
     ctx->PowerReturnDeferred    = FALSE;
-    ctx->HostVbusActive         = FALSE;
+    ctx->HostVbusActive           = FALSE;
+    ctx->HostVbusDischargeUntilMs = 0ULL;
+    ctx->ToggleWasUserVolUp       = FALSE;
+    ctx->PrevAutoDrpUserOverride  = FALSE;
     ctx->I2cQuiesced            = FALSE;
     ctx->VbusPollDiv            = 0u;
     ctx->I2cFailCount           = 0u;
@@ -2425,11 +2622,13 @@ static NTSTATUS MagiUsbPrepareHardware(
     ctx->ToggleReported         = FALSE;
     ctx->CurrentRole            = UrsRoleNone;
     ctx->ReportedRole           = UrsRoleNone;
+    InterlockedExchange(&ctx->LastEventRole, (LONG)UrsRoleNone);
     ctx->SaradcFailCount        = 0u;
     ctx->SaradcBackoffUntilMs   = 0ULL;
     ctx->DiagFailCount          = 0u;
     ctx->DiagBackoffUntilMs     = 0ULL;
     magi_volup_detector_init(&ctx->VolUpDetector);
+    magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
     WdfWaitLockRelease(ctx->HwLock);
 
     /* Register \Callback\PowerState strictly for the PrepareHardware..ReleaseHardware window
@@ -2597,12 +2796,36 @@ static NTSTATUS MagiUsbD0Entry(
          * OTG ID-pin event because UrsCx with UrsSetHardwareEventSupport(TRUE) starts the
          * initial child without calling EvtUrsSetRole first. If SystemLeavingS0 is latched,
          * hold HUSB320 in SNK until S0 return. */
-        URS_ROLE initRole = (ctx->DesiredRole == UrsRoleFunction) ? UrsRoleFunction : UrsRoleHost;
+        URS_ROLE initRole;
+        BOOLEAN  alreadyDischarged = FALSE;
         magi_volup_detector_init(&ctx->VolUpDetector);
+        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+        ctx->HostVbusDischargeUntilMs = 0ULL;
+        if (!ctx->AutoDrp.user_override) {
+            BOOLEAN extVbus = FALSE;
+            if (ctx->I2c0Base) {
+                /* Ensure own RK817 OTG boost is OFF and discharged before probing SYS_STS.PLUG_IN
+                 * so leftover firmware boost can never masquerade as external PC 5V VBUS. */
+                if (Rk817SetOtgVbusLocked(ctx, FALSE)) {
+                    UCHAR pmicSt = 0u;
+                    ctx->HostVbusActive = FALSE;
+                    MagiUsbWaitVbusDischargeForSinkLocked(ctx);
+                    alreadyDischarged   = TRUE;
+                    if (Rk817ReadSysStsRetryLocked(ctx, &pmicSt)) {
+                        extVbus = ((pmicSt & MAGI_RK817_SYS_STS_PLUG_IN) != 0u) ? TRUE : FALSE;
+                    }
+                }
+            }
+            initRole = (magi_usb_initial_role(extVbus ? true : false) == MAGI_USB_ROLE_FUNCTION)
+                           ? UrsRoleFunction
+                           : UrsRoleHost;
+        } else {
+            initRole = (ctx->DesiredRole == UrsRoleFunction) ? UrsRoleFunction : UrsRoleHost;
+        }
         ctx->DesiredRole  = initRole;
         ctx->LastHwError &= ~MAGI_HWERR_ROLE_MASK;
         if (initRole == UrsRoleHost && MagiUsbIsLeavingS0(ctx)) {
-            hwStatus = MagiUsbApplySafeHostNoVbusLocked(ctx);
+            hwStatus = MagiUsbApplySafeHostNoVbusLocked(ctx, alreadyDischarged);
             if (NT_SUCCESS(hwStatus)) {
                 ctx->CurrentRole            = UrsRoleNone;
                 ctx->HwNeedsRestore         = FALSE;
@@ -2610,6 +2833,7 @@ static NTSTATUS MagiUsbD0Entry(
                 ctx->HasReportedInitialRole = TRUE;
                 ctx->TogglePending          = FALSE;
                 ctx->ToggleReported         = FALSE;
+                ctx->ToggleWasUserVolUp     = FALSE;
                 expectedSeq                 = InterlockedIncrement(&ctx->RoleSeq);
                 reportRole                  = UrsRoleHost;
                 reportEvent                 = MagiUsbRoleToHwEvent(UrsRoleHost);
@@ -2625,7 +2849,7 @@ static NTSTATUS MagiUsbD0Entry(
                 }
             }
         } else {
-            hwStatus = MagiUsbApplyRoleHardwareLocked(ctx, initRole);
+            hwStatus = MagiUsbApplyRoleHardwareLocked(ctx, initRole, alreadyDischarged);
             if (NT_SUCCESS(hwStatus)) {
                 ctx->CurrentRole            = initRole;
                 ctx->HwNeedsRestore         = FALSE;
@@ -2633,6 +2857,7 @@ static NTSTATUS MagiUsbD0Entry(
                 ctx->HasReportedInitialRole = TRUE;
                 ctx->TogglePending          = FALSE;
                 ctx->ToggleReported         = FALSE;
+                ctx->ToggleWasUserVolUp     = FALSE;
                 expectedSeq                 = InterlockedIncrement(&ctx->RoleSeq);
                 reportRole                  = initRole;
                 reportEvent                 = MagiUsbRoleToHwEvent(initRole);
@@ -2711,6 +2936,8 @@ static NTSTATUS MagiUsbD0Entry(
 
             if (ctx->HwNeedsRestore || dwc3Reset || ctx->SxVerifyPending) {
                 magi_volup_detector_init(&ctx->VolUpDetector);
+                magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+                ctx->HostVbusDischargeUntilMs = 0ULL;
             }
 
             if (ctx->HwNeedsRestore || dwc3Reset || (ctx->SxVerifyPending && ctx->HostVbusActive)) {
@@ -2718,7 +2945,7 @@ static NTSTATUS MagiUsbD0Entry(
                 if (ctx->ReportedRole == UrsRoleHost &&
                     (MagiUsbIsLeavingS0(ctx) ||
                      (ctx->TogglePending && ctx->DesiredRole != UrsRoleHost))) {
-                    hwStatus = MagiUsbApplySafeHostNoVbusLocked(ctx);
+                    hwStatus = MagiUsbApplySafeHostNoVbusLocked(ctx, FALSE);
                     if (NT_SUCCESS(hwStatus)) {
                         ctx->CurrentRole    = UrsRoleNone;
                         ctx->HwNeedsRestore = FALSE;
@@ -2730,7 +2957,7 @@ static NTSTATUS MagiUsbD0Entry(
                         ctx->D0Powered      = FALSE;
                     }
                 } else {
-                    hwStatus = MagiUsbApplyRoleHardwareLocked(ctx, ctx->ReportedRole);
+                    hwStatus = MagiUsbApplyRoleHardwareLocked(ctx, ctx->ReportedRole, FALSE);
                     if (NT_SUCCESS(hwStatus)) {
                         ctx->CurrentRole    = ctx->ReportedRole;
                         ctx->HwNeedsRestore = FALSE;
@@ -2798,8 +3025,10 @@ static NTSTATUS MagiUsbD0Entry(
              * after S3/S4 SxVerifyPending): explicitly quiesce to UrsRoleNone so VBUS cannot
              * remain energized and HUSB320/DWC3 are verified in cold-socket/halted state. */
             magi_volup_detector_init(&ctx->VolUpDetector);
+            magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+            ctx->HostVbusDischargeUntilMs = 0ULL;
             ctx->LastHwError &= ~MAGI_HWERR_ROLE_MASK;
-            hwStatus          = MagiUsbApplyRoleHardwareLocked(ctx, UrsRoleNone);
+            hwStatus          = MagiUsbApplyRoleHardwareLocked(ctx, UrsRoleNone, FALSE);
             if (NT_SUCCESS(hwStatus)) {
                 ctx->CurrentRole    = UrsRoleNone;
                 ctx->HwNeedsRestore = FALSE;
@@ -2817,7 +3046,8 @@ static NTSTATUS MagiUsbD0Entry(
             ctx->TogglePending &&
             !ctx->ToggleReported &&
             (ctx->DesiredRole == UrsRoleHost || ctx->DesiredRole == UrsRoleFunction) &&
-            ctx->DesiredRole != ctx->ReportedRole) {
+            (ctx->DesiredRole != MagiUsbGetLastEventRole(ctx) ||
+             ctx->DesiredRole != ctx->ReportedRole)) {
             ctx->ToggleReported    = TRUE; /* Claimed before release; reverted if delivery is skipped. */
             ctx->ToggleTimestampMs = MagiUsbNowMs();
             expectedSeq            = InterlockedIncrement(&ctx->RoleSeq);
@@ -2861,6 +3091,7 @@ static NTSTATUS MagiUsbD0Entry(
         if (InterlockedCompareExchange(&ctx->RoleSeq, 0, 0) == expectedSeq &&
             (updateReported || !MagiUsbIsLeavingS0(ctx))) {
             UrsReportHardwareEvent(Device, reportEvent);
+            InterlockedExchange(&ctx->LastEventRole, (LONG)MagiUsbHwEventToRole(reportEvent));
             sent = TRUE;
         }
         WdfWaitLockRelease(ctx->UrsEventLock);
@@ -3021,15 +3252,27 @@ static NTSTATUS MagiUsbD0Exit(
             ctx->InD3Final              = TRUE;
             ctx->SxVerifyPending        = FALSE;
             ctx->ReportedRole           = UrsRoleNone;
+            InterlockedExchange(&ctx->LastEventRole, (LONG)UrsRoleNone);
             ctx->HasReportedInitialRole = FALSE;
             ctx->TogglePending          = FALSE;
             ctx->ToggleReported         = FALSE;
         } else {
             ctx->SxVerifyPending = TRUE;
         }
-        ctx->D0Powered   = FALSE;
-        ctx->I2c0Ready   = FALSE;
-        ctx->SaradcReady = FALSE;
+        ctx->D0Powered                = FALSE;
+        ctx->I2c0Ready                = FALSE;
+        ctx->SaradcReady              = FALSE;
+        ctx->HostVbusDischargeUntilMs = 0ULL;
+        if (TargetState == WdfPowerDeviceD3Final) {
+            ctx->ToggleWasUserVolUp = FALSE;
+        } else if (ctx->TogglePending && !ctx->ToggleWasUserVolUp) {
+            ctx->TogglePending  = FALSE;
+            ctx->ToggleReported = FALSE;
+            if (ctx->ReportedRole == UrsRoleHost || ctx->ReportedRole == UrsRoleFunction) {
+                ctx->DesiredRole = ctx->ReportedRole;
+            }
+        }
+        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
         /* Preserve DesiredRole across runtime Dx, S3/S4 sleep, and D3Final rebalance.
          * Never perform synchronous registry writes or flush DiagWorkItem during D0Exit. */
         MagiUsbMarkDiagDirtyLocked(ctx, TRUE);
@@ -3106,15 +3349,15 @@ static VOID MagiUsbSystemPowerCallback(
 {
     PMAGI_USBROLE_DEV_CTX ctx = (PMAGI_USBROLE_DEV_CTX)CallbackContext;
 
+    if (!ctx || !ctx->HwLock || (ULONG_PTR)Argument1 != (ULONG_PTR)PO_CB_SYSTEM_STATE_LOCK) {
+        return;
+    }
+
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
         NT_ASSERT(FALSE);
         return;
     }
     _Analysis_assume_(KeGetCurrentIrql() == PASSIVE_LEVEL);
-
-    if (!ctx || !ctx->HwLock || (ULONG_PTR)Argument1 != (ULONG_PTR)PO_CB_SYSTEM_STATE_LOCK) {
-        return;
-    }
 
     if ((ULONG_PTR)Argument2 == 0u) {
         if (ctx->PollLock) {
@@ -3129,11 +3372,23 @@ static VOID MagiUsbSystemPowerCallback(
         MagiUsbStopS0PollTimer(ctx, FALSE);
 
         WdfWaitLockAcquire(ctx->HwLock, NULL);
+        magi_usb_autodrp_reset_debounce(&ctx->AutoDrp);
+        if (ctx->TogglePending && !ctx->ToggleWasUserVolUp) {
+            ctx->TogglePending  = FALSE;
+            ctx->ToggleReported = FALSE;
+            if (ctx->ReportedRole == UrsRoleHost || ctx->ReportedRole == UrsRoleFunction) {
+                ctx->DesiredRole = ctx->ReportedRole;
+            }
+        }
         if (!ctx->D0Powered && !ctx->InD3Final && ctx->I2c0Base) {
             if (!ctx->I2cQuiesced || ctx->HostVbusActive) {
-                if (!MagiUsbQuiesceI2cOnlyLocked(ctx)) {
+                if (MagiUsbQuiesceI2cOnlyLocked(ctx)) {
+                    ctx->HostVbusDischargeUntilMs = 0ULL;
+                } else {
                     ctx->HwNeedsRestore = TRUE;
                 }
+            } else {
+                ctx->HostVbusDischargeUntilMs = 0ULL;
             }
             ctx->SxVerifyPending = TRUE;
             ctx->I2c0Ready       = FALSE;
@@ -3236,7 +3491,9 @@ static NTSTATUS MagiUsbDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     ctx->CurrentRole  = UrsRoleNone;
     ctx->DesiredRole  = UrsRoleHost;
     ctx->ReportedRole = UrsRoleNone;
+    InterlockedExchange(&ctx->LastEventRole, (LONG)UrsRoleNone);
     magi_volup_detector_init(&ctx->VolUpDetector);
+    magi_usb_autodrp_init(&ctx->AutoDrp);
 
     WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
     attrs.ParentObject = device;

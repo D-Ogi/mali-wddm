@@ -372,3 +372,82 @@ bool magisdio_patch_iram_nv(
     memcpy(iram_buf + nv_start + 4u, nv_buf + nv_off, nv_sz);
     return true;
 }
+
+bool magisdio_validate_chip_id(const uint8_t * chip_id, uint32_t len)
+{
+    uint32_t i;
+    uint32_t ascii_len = 0u;
+
+    if (!chip_id || len < 4u) {
+        return false;
+    }
+    if (chip_id[0] != (uint8_t)'S' ||
+        (chip_id[1] != (uint8_t)'V' && chip_id[1] != (uint8_t)'W')) {
+        return false;
+    }
+    for (i = 0u; i < len; i++) {
+        uint8_t c = chip_id[i];
+        if (c == 0x00u || c == (uint8_t)' ') {
+            break;
+        }
+        if (!((c >= (uint8_t)'0' && c <= (uint8_t)'9') ||
+              (c >= (uint8_t)'A' && c <= (uint8_t)'Z') ||
+              (c >= (uint8_t)'a' && c <= (uint8_t)'z') ||
+              c == (uint8_t)'_' || c == (uint8_t)'-')) {
+            return false;
+        }
+        ascii_len++;
+    }
+    return (ascii_len >= 4u);
+}
+
+bool magisdio_sram_range_valid(uint32_t addr, uint32_t len)
+{
+    if (len == 0u || (addr & 3u) != 0u || (len & 3u) != 0u) {
+        return false;
+    }
+    if (addr > (0xFFFFFFFFu - len)) {
+        return false;
+    }
+    return true;
+}
+
+uint32_t magisdio_sram_next_chunk(uint32_t total_len, uint32_t offset)
+{
+    uint32_t rem;
+
+    if (offset >= total_len) {
+        return 0u;
+    }
+    rem = total_len - offset;
+    return (rem > MAGI_SDIO_BLOCK_BYTES) ? MAGI_SDIO_BLOCK_BYTES : rem;
+}
+
+bool magisdio_sram_readback_bounds(
+    uint32_t raw_len,
+    uint32_t window_bytes,
+    uint32_t * out_head_len,
+    bool * out_check_tail,
+    uint32_t * out_tail_off,
+    uint32_t * out_tail_len)
+{
+    if (!out_head_len || !out_check_tail || !out_tail_off || !out_tail_len) {
+        return false;
+    }
+    *out_head_len   = 0u;
+    *out_check_tail = false;
+    *out_tail_off   = 0u;
+    *out_tail_len   = 0u;
+
+    if (raw_len == 0u || (raw_len & 3u) != 0u || window_bytes == 0u || (window_bytes & 3u) != 0u) {
+        return false;
+    }
+
+    *out_head_len = (raw_len < window_bytes) ? raw_len : window_bytes;
+    if (raw_len > window_bytes) {
+        *out_check_tail = true;
+        *out_tail_len   = window_bytes;
+        *out_tail_off   = raw_len - window_bytes;
+    }
+    return true;
+}

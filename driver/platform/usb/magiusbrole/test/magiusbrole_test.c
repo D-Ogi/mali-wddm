@@ -401,6 +401,151 @@ int main(void)
     CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_MAX_HOLD_MS));
     CHECK(!det.pressed && det.click_count == 1u && !det.wait_release_after_reject);
 
+
+    /* Boundary 11: Auto-DRP initial role (external VBUS -> Function, no external VBUS -> Host). */
+    CHECK(magi_usb_initial_role(true) == MAGI_USB_ROLE_FUNCTION);
+    CHECK(magi_usb_initial_role(false) == MAGI_USB_ROLE_HOST);
+
+    /* Boundary 12: Auto-DRP Host -> Function requires 3 consecutive external VBUS polls,
+     * and never triggers while own Host OTG VBUS boost is active. */
+    {
+        magi_usb_autodrp_state_t drp;
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, true, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, true, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, true, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_FUNCTION);
+    }
+
+    /* Boundary 13: Auto-DRP Function -> Host on PC cable unplug (3 consecutive no-VBUS polls). */
+    {
+        magi_usb_autodrp_state_t drp;
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_HOST);
+    }
+
+    /* Boundary 14: 5x Vol-Up user_override blocks Auto-DRP until physical cable state changes. */
+    {
+        magi_usb_autodrp_state_t drp;
+        magi_usb_autodrp_init(&drp);
+        magi_usb_autodrp_set_user_override(&drp, true);
+        for (k = 0u; k < 5u; k++) {
+            CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        }
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(!drp.user_override);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_FUNCTION);
+
+        magi_usb_autodrp_set_user_override(&drp, true);
+        for (k = 0u; k < 5u; k++) {
+            CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        }
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(!drp.user_override);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_HOST);
+    }
+
+
+    /* Boundary 15: Auto-DRP NULL safety, reset_debounce preserving user_override,
+     * MAGI_USB_ROLE_NONE reset, host_vbus_active clearing partial debounce,
+     * Function-mode bounce reset, and explicit user_override clear. */
+    {
+        magi_usb_autodrp_state_t drp;
+        magi_usb_autodrp_init(NULL);
+        magi_usb_autodrp_reset_debounce(NULL);
+        magi_usb_autodrp_set_user_override(NULL, true);
+        CHECK(magi_usb_autodrp_update(NULL, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+
+        /* reset_debounce zeroes consecutive_matches while preserving user_override. */
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 1u);
+        magi_usb_autodrp_reset_debounce(&drp);
+        CHECK(drp.consecutive_matches == 0u && !drp.user_override);
+        magi_usb_autodrp_set_user_override(&drp, true);
+        magi_usb_autodrp_reset_debounce(&drp);
+        CHECK(drp.consecutive_matches == 0u && drp.user_override);
+
+        /* Explicit set_user_override(false) re-enables Auto-DRP. */
+        magi_usb_autodrp_set_user_override(&drp, false);
+        CHECK(!drp.user_override);
+
+        /* MAGI_USB_ROLE_NONE resets partial debounce without switching. */
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 2u);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_NONE, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 0u);
+
+        /* host_vbus_active=true clears a partial debounce count in Host mode. */
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 2u);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, true, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 0u);
+
+        /* Function-mode transient bounce resets debounce (2 false, 1 true, 2 false -> NONE, 3rd false -> HOST). */
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 0u);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_HOST);
+    }
+
+
+    /* Boundary 16: Post-trigger consecutive_matches reset (no tick-4 re-trigger),
+     * host_vbus_active=true preserving user_override when external_vbus=false,
+     * and MAGI_USB_ROLE_NONE preserving user_override. */
+    {
+        magi_usb_autodrp_state_t drp;
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_FUNCTION);
+        CHECK(drp.consecutive_matches == 0u);
+        /* Tick 4 does not immediately re-trigger. */
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, false, true) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 1u);
+
+        /* set_user_override immediately zeroes non-zero consecutive_matches. */
+        magi_usb_autodrp_set_user_override(&drp, true);
+        CHECK(drp.user_override && drp.consecutive_matches == 0u);
+
+        /* host_vbus_active=true with external_vbus=false preserves user_override. */
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_HOST, true, false) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.user_override && drp.consecutive_matches == 0u);
+
+        /* Symmetric Function -> Host post-trigger consecutive_matches reset (no tick-4 re-trigger). */
+        magi_usb_autodrp_init(&drp);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_HOST);
+        CHECK(drp.consecutive_matches == 0u);
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_FUNCTION, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.consecutive_matches == 1u);
+        magi_usb_autodrp_set_user_override(&drp, true);
+        CHECK(drp.user_override && drp.consecutive_matches == 0u);
+
+        /* MAGI_USB_ROLE_NONE preserves user_override while zeroing consecutive_matches. */
+        CHECK(magi_usb_autodrp_update(&drp, MAGI_USB_ROLE_NONE, false, false) == MAGI_USB_ROLE_NONE);
+        CHECK(drp.user_override && drp.consecutive_matches == 0u);
+    }
+
     printf("magiusbrole_test: PASS\n");
     return 0;
 }

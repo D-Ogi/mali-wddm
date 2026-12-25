@@ -192,3 +192,22 @@ bool magi_volup_detector_update(
 
 /* Alternate between Host and Function roles (None defaults to Host). */
 magi_usb_role_t magi_usb_role_toggle(magi_usb_role_t current_role);
+
+/* Auto-DRP debounce threshold: 3 consecutive ~120 ms I2C0 polls (~360 ms). */
+#define MAGI_AUTODRP_DEBOUNCE_TICKS  3u
+
+typedef struct magi_usb_autodrp_state {
+    uint8_t consecutive_matches;
+    bool    user_override;
+} magi_usb_autodrp_state_t;
+
+magi_usb_role_t magi_usb_initial_role(bool external_vbus_present);
+void magi_usb_autodrp_init(magi_usb_autodrp_state_t * state);
+void magi_usb_autodrp_reset_debounce(magi_usb_autodrp_state_t * state);
+void magi_usb_autodrp_set_user_override(magi_usb_autodrp_state_t * state, bool override_active);
+magi_usb_role_t magi_usb_autodrp_update(
+    magi_usb_autodrp_state_t * state,
+    magi_usb_role_t current_role,
+    bool host_vbus_active,
+    bool external_vbus_present);
+

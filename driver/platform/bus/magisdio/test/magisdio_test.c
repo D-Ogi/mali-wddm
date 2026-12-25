@@ -569,6 +569,114 @@ static void test_iram_nv_patching(void)
     }
 }
 
+
+static void test_sram_dt_and_chip_id(void)
+{
+    uint32_t head_len = 0u;
+    bool     check_tail = false;
+    uint32_t tail_off = 0u;
+    uint32_t tail_len = 0u;
+    uint32_t off;
+    uint32_t steps;
+
+    /* Chip-ID validation (H3) */
+    {
+        const uint8_t ok_sv[16]    = { 'S','V','6','1','6','0','L','I','T','E',0,0,0,0,0,0 };
+        const uint8_t ok_sw[16]    = { 'S','W','T','6','6','2','1','S',' ',0,0,0,0,0,0,0 };
+        const uint8_t all_zero[16] = { 0 };
+        const uint8_t all_ff[16]   = { 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF };
+        const uint8_t bad_pfx[16]  = { 'X','Y','1','2','3','4',0 };
+        const uint8_t too_short[16]= { 'S','V','6',0 };
+        const uint8_t bad_chr[16]  = { 'S','V','6',0x01,'0',0 };
+
+        CHECK(!magisdio_validate_chip_id(NULL, 16u));
+        CHECK(!magisdio_validate_chip_id(ok_sv, 3u));
+        CHECK(magisdio_validate_chip_id(ok_sv, sizeof(ok_sv)));
+        CHECK(magisdio_validate_chip_id(ok_sw, sizeof(ok_sw)));
+        CHECK(!magisdio_validate_chip_id(all_zero, sizeof(all_zero)));
+        CHECK(!magisdio_validate_chip_id(all_ff, sizeof(all_ff)));
+        CHECK(!magisdio_validate_chip_id(bad_pfx, sizeof(bad_pfx)));
+        CHECK(!magisdio_validate_chip_id(too_short, sizeof(too_short)));
+        CHECK(!magisdio_validate_chip_id(bad_chr, sizeof(bad_chr)));
+    }
+
+    /* AHB SRAM range alignment & overflow bounds (M1, L1) */
+    CHECK(magisdio_sram_range_valid(SKW_SRAM_DRAM_ADDR, 192996u));
+    CHECK(magisdio_sram_range_valid(SKW_SRAM_IRAM_ADDR, 360336u));
+    CHECK(magisdio_sram_range_valid(0x00000000u, 0xFFFFFFFCu));
+    CHECK(!magisdio_sram_range_valid(0x20200000u, 0u));
+    CHECK(!magisdio_sram_range_valid(0x20200002u, 16u));
+    CHECK(!magisdio_sram_range_valid(0x20200000u, 14u));
+    CHECK(!magisdio_sram_range_valid(0xFFFFFFF0u, 20u));
+    CHECK(magisdio_sram_range_valid(0xFFFFFFECu, 16u));
+
+    /* Byte-mode chunk stepping (M1): no wraparound near 0xFFFFFFFC and exact DRAM/IRAM tail chunks */
+    CHECK(magisdio_sram_next_chunk(192996u, 0u) == 512u);
+    CHECK(magisdio_sram_next_chunk(192996u, 376u * 512u) == 484u);
+    CHECK(magisdio_sram_next_chunk(192996u, 192996u) == 0u);
+    CHECK(magisdio_sram_next_chunk(360336u, 703u * 512u) == 400u);
+    CHECK(magisdio_sram_next_chunk(0xFFFFFFFCu, 0xFFFFFE00u) == 0x1FCu);
+    off = 0xFFFFFC00u;
+    steps = 0u;
+    while (off < 0xFFFFFFFCu) {
+        uint32_t c = magisdio_sram_next_chunk(0xFFFFFFFCu, off);
+        CHECK(c > 0u && c <= MAGI_SDIO_BLOCK_BYTES);
+        off += c;
+        steps++;
+        CHECK(steps <= 4u);
+    }
+    CHECK(off == 0xFFFFFFFCu && steps == 2u);
+
+    /* Post-download readback bounds (M2): <16, ==16, >16, invalid */
+    CHECK(!magisdio_sram_readback_bounds(0u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(!magisdio_sram_readback_bounds(6u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(!magisdio_sram_readback_bounds(16u, 0u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(!magisdio_sram_readback_bounds(16u, 16u, NULL, &check_tail, &tail_off, &tail_len));
+
+    CHECK(magisdio_sram_readback_bounds(4u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(head_len == 4u && !check_tail);
+    CHECK(magisdio_sram_readback_bounds(12u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(head_len == 12u && !check_tail);
+    CHECK(magisdio_sram_readback_bounds(16u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(head_len == 16u && !check_tail);
+    CHECK(magisdio_sram_readback_bounds(512u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(head_len == 16u && check_tail && tail_off == 496u && tail_len == 16u);
+    CHECK(magisdio_sram_readback_bounds(192996u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+    CHECK(head_len == 16u && check_tail && tail_off == 192980u && tail_len == 16u);
+
+
+    /* Additional boundary cases (L3): exact 32-bit wrap-to-zero, offset > total_len / total_len == 0,
+     * unaligned window_bytes, all NULL out-pointers, overlapping head/tail (raw_len=20, win=16),
+     * and chip-ID 4-byte non-NUL / short space-terminated / dash-underscore-lowercase inputs. */
+    {
+        const uint8_t ok_exact4[4] = { 'S','V','6','1' };
+        const uint8_t ok_punct[16] = { 'S','W','t','6','-','a','_','1',0 };
+        const uint8_t short_sp[16] = { 'S','V','6',' ','0','0',0 };
+
+        CHECK(magisdio_validate_chip_id(ok_exact4, sizeof(ok_exact4)));
+        CHECK(magisdio_validate_chip_id(ok_punct, sizeof(ok_punct)));
+        CHECK(!magisdio_validate_chip_id(short_sp, sizeof(short_sp)));
+
+        CHECK(!magisdio_sram_range_valid(0xFFFFFFF0u, 16u));
+        CHECK(magisdio_sram_next_chunk(0u, 0u) == 0u);
+        CHECK(magisdio_sram_next_chunk(16u, 20u) == 0u);
+
+        CHECK(!magisdio_sram_readback_bounds(16u, 6u, &head_len, &check_tail, &tail_off, &tail_len));
+        CHECK(!magisdio_sram_readback_bounds(16u, 16u, &head_len, NULL, &tail_off, &tail_len));
+        CHECK(!magisdio_sram_readback_bounds(16u, 16u, &head_len, &check_tail, NULL, &tail_len));
+        CHECK(!magisdio_sram_readback_bounds(16u, 16u, &head_len, &check_tail, &tail_off, NULL));
+
+        CHECK(magisdio_sram_readback_bounds(20u, 16u, &head_len, &check_tail, &tail_off, &tail_len));
+        CHECK(head_len == 16u && check_tail && tail_off == 4u && tail_len == 16u);
+    }
+
+    /* CCCR IEN / INT_EXT / SRAM ADDR CMD52 encodings */
+    CHECK(magisdio_cmd52_arg(true, 0u, false, SKW_FN0_CCCR_IEN_REG, 0x03u) == 0x80000803u);
+    CHECK(magisdio_cmd52_arg(true, 0u, false, SKW_FN0_CCCR_INT_EXT_REG, 0x02u) == 0x80002C02u);
+    CHECK(magisdio_cmd52_arg(true, 0u, false, SKW_FN0_SRAM_ADDR0_REG, 0x00u) == 0x8002B800u);
+    CHECK(magisdio_cmd52_arg(true, 0u, false, SKW_FN0_SRAM_ADDR3_REG, 0x20u) == 0x8002BE20u);
+}
+
 int main(void)
 {
     test_cmd52_cmd53_and_cis();
@@ -576,6 +684,7 @@ int main(void)
     test_packet_framing_and_sdma_batch();
     test_service_refcounting();
     test_iram_nv_patching();
+    test_sram_dt_and_chip_id();
     printf("magisdio_test: PASS\n");
     return 0;
 }

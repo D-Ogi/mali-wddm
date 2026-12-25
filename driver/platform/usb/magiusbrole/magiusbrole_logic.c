@@ -153,3 +153,93 @@ magi_usb_role_t magi_usb_role_toggle(magi_usb_role_t current_role)
     }
     return MAGI_USB_ROLE_HOST;
 }
+
+magi_usb_role_t magi_usb_initial_role(bool external_vbus_present)
+{
+    return external_vbus_present ? MAGI_USB_ROLE_FUNCTION : MAGI_USB_ROLE_HOST;
+}
+
+void magi_usb_autodrp_init(magi_usb_autodrp_state_t * state)
+{
+    if (!state) {
+        return;
+    }
+    state->consecutive_matches = 0u;
+    state->user_override       = false;
+}
+
+void magi_usb_autodrp_reset_debounce(magi_usb_autodrp_state_t * state)
+{
+    if (!state) {
+        return;
+    }
+    state->consecutive_matches = 0u;
+}
+
+void magi_usb_autodrp_set_user_override(magi_usb_autodrp_state_t * state, bool override_active)
+{
+    if (!state) {
+        return;
+    }
+    state->consecutive_matches = 0u;
+    state->user_override       = override_active;
+}
+
+magi_usb_role_t magi_usb_autodrp_update(
+    magi_usb_autodrp_state_t * state,
+    magi_usb_role_t current_role,
+    bool host_vbus_active,
+    bool external_vbus_present)
+{
+    if (!state) {
+        return MAGI_USB_ROLE_NONE;
+    }
+
+    if (current_role == MAGI_USB_ROLE_HOST) {
+        if (host_vbus_active) {
+            /* Own RK817 OTG boost is active: never interpret own 5V as external PC VBUS. */
+            state->consecutive_matches = 0u;
+            return MAGI_USB_ROLE_NONE;
+        }
+        if (!external_vbus_present) {
+            state->consecutive_matches = 0u;
+            state->user_override       = false;
+            return MAGI_USB_ROLE_NONE;
+        }
+        if (state->user_override) {
+            state->consecutive_matches = 0u;
+            return MAGI_USB_ROLE_NONE;
+        }
+        if (state->consecutive_matches < MAGI_AUTODRP_DEBOUNCE_TICKS) {
+            state->consecutive_matches++;
+        }
+        if (state->consecutive_matches >= MAGI_AUTODRP_DEBOUNCE_TICKS) {
+            state->consecutive_matches = 0u;
+            return MAGI_USB_ROLE_FUNCTION;
+        }
+        return MAGI_USB_ROLE_NONE;
+    }
+
+    if (current_role == MAGI_USB_ROLE_FUNCTION) {
+        if (external_vbus_present) {
+            state->consecutive_matches = 0u;
+            state->user_override       = false;
+            return MAGI_USB_ROLE_NONE;
+        }
+        if (state->user_override) {
+            state->consecutive_matches = 0u;
+            return MAGI_USB_ROLE_NONE;
+        }
+        if (state->consecutive_matches < MAGI_AUTODRP_DEBOUNCE_TICKS) {
+            state->consecutive_matches++;
+        }
+        if (state->consecutive_matches >= MAGI_AUTODRP_DEBOUNCE_TICKS) {
+            state->consecutive_matches = 0u;
+            return MAGI_USB_ROLE_HOST;
+        }
+        return MAGI_USB_ROLE_NONE;
+    }
+
+    state->consecutive_matches = 0u;
+    return MAGI_USB_ROLE_NONE;
+}

@@ -216,3 +216,23 @@ bool magisdio_patch_iram_nv(
     uint32_t iram_len,
     const uint8_t * nv_buf,
     uint32_t nv_len);
+
+/* Validate a 16-byte SeekWave CP chip-ID read from AHB SRAM (0x40000000):
+ * rejects NULL/empty, all-0x00/all-0xFF, and non-SeekWave responses; accepts
+ * printable ASCII alphanumeric IDs >= 4 bytes starting with "SV" or "SW". */
+bool magisdio_validate_chip_id(const uint8_t * chip_id, uint32_t len);
+
+/* Validate AHB Direct-Transfer SRAM range (4-byte aligned addr/len, non-zero, no wrap)
+ * and compute the next CMD53 byte-mode chunk length (<= MAGI_SDIO_BLOCK_BYTES). */
+bool magisdio_sram_range_valid(uint32_t addr, uint32_t len);
+uint32_t magisdio_sram_next_chunk(uint32_t total_len, uint32_t offset);
+
+/* Compute head and optional tail readback window bounds (each <= window_bytes, 4-byte aligned)
+ * for post-download SRAM verification. */
+bool magisdio_sram_readback_bounds(
+    uint32_t raw_len,
+    uint32_t window_bytes,
+    uint32_t * out_head_len,
+    bool * out_check_tail,
+    uint32_t * out_tail_off,
+    uint32_t * out_tail_len);
