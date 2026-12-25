@@ -440,12 +440,142 @@ static void test_service_refcounting(void)
     CHECK(magisdio_svc_mask(NULL) == 0u);
 }
 
+static void test_iram_nv_patching(void)
+{
+    uint8_t iram[0x120];
+    uint8_t nv[0x40];
+    uint32_t i;
+
+    memset(iram, 0xAA, sizeof(iram));
+    /* Place LE 0x4E565354 ("TSVN") at 0xC8 and LE 0x4E564544 ("DEVN") at 0xE8 (28-byte slot). */
+    iram[0xC8] = 0x54u; iram[0xC9] = 0x53u; iram[0xCA] = 0x56u; iram[0xCB] = 0x4Eu;
+    iram[0xE8] = 0x44u; iram[0xE9] = 0x45u; iram[0xEA] = 0x56u; iram[0xEB] = 0x4Eu;
+
+    memset(nv, 0, sizeof(nv));
+    nv[8]  = 0x20u; /* nv_off = 0x20 */
+    nv[12] = 0x1Cu; /* nv_sz  = 28   */
+    for (i = 0u; i < 0x1Cu; i++) {
+        nv[0x20u + i] = (uint8_t)(0x30u + i);
+    }
+
+    CHECK(magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    for (i = 0u; i < 0x1Cu; i++) {
+        CHECK(iram[0xCCu + i] == (uint8_t)(0x30u + i));
+    }
+    /* Neighboring sentinels untouched */
+    CHECK(iram[0xC8] == 0x54u && iram[0xE8] == 0x44u);
+
+    /* Smaller valid NV payload (< 28 B) clears tail of slot */
+    nv[12] = 0x04u;
+    CHECK(magisdio_patch_iram_nv(iram, sizeof(iram), nv, 0x24u));
+    CHECK(iram[0xCC] == 0x30u && iram[0xCF] == 0x33u && iram[0xD0] == 0x00u && iram[0xE7] == 0x00u);
+
+    /* Reject malformed headers, overflow, truncated NV, missing/inverted/adjacent sentinels */
+    nv[0] = 1u;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[0] = 0u; nv[4] = 1u;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[4] = 0u; nv[8] = 0x10u; /* nv_off < 0x20 */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[8] = 0x20u; nv[12] = 0x20u; /* nv_sz > 28-byte slotCap */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[12] = 0x00u; /* nv_sz == 0 */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[12] = 0x10u; /* nv_off + nv_sz > nv_len */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, 0x28u));
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, 0x1Fu));
+    CHECK(!magisdio_patch_iram_nv(NULL, sizeof(iram), nv, sizeof(nv)));
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), NULL, sizeof(nv)));
+
+    /* Adjacent sentinels (zero-byte slot) rejected */
+    memset(iram, 0, sizeof(iram));
+    iram[0x20] = 0x54u; iram[0x21] = 0x53u; iram[0x22] = 0x56u; iram[0x23] = 0x4Eu;
+    iram[0x24] = 0x44u; iram[0x25] = 0x45u; iram[0x26] = 0x56u; iram[0x27] = 0x4Eu;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+
+    /* Inverted sentinels (DEVN before TSVN) rejected */
+    memset(iram, 0, sizeof(iram));
+    iram[0x20] = 0x44u; iram[0x21] = 0x45u; iram[0x22] = 0x56u; iram[0x23] = 0x4Eu;
+    iram[0x40] = 0x54u; iram[0x41] = 0x53u; iram[0x42] = 0x56u; iram[0x43] = 0x4Eu;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+
+    /* Adjacent TSVN+DEVN followed by a second DEVN inside 0x200 MUST fail closed without corrupting IRAM */
+    memset(iram, 0x5Au, sizeof(iram));
+    iram[0x20] = 0x54u; iram[0x21] = 0x53u; iram[0x22] = 0x56u; iram[0x23] = 0x4Eu;
+    iram[0x24] = 0x44u; iram[0x25] = 0x45u; iram[0x26] = 0x56u; iram[0x27] = 0x4Eu;
+    iram[0x40] = 0x44u; iram[0x41] = 0x45u; iram[0x42] = 0x56u; iram[0x43] = 0x4Eu;
+    nv[8] = 0x20u; nv[9] = 0u; nv[10] = 0u; nv[11] = 0u;
+    nv[12] = 0x10u; nv[13] = 0u; nv[14] = 0u; nv[15] = 0u;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    CHECK(iram[0x24] == 0x44u && iram[0x28] == 0x5Au);
+
+    /* Integer wraparound/overflow and out-of-range nv_off / nv_sz rejected */
+    memset(iram, 0, sizeof(iram));
+    iram[0xC8] = 0x54u; iram[0xC9] = 0x53u; iram[0xCA] = 0x56u; iram[0xCB] = 0x4Eu;
+    iram[0xE8] = 0x44u; iram[0xE9] = 0x45u; iram[0xEA] = 0x56u; iram[0xEB] = 0x4Eu;
+    nv[8] = 0x80u; nv[12] = 0x04u; /* nv_off > nv_len */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[8] = 0xFFu; nv[9] = 0xFFu; nv[10] = 0xFFu; nv[11] = 0xFFu; /* nv_off = UINT32_MAX */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+    nv[8] = 0x20u; nv[9] = 0u; nv[10] = 0u; nv[11] = 0u;
+    nv[12] = 0xFFu; nv[13] = 0xFFu; nv[14] = 0xFFu; nv[15] = 0xFFu; /* nv_sz = UINT32_MAX */
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv)));
+
+    /* Truncated IRAM (< 12 bytes), missing TSVN, missing DEVN, and sentinels past 0x200 rejected */
+    nv[12] = 0x04u; nv[13] = 0u; nv[14] = 0u; nv[15] = 0u;
+    CHECK(!magisdio_patch_iram_nv(iram, 8u, nv, sizeof(nv)));
+    memset(iram, 0, sizeof(iram));
+    iram[0xE8] = 0x44u; iram[0xE9] = 0x45u; iram[0xEA] = 0x56u; iram[0xEB] = 0x4Eu;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv))); /* missing TSVN */
+    memset(iram, 0, sizeof(iram));
+    iram[0xC8] = 0x54u; iram[0xC9] = 0x53u; iram[0xCA] = 0x56u; iram[0xCB] = 0x4Eu;
+    CHECK(!magisdio_patch_iram_nv(iram, sizeof(iram), nv, sizeof(nv))); /* missing DEVN */
+    {
+        uint8_t big_iram[0x240];
+        memset(big_iram, 0, sizeof(big_iram));
+        big_iram[0x200] = 0x54u; big_iram[0x201] = 0x53u; big_iram[0x202] = 0x56u; big_iram[0x203] = 0x4Eu;
+        big_iram[0x220] = 0x44u; big_iram[0x221] = 0x45u; big_iram[0x222] = 0x56u; big_iram[0x223] = 0x4Eu;
+        CHECK(!magisdio_patch_iram_nv(big_iram, sizeof(big_iram), nv, sizeof(nv)));
+
+        /* Exact 0x200 scan window upper boundary: DEVN at 0x1FC accepted; DEVN at 0x200 rejected */
+        memset(big_iram, 0, sizeof(big_iram));
+        big_iram[0x1F0] = 0x54u; big_iram[0x1F1] = 0x53u; big_iram[0x1F2] = 0x56u; big_iram[0x1F3] = 0x4Eu;
+        big_iram[0x1FC] = 0x44u; big_iram[0x1FD] = 0x45u; big_iram[0x1FE] = 0x56u; big_iram[0x1FF] = 0x4Eu;
+        CHECK(magisdio_patch_iram_nv(big_iram, sizeof(big_iram), nv, sizeof(nv)));
+        CHECK(big_iram[0x1F4] == 0x30u && big_iram[0x1F7] == 0x33u);
+
+        memset(big_iram, 0, sizeof(big_iram));
+        big_iram[0x1F0] = 0x54u; big_iram[0x1F1] = 0x53u; big_iram[0x1F2] = 0x56u; big_iram[0x1F3] = 0x4Eu;
+        big_iram[0x200] = 0x44u; big_iram[0x201] = 0x45u; big_iram[0x202] = 0x56u; big_iram[0x203] = 0x4Eu;
+        CHECK(!magisdio_patch_iram_nv(big_iram, sizeof(big_iram), nv, sizeof(nv)));
+    }
+
+    /* Minimum valid iram_len == 12 (TSVN@0, 4B slot, DEVN@8) and non-4B-aligned iram_len == 14 */
+    {
+        uint8_t tiny_iram[14];
+        memset(tiny_iram, 0xCC, sizeof(tiny_iram));
+        tiny_iram[0] = 0x54u; tiny_iram[1] = 0x53u; tiny_iram[2] = 0x56u; tiny_iram[3] = 0x4Eu;
+        tiny_iram[8] = 0x44u; tiny_iram[9] = 0x45u; tiny_iram[10] = 0x56u; tiny_iram[11] = 0x4Eu;
+        CHECK(magisdio_patch_iram_nv(tiny_iram, 12u, nv, sizeof(nv)));
+        CHECK(tiny_iram[4] == 0x30u && tiny_iram[7] == 0x33u);
+        /* Non-default nv_off > 0x20 (0x28) with non-4B-aligned iram_len == 14 */
+        nv[8] = 0x28u; nv[12] = 0x04u;
+        nv[0x28] = 0xA1u; nv[0x29] = 0xB2u; nv[0x2A] = 0xC3u; nv[0x2B] = 0xD4u;
+        CHECK(magisdio_patch_iram_nv(tiny_iram, 14u, nv, sizeof(nv)));
+        CHECK(tiny_iram[4] == 0xA1u && tiny_iram[7] == 0xD4u && tiny_iram[12] == 0xCCu);
+        /* Exact nv_off == nv_len (0x20 == 0x20) with nv_sz == 1 rejected */
+        nv[8] = 0x20u; nv[12] = 0x01u;
+        CHECK(!magisdio_patch_iram_nv(tiny_iram, 12u, nv, 0x20u));
+    }
+}
+
 int main(void)
 {
     test_cmd52_cmd53_and_cis();
     test_port_isolation();
     test_packet_framing_and_sdma_batch();
     test_service_refcounting();
+    test_iram_nv_patching();
     printf("magisdio_test: PASS\n");
     return 0;
 }

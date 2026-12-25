@@ -4,7 +4,6 @@
  */
 #include "magiusbrole_logic.h"
 
-#include <stddef.h>
 
 static void magi_volup_reset_sequence(magi_volup_detector_t * det, bool wait_release)
 {

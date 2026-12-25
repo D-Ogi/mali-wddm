@@ -308,3 +308,67 @@ uint8_t magisdio_svc_mask(const magisdio_svc_state_t * state)
     }
     return mask;
 }
+
+bool magisdio_patch_iram_nv(
+    uint8_t * iram_buf,
+    uint32_t iram_len,
+    const uint8_t * nv_buf,
+    uint32_t nv_len)
+{
+    uint32_t scan_lim;
+    uint32_t nv_start = 0u;
+    uint32_t nv_end   = 0u;
+    bool     found_start = false;
+    bool     found_end   = false;
+    uint32_t pos;
+    uint32_t nv_hdr0;
+    uint32_t nv_hdr1;
+    uint32_t nv_off;
+    uint32_t nv_sz;
+    uint32_t slot_cap;
+
+    if (!iram_buf || !nv_buf || iram_len < 12u || nv_len < 0x20u) {
+        return false;
+    }
+
+    scan_lim = (iram_len < 0x200u) ? iram_len : 0x200u;
+    for (pos = 0u; pos + 4u <= scan_lim; pos += 4u) {
+        uint32_t tag = (uint32_t)iram_buf[pos] |
+                       ((uint32_t)iram_buf[pos + 1u] << 8) |
+                       ((uint32_t)iram_buf[pos + 2u] << 16) |
+                       ((uint32_t)iram_buf[pos + 3u] << 24);
+        /* On-disk bytes "TSVN" / "DEVN" decode as LE 32-bit 0x4E565354 / 0x4E564544. */
+        if (tag == 0x4E565354u && !found_start) {
+            nv_start    = pos;
+            found_start = true;
+        } else if (tag == 0x4E564544u && found_start) {
+            nv_end    = pos;
+            found_end = true;
+            break;
+        }
+    }
+
+    if (!found_start || !found_end || nv_end <= nv_start + 4u) {
+        return false;
+    }
+
+    nv_hdr0 = (uint32_t)nv_buf[0] | ((uint32_t)nv_buf[1] << 8) |
+              ((uint32_t)nv_buf[2] << 16) | ((uint32_t)nv_buf[3] << 24);
+    nv_hdr1 = (uint32_t)nv_buf[4] | ((uint32_t)nv_buf[5] << 8) |
+              ((uint32_t)nv_buf[6] << 16) | ((uint32_t)nv_buf[7] << 24);
+    nv_off  = (uint32_t)nv_buf[8] | ((uint32_t)nv_buf[9] << 8) |
+              ((uint32_t)nv_buf[10] << 16) | ((uint32_t)nv_buf[11] << 24);
+    nv_sz   = (uint32_t)nv_buf[12] | ((uint32_t)nv_buf[13] << 8) |
+              ((uint32_t)nv_buf[14] << 16) | ((uint32_t)nv_buf[15] << 24);
+    slot_cap = nv_end - (nv_start + 4u);
+
+    if (nv_hdr0 != 0u || nv_hdr1 != 0u ||
+        nv_off < 0x20u || nv_off > nv_len ||
+        nv_sz == 0u || nv_sz > slot_cap || nv_sz > (nv_len - nv_off)) {
+        return false;
+    }
+
+    memset(iram_buf + nv_start + 4u, 0, slot_cap);
+    memcpy(iram_buf + nv_start + 4u, nv_buf + nv_off, nv_sz);
+    return true;
+}

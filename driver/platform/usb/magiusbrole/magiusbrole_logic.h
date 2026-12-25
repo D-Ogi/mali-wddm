@@ -19,6 +19,8 @@
 #define MAGI_DWC3_OFF_GCTL           0x0110u /* abs +0xC110 */
 #define MAGI_DWC3_OFF_GSTS           0x0118u /* abs +0xC118 */
 #define MAGI_DWC3_OFF_GUSB2PHYCFG0   0x0200u /* abs +0xC200 */
+#define MAGI_DWC3_OFF_GUSB3PIPECTL0  0x02C0u /* abs +0xC2C0 */
+#define MAGI_DWC3_OFF_GFLADJ         0x0630u /* abs +0xC630 */
 #define MAGI_DWC3_OFF_GEVNTADRLO0    0x0400u /* abs +0xC400 */
 #define MAGI_DWC3_OFF_GEVNTADRHI0    0x0404u /* abs +0xC404 */
 #define MAGI_DWC3_OFF_GEVNTSIZ0      0x0408u /* abs +0xC408 */
@@ -29,15 +31,31 @@
 #define MAGI_DWC3_OFF_DSTS           0x070Cu /* abs +0xC70C */
 
 /* DWC3 bitfield constants. */
+#define MAGI_DWC3_GCTL_DSBLCLKGTNG   (1u << 0)
+#define MAGI_DWC3_GCTL_SCALEDOWN_MASK (0x3u << 4)
+#define MAGI_DWC3_GCTL_CORESOFTRESET (1u << 11)
 #define MAGI_DWC3_GCTL_PRTCAP_SHIFT  12u
 #define MAGI_DWC3_GCTL_PRTCAP_MASK   (0x3u << MAGI_DWC3_GCTL_PRTCAP_SHIFT)
 #define MAGI_DWC3_GCTL_PRTCAP_HOST   1u
 #define MAGI_DWC3_GCTL_PRTCAP_DEVICE 2u
 #define MAGI_DWC3_GCTL_PRTCAP_OTG    3u
+#define MAGI_DWC3_GCTL_U2RSTECN      (1u << 16)
 #define MAGI_DWC3_GSTS_CURMOD_MASK   0x3u
 #define MAGI_DWC3_GSTS_CURMOD_DEVICE 0u
-#define MAGI_DWC3_GUSB2PHYCFG_SUSPHY     (1u << 6)
-#define MAGI_DWC3_GUSB2PHYCFG_PHYSOFTRST (1u << 31)
+#define MAGI_DWC3_GUSB2PHYCFG_PHYIF           (1u << 3)
+#define MAGI_DWC3_GUSB2PHYCFG_SUSPHY          (1u << 6)
+#define MAGI_DWC3_GUSB2PHYCFG_ENBLSLPM        (1u << 8)
+#define MAGI_DWC3_GUSB2PHYCFG_USBTRDTIM_MASK  (0xFu << 10)
+#define MAGI_DWC3_GUSB2PHYCFG_USBTRDTIM_SHIFT 10u
+#define MAGI_DWC3_GUSB2PHYCFG_USBTRDTIM_16BIT 5u
+#define MAGI_DWC3_GUSB2PHYCFG_USBTRDTIM_8BIT  9u
+#define MAGI_DWC3_GUSB2PHYCFG_PHYSOFTRST      (1u << 31)
+#define MAGI_DWC3_GUSB3PIPECTL_SUSPHY         (1u << 17)
+#define MAGI_DWC3_GUSB3PIPECTL_DISRXDETINP3   (1u << 28)
+#define MAGI_DWC3_GUSB3PIPECTL_PHYSOFTRST     (1u << 31)
+#define MAGI_DWC3_GFLADJ_30MHZ_MASK           0x3Fu
+#define MAGI_DWC3_GFLADJ_30MHZ_SDBND_SEL      (1u << 7)
+#define MAGI_DWC3_GFLADJ_30MHZ_DEFAULT        0x20u
 
 /* RK3562 USB2PHY GRF (0xFF090000, 4 KB, HIWORD_UPDATE upper-16-bit write-mask). */
 #define MAGI_USBPHY_GRF_PHYS             0xFF090000ULL
@@ -53,6 +71,7 @@
 #define MAGI_DWC3_DCFG_DEVSPD_MASK   0x7u
 #define MAGI_DWC3_DCFG_DEVSPD_HS     0u
 #define MAGI_DWC3_DCTL_RUN_STOP      (1u << 31)
+#define MAGI_DWC3_DCTL_CSFTRST       (1u << 30)
 #define MAGI_DWC3_DCTL_KEEP_CONNECT  (1u << 19)
 #define MAGI_DWC3_DCTL_ULSTCHNG_MASK (0xFu << 5)
 #define MAGI_DWC3_DSTS_DEVCTRLHLT    (1u << 22)
@@ -87,7 +106,6 @@
 /* HUSB320 Type-C CC controller on I2C0 (7-bit address 0x21). */
 #define MAGI_HUSB320_I2C_ADDR            0x21u
 #define MAGI_HUSB320_REG_PORTROLE        0x03u
-#define MAGI_HUSB320_PORTROLE_PRESERVE   0xC8u /* Preserve [7] rsvd, [6] ORIENTDEB, [3] AUDIOACC */
 #define MAGI_HUSB320_PORTROLE_MASK       0x37u /* Mutable role bits: [5:4] TRY + [2:0] DRP/SNK/SRC */
 #define MAGI_HUSB320_PORTROLE_SRC        0x01u /* Host / Source / DFP (Rp pull-up) */
 #define MAGI_HUSB320_PORTROLE_SNK        0x02u /* Device / Sink / UFP (Rd pull-down) */

@@ -92,6 +92,7 @@
 #define SKW_FN0_CP_NOSLEEP_REG      0x0167u
 #define SKW_FN0_CP_MEM_PWR_ACK_REG  0x0180u
 #define SKW_FN0_CP_IRQ_SEQ_REG      0x0181u
+#define SKW_FN0_CP_GPIO_STS_REG     0x0182u
 #define SKW_FN0_CP_SVC_CMD_REG      0x01B0u
 
 /* Function 1 CMD53 transfer addresses. */
@@ -207,3 +208,11 @@ uint8_t magisdio_svc_mem_sel(MAGI_SDIO_SERVICE service);
 
 /* Compute the active-service summary mask (BIT0=Wi-Fi, BIT1=BT) from current refcounts. */
 uint8_t magisdio_svc_mask(const magisdio_svc_state_t * state);
+
+/* Patch SeekWave SWT6621S NV calibration header into IRAM between the little-endian 32-bit
+ * sentinels 0x4E565354 ("TSVN" on disk) and 0x4E564544 ("DEVN" on disk). */
+bool magisdio_patch_iram_nv(
+    uint8_t * iram_buf,
+    uint32_t iram_len,
+    const uint8_t * nv_buf,
+    uint32_t nv_len);

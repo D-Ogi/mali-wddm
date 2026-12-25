@@ -273,6 +273,134 @@ int main(void)
     }
     CHECK(do_click(&det, t + 800u, 80u, 1u, 1023u) == 1);
 
+    /* Boundary 1: Exact inclusive 3500 ms window on 5th click release succeeds; 3501 ms rejects. */
+    magi_volup_detector_init(&det);
+    t = 400000u;
+    for (k = 0u; k < 4u; k++) {
+        CHECK(do_click(&det, t + (uint64_t)k * 200u, 80u, 1u, 1023u) == 0);
+    }
+    CHECK(!magi_volup_detector_update(&det, 1u, t + 3400u));
+    CHECK(magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_WINDOW_MS)); /* == 3500 ms triggers */
+    magi_volup_detector_init(&det);
+    for (k = 0u; k < 4u; k++) {
+        CHECK(do_click(&det, t + (uint64_t)k * 200u, 80u, 1u, 1023u) == 0);
+    }
+    CHECK(!magi_volup_detector_update(&det, 1u, t + 3400u));
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_WINDOW_MS + 1u)); /* == 3501 ms rejects */
+    CHECK(det.click_count == 0u);
+
+    /* Boundary 2: Window timeout (> 3500 ms) while Vol-Up is STILL held latches wait_release_after_reject. */
+    magi_volup_detector_init(&det);
+    t = 500000u;
+    CHECK(do_click(&det, t, 80u, 1u, 1023u) == 0);
+    CHECK(!magi_volup_detector_update(&det, 1u, t + 3400u));
+    CHECK(det.pressed);
+    CHECK(!magi_volup_detector_update(&det, 1u, t + MAGI_VOLUP_WINDOW_MS + 10u));
+    CHECK(det.wait_release_after_reject);
+    CHECK(!det.pressed);
+    CHECK(det.click_count == 0u);
+    CHECK(!magi_volup_detector_update(&det, 1u, t + MAGI_VOLUP_WINDOW_MS + 20u)); /* Still held -> ignored */
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_WINDOW_MS + 30u)); /* Released -> clears latch */
+    CHECK(!det.wait_release_after_reject);
+
+    /* Boundary 3: Deadband ADC samples (251..549, 851..899) while pressed neither release nor count. */
+    magi_volup_detector_init(&det);
+    t = 600000u;
+    CHECK(!magi_volup_detector_update(&det, 10u, t));
+    CHECK(det.pressed);
+    CHECK(!magi_volup_detector_update(&det, 300u, t + 20u));
+    CHECK(det.pressed && det.click_count == 0u);
+    CHECK(!magi_volup_detector_update(&det, 549u, t + 40u));
+    CHECK(det.pressed && det.click_count == 0u);
+    CHECK(!magi_volup_detector_update(&det, 860u, t + 60u));
+    CHECK(det.pressed && det.click_count == 0u);
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + 80u));
+    CHECK(!det.pressed && det.click_count == 1u);
+
+    /* Boundary 4: Cooldown timestamp saturation near UINT64_MAX (no unsigned wraparound). */
+    magi_volup_detector_init(&det);
+    t = UINT64_MAX - 1000u;
+    for (k = 0u; k < 4u; k++) {
+        CHECK(do_click(&det, t + (uint64_t)k * 100u, 40u, 1u, 1023u) == 0);
+    }
+    CHECK(do_click(&det, t + 400u, 40u, 1u, 1023u) == 1);
+    CHECK(det.in_cooldown);
+    CHECK(det.cooldown_until_ms == UINT64_MAX);
+    CHECK(!magi_volup_detector_update(&det, 1u, UINT64_MAX - 1u));
+    CHECK(det.in_cooldown);
+
+    /* Boundary 5: ADC lower bound 0 accepted; off-by-one 1024 (MAX_VALID + 1) ignored. */
+    magi_volup_detector_init(&det);
+    t = 700000u;
+    CHECK(!magi_volup_detector_update(&det, 0u, t));
+    CHECK(det.pressed);
+    CHECK(!magi_volup_detector_update(&det, MAGI_ADC_MAX_VALID + 1u, t + 40u));
+    CHECK(det.pressed && det.click_count == 0u);
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + 80u));
+    CHECK(!det.pressed && det.click_count == 1u);
+
+    /* Boundary 6: Long-press (> 1500 ms) and window-timeout (> 3500 ms) where the rejecting
+     * sample is a clean keyup (adc >= 900) must reset WITHOUT latching wait_release_after_reject. */
+    magi_volup_detector_init(&det);
+    t = 800000u;
+    CHECK(!magi_volup_detector_update(&det, 1u, t));
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_MAX_HOLD_MS + 1u));
+    CHECK(!det.pressed && det.click_count == 0u && !det.wait_release_after_reject);
+    CHECK(do_click(&det, t + 2000u, 80u, 1u, 1023u) == 0);
+    CHECK(det.click_count == 1u); /* Immediate next press works cleanly */
+
+    magi_volup_detector_init(&det);
+    t = 900000u;
+    CHECK(do_click(&det, t, 80u, 1u, 1023u) == 0);
+    CHECK(!magi_volup_detector_update(&det, 1u, t + 3400u));
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_WINDOW_MS + 10u));
+    CHECK(!det.pressed && det.click_count == 0u && !det.wait_release_after_reject);
+
+    /* Boundary 7: Vol-Down (550..850) while Vol-Up is pressed resets without latching wait_release_after_reject. */
+    magi_volup_detector_init(&det);
+    t = 1000000u;
+    CHECK(do_click(&det, t, 80u, 1u, 1023u) == 0);
+    CHECK(!magi_volup_detector_update(&det, 1u, t + 200u));
+    CHECK(det.pressed);
+    CHECK(!magi_volup_detector_update(&det, 700u, t + 240u));
+    CHECK(!det.pressed && det.click_count == 0u && !det.wait_release_after_reject);
+
+    /* Boundary 8: Deadband samples (251, 549, 851, 899) while NOT pressed neither press nor reset sequence. */
+    magi_volup_detector_init(&det);
+    t = 1100000u;
+    CHECK(do_click(&det, t, 80u, 1u, 1023u) == 0);
+    CHECK(det.click_count == 1u);
+    CHECK(!magi_volup_detector_update(&det, 251u, t + 120u));
+    CHECK(!magi_volup_detector_update(&det, 549u, t + 160u));
+    CHECK(!magi_volup_detector_update(&det, 851u, t + 200u));
+    CHECK(!magi_volup_detector_update(&det, 899u, t + 240u));
+    CHECK(!det.pressed && det.click_count == 1u);
+
+    /* Boundary 9: Window expiry between clicks directly on a new Vol-Up press resets
+     * the expired sequence and immediately starts click #1 of a fresh 5-click sequence. */
+    magi_volup_detector_init(&det);
+    t = 1200000u;
+    CHECK(do_click(&det, t, 80u, 1u, 1023u) == 0);
+    CHECK(do_click(&det, t + 200u, 80u, 1u, 1023u) == 0);
+    CHECK(det.click_count == 2u && !det.pressed);
+    t += MAGI_VOLUP_WINDOW_MS + 1u;
+    CHECK(!magi_volup_detector_update(&det, 1u, t));
+    CHECK(det.pressed && det.click_count == 0u && !det.wait_release_after_reject);
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + 80u));
+    CHECK(!det.pressed && det.click_count == 1u);
+    for (k = 1u; k < 4u; k++) {
+        CHECK(do_click(&det, t + (uint64_t)k * 200u, 80u, 1u, 1023u) == 0);
+    }
+    CHECK(do_click(&det, t + 800u, 80u, 1u, 1023u) == 1);
+
+    /* Boundary 10: Exact inclusive MAGI_VOLUP_MAX_HOLD_MS (1500 ms) release succeeds and counts click. */
+    magi_volup_detector_init(&det);
+    t = 1300000u;
+    CHECK(!magi_volup_detector_update(&det, 1u, t));
+    CHECK(det.pressed);
+    CHECK(!magi_volup_detector_update(&det, 1023u, t + MAGI_VOLUP_MAX_HOLD_MS));
+    CHECK(!det.pressed && det.click_count == 1u && !det.wait_release_after_reject);
+
     printf("magiusbrole_test: PASS\n");
     return 0;
 }

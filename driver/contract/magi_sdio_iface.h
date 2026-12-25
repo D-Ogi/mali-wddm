@@ -7,8 +7,6 @@
  */
 #pragma once
 
-#include <stdint.h>
-
 #define MAGI_SDIO_IFACE_VERSION_1    1u
 #define MAGI_SDIO_MAX_PORTS          12u
 /* SeekWave SV6160LITE SDIO2 slot is 1536 bytes: 4B header + 1528B max payload + 4B EOF. */
@@ -72,12 +70,15 @@ typedef struct _MAGI_SDIO_BUS_INFO {
  * EX_RUNDOWN_REF. Callbacks MUST NOT invoke RegisterPort or UnregisterPort (re-entering
  * PortRegLock / waiting on the same EX_RUNDOWN_REF will deadlock).
  */
+_IRQL_requires_(PASSIVE_LEVEL)
 typedef VOID (*PFN_MAGI_SDIO_RX_CALLBACK)(
     _In_opt_ PVOID ClientContext,
     _In_ UCHAR Port,
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length);
 
+/* Register an RX callback for an allowed SDIO2 port (PASSIVE/APC_LEVEL). */
+_IRQL_requires_max_(APC_LEVEL)
 typedef NTSTATUS (*PFN_MAGI_SDIO_REGISTER_PORT)(
     _In_ PVOID Context,
     _In_ UCHAR Port,
@@ -85,24 +86,29 @@ typedef NTSTATUS (*PFN_MAGI_SDIO_REGISTER_PORT)(
     _In_opt_ PVOID ClientContext);
 
 /* Synchronously drains in-flight RX callbacks via EX_RUNDOWN_REF (PASSIVE/APC_LEVEL). */
+_IRQL_requires_max_(APC_LEVEL)
 typedef VOID (*PFN_MAGI_SDIO_UNREGISTER_PORT)(
     _In_ PVOID Context,
     _In_ UCHAR Port);
 
 /* Ref-counted per-service enable/disable (PASSIVE_LEVEL). */
+_IRQL_requires_(PASSIVE_LEVEL)
 typedef NTSTATUS (*PFN_MAGI_SDIO_SET_SERVICE_STATE)(
     _In_ PVOID Context,
     _In_ MAGI_SDIO_SERVICE Service,
     _In_ BOOLEAN Enable);
 
 /* Synchronous TX over DW-MSHC SDIO (PASSIVE_LEVEL only). */
+_IRQL_requires_(PASSIVE_LEVEL)
 typedef NTSTATUS (*PFN_MAGI_SDIO_SEND_PORT_PACKET)(
     _In_ PVOID Context,
     _In_ UCHAR Port,
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length);
 
-/* Non-blocking TX enqueue safe at <= DISPATCH_LEVEL (drained by PASSIVE_LEVEL work item). */
+/* Non-blocking TX enqueue safe at <= DISPATCH_LEVEL (drained by PASSIVE_LEVEL work item).
+ * Data MUST reside in nonpaged memory (copied under spinlock even when called at PASSIVE_LEVEL). */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 typedef NTSTATUS (*PFN_MAGI_SDIO_QUEUE_PORT_PACKET)(
     _In_ PVOID Context,
     _In_ UCHAR Port,
@@ -111,6 +117,7 @@ typedef NTSTATUS (*PFN_MAGI_SDIO_QUEUE_PORT_PACKET)(
 
 /* Snapshot current SDIO bus identity and link/firmware readiness (safe at <= DISPATCH_LEVEL).
  * Callers must initialize OutInfo->Size = sizeof(MAGI_SDIO_BUS_INFO) before calling. */
+_IRQL_requires_max_(DISPATCH_LEVEL)
 typedef NTSTATUS (*PFN_MAGI_SDIO_QUERY_BUS_INFO)(
     _In_ PVOID Context,
     _Inout_ PMAGI_SDIO_BUS_INFO OutInfo);
