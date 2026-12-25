@@ -91,6 +91,31 @@ class TestLintCmd(unittest.TestCase):
         self.assertIn("CMD008", codes)
         self.assertIn("CMD008", self._codes("@echo off\necho zazolc \xc3\xb3\n"))
 
+    def test_catches_winpe_missing_commands(self) -> None:
+        bad_winpe = (
+            "@echo off\n"
+            "wpeinit >nul\n"
+            "reg query HKLM\\O /s > X:\\q.txt\n"
+            'findstr /I /C:"Service" X:\\q.txt >> X:\\out.txt\n'
+            "timeout /t 2 >nul\n"
+            "wpeutil reboot\n"
+        )
+        codes = self._codes(bad_winpe)
+        self.assertEqual(codes.count("CMD009"), 2)
+
+        ok_winpe = (
+            "@echo off\n"
+            "wpeinit >nul\n"
+            'C:\\Windows\\System32\\findstr.exe /I /C:"Service" X:\\q.txt >> X:\\out.txt\n'
+            'find /I "Service" X:\\q.txt >> X:\\out.txt\n'
+            "ping -n 3 127.0.0.1 >nul\n"
+            "wpeutil reboot\n"
+        )
+        self.assertEqual(self._codes(ok_winpe), [])
+
+        ok_desktop = "@echo off\nfindstr /I Service foo.txt\n"
+        self.assertEqual(self._codes(ok_desktop), [])
+
     def test_repo_cmd_files_pass(self) -> None:
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         files = lint_cmd.discover_cmd_files(repo_root)

@@ -12,6 +12,8 @@ Catches real WinPE / Windows batch failures before packing or flashing:
   CMD006  goto / call targeting an undefined :label
   CMD007  Unescaped redirection (>, <, |) inside for /f ('...') command string
   CMD008  UTF-8 BOM or non-ASCII bytes in a .cmd/.bat script
+  CMD009  External command unavailable in WinPE ARM64 (e.g. findstr, timeout,
+          powershell, wmic, certutil, sc, where, sort, curl, tar, tasklist)
 """
 
 from __future__ import annotations
@@ -53,6 +55,17 @@ _RE_FOR_START = re.compile(
 _RE_DELAYED_VAR = re.compile(r"![A-Za-z_][A-Za-z0-9_]*(?::[^!]+)?!")
 _RE_PERCENT_ERR = re.compile(r"%ERRORLEVEL%", re.IGNORECASE)
 _RE_QUOTE_SUBST = re.compile(r'![A-Za-z_][A-Za-z0-9_]*:"=[^!]*!|%[A-Za-z_][A-Za-z0-9_]*:"=[^%]*%')
+_RE_WINPE_MARKER = re.compile(r"\b(?:wpeinit|wpeutil|drvload)\b", re.IGNORECASE)
+_WINPE_MISSING_CMDS = (
+    "findstr", "powershell", "pwsh", "wmic", "certutil", "sc",
+    "timeout", "choice", "more", "sort", "curl", "tar", "where",
+    "tasklist", "taskkill",
+)
+_RE_WINPE_MISSING_CMD = re.compile(
+    r"(?:^|[&|(']|\b(?:do|else)\s+)\s*@?(" + "|".join(_WINPE_MISSING_CMDS) + r")(?:\.exe)?(?=$|[\s/&|>)'])",
+    re.IGNORECASE,
+)
+
 
 
 def _strip_comment_prefix(line: str) -> bool:
@@ -159,6 +172,8 @@ def lint_cmd_bytes(raw: bytes, path_label: str = "<input>") -> List[Finding]:
         if m:
             labels.add(m.group(1).lower())
 
+    is_winpe = any(_RE_WINPE_MARKER.search(l) for l in lines if not _strip_comment_prefix(l))
+
     depth = 0
     delayed_enabled = False
     # Track active loops whose variable values may contain '&':
@@ -195,6 +210,23 @@ def lint_cmd_bytes(raw: bytes, path_label: str = "<input>") -> List[Finding]:
                     "Immediate %ERRORLEVEL% inside parenthesized block freezes value; use !ERRORLEVEL!",
                 )
             )
+
+        # Check commands unavailable in WinPE ARM64 (unless invoked by explicit full path)
+        if is_winpe and not re.match(r"^\s*@?echo\b", line, re.IGNORECASE):
+            unquoted = re.sub(r'"[^"]*"', '""', line)
+            for wm in _RE_WINPE_MISSING_CMD.finditer(unquoted):
+                start_idx = wm.start(1)
+                if start_idx > 0 and unquoted[start_idx - 1] in ('\\', '/', ':'):
+                    continue
+                cmd_name = wm.group(1).lower()
+                findings.append(
+                    Finding(
+                        path_label,
+                        lineno,
+                        "CMD009",
+                        f"Command '{cmd_name}' is not present in WinPE ARM64; use a WinPE-native tool (find.exe, reg.exe, ping) or explicit C:\\Windows\\System32\\{cmd_name}.exe",
+                    )
+                )
 
         # Check goto / call label targets
         for gm in _RE_GOTO_CALL.finditer(line):
