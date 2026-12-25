@@ -1854,14 +1854,14 @@ static NTSTATUS MagiUsbFilterResources(
 
     listCount = WdfIoResourceRequirementsListGetCount(IoResourceRequirementsList);
 
-    /* Pass 1: find the first complete logical config with primary (non-alternative)
-     * descriptors covering DWC3 global MMIO + GSIV 181. */
+    /* Pass 1: find the first logical config with a primary (non-alternative) memory
+     * descriptor covering DWC3 global MMIO. Controller interrupts live on ACPI _ADR 0/1
+     * child nodes (XHC0/UFN0) matching inbox urssynopsys.sys and Microsoft URS architecture. */
     for (listIdx = 0u; listIdx < listCount; listIdx++) {
         WDFIORESLIST resList = WdfIoResourceRequirementsListGetIoResList(IoResourceRequirementsList, listIdx);
         ULONG        resCount;
         ULONG        resIdx;
         BOOLEAN      hasMem = FALSE;
-        BOOLEAN      hasInt = FALSE;
 
         if (!resList) {
             continue;
@@ -1872,13 +1872,12 @@ static NTSTATUS MagiUsbFilterResources(
             if (!desc || (desc->Option & IO_RESOURCE_ALTERNATIVE) != 0u) {
                 continue;
             }
-            if (desc->Type == CmResourceTypeInterrupt) {
-                hasInt = TRUE;
-            } else if (MagiUsbDescCoversDwc3Global(desc)) {
+            if (MagiUsbDescCoversDwc3Global(desc)) {
                 hasMem = TRUE;
+                break;
             }
         }
-        if (hasMem && hasInt) {
+        if (hasMem) {
             chosenList = listIdx;
             break;
         }
@@ -1888,14 +1887,15 @@ static NTSTATUS MagiUsbFilterResources(
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     }
 
-    /* Pass 2 (fallible appends only): forward chosenList's matched primary descriptors and
-     * any attached IO_RESOURCE_ALTERNATIVE descriptors to Host/Function child lists before
-     * mutating IoResourceRequirementsList, so partial failure leaves parent requirements intact. */
+    /* Pass 2 (fallible appends only): forward chosenList's matched DWC3 memory primary and
+     * covering IO_RESOURCE_ALTERNATIVE descriptors as CmResourceShareShared to Host/Function
+     * child lists before mutating IoResourceRequirementsList, so partial failure leaves parent
+     * requirements intact. Interrupts are supplied directly to the active child PDO by acpi.sys. */
     {
         WDFIORESLIST chosenResList = WdfIoResourceRequirementsListGetIoResList(IoResourceRequirementsList, chosenList);
         ULONG        resCount;
         ULONG        resIdx;
-        ULONG        curPrimary = 0u; /* 0=other, 1=dwc3 mem, 2=interrupt */
+        BOOLEAN      inDwc3Mem = FALSE;
 
         if (!chosenResList) {
             return STATUS_DEVICE_CONFIGURATION_ERROR;
@@ -1908,37 +1908,18 @@ static NTSTATUS MagiUsbFilterResources(
                 continue;
             }
             if ((desc->Option & IO_RESOURCE_ALTERNATIVE) == 0u) {
-                if (MagiUsbDescCoversDwc3Global(desc)) {
-                    curPrimary = 1u;
-                } else if (desc->Type == CmResourceTypeInterrupt) {
-                    curPrimary = 2u;
-                } else {
-                    curPrimary = 0u;
-                }
+                inDwc3Mem = MagiUsbDescCoversDwc3Global(desc);
             }
-            if (curPrimary == 1u) {
-                if (MagiUsbDescCoversDwc3Global(desc)) {
-                    IO_RESOURCE_DESCRIPTOR sharedMem = *desc;
-                    sharedMem.ShareDisposition = CmResourceShareShared;
-                    status = UrsIoResourceListAppendDescriptor(HostRoleResources, &sharedMem);
-                    if (!NT_SUCCESS(status)) {
-                        return status;
-                    }
-                    status = UrsIoResourceListAppendDescriptor(FunctionRoleResources, &sharedMem);
-                    if (!NT_SUCCESS(status)) {
-                        return status;
-                    }
+            if (inDwc3Mem && MagiUsbDescCoversDwc3Global(desc)) {
+                IO_RESOURCE_DESCRIPTOR sharedMem = *desc;
+                sharedMem.ShareDisposition = CmResourceShareShared;
+                status = UrsIoResourceListAppendDescriptor(HostRoleResources, &sharedMem);
+                if (!NT_SUCCESS(status)) {
+                    return status;
                 }
-            } else if (curPrimary == 2u) {
-                if (desc->Type == CmResourceTypeInterrupt) {
-                    status = UrsIoResourceListAppendDescriptor(HostRoleResources, desc);
-                    if (!NT_SUCCESS(status)) {
-                        return status;
-                    }
-                    status = UrsIoResourceListAppendDescriptor(FunctionRoleResources, desc);
-                    if (!NT_SUCCESS(status)) {
-                        return status;
-                    }
+                status = UrsIoResourceListAppendDescriptor(FunctionRoleResources, &sharedMem);
+                if (!NT_SUCCESS(status)) {
+                    return status;
                 }
             }
         }
@@ -1946,7 +1927,7 @@ static NTSTATUS MagiUsbFilterResources(
         /* Pass 3 (infallible mutations): prune non-chosen logical configs so PnP cannot select
          * an unforwarded or empty alternative config, keep DWC3 MMIO on the parent FDO as
          * CmResourceShareShared (matching inbox urssynopsys.sys so PnP replaces exclusive ACPI
-         * BootConfig with shared AllocConfig), and strip Interrupt descriptors from the parent. */
+         * BootConfig with shared AllocConfig), and drop non-covering memory alternatives. */
         for (listIdx = listCount; listIdx > 0u; listIdx--) {
             ULONG idx = listIdx - 1u;
             if (idx != chosenList) {
@@ -1954,9 +1935,9 @@ static NTSTATUS MagiUsbFilterResources(
             }
         }
 
-        resCount   = WdfIoResourceListGetCount(chosenResList);
-        resIdx     = 0u;
-        curPrimary = 0u;
+        resCount  = WdfIoResourceListGetCount(chosenResList);
+        resIdx    = 0u;
+        inDwc3Mem = FALSE;
         while (resIdx < resCount) {
             PIO_RESOURCE_DESCRIPTOR desc = WdfIoResourceListGetDescriptor(chosenResList, resIdx);
             if (!desc) {
@@ -1964,15 +1945,9 @@ static NTSTATUS MagiUsbFilterResources(
                 continue;
             }
             if ((desc->Option & IO_RESOURCE_ALTERNATIVE) == 0u) {
-                if (MagiUsbDescCoversDwc3Global(desc)) {
-                    curPrimary = 1u;
-                } else if (desc->Type == CmResourceTypeInterrupt) {
-                    curPrimary = 2u;
-                } else {
-                    curPrimary = 0u;
-                }
+                inDwc3Mem = MagiUsbDescCoversDwc3Global(desc);
             }
-            if (curPrimary == 1u) {
+            if (inDwc3Mem) {
                 if (!MagiUsbDescCoversDwc3Global(desc)) {
                     /* Drop non-covering or non-memory IO_RESOURCE_ALTERNATIVE under a matched
                      * DWC3 memory primary so PnP cannot select an unvalidated/exclusive alternative. */
@@ -1986,9 +1961,6 @@ static NTSTATUS MagiUsbFilterResources(
                     }
                     resIdx++;
                 }
-            } else if (curPrimary == 2u) {
-                WdfIoResourceListRemove(chosenResList, resIdx);
-                resCount--;
             } else {
                 resIdx++;
             }

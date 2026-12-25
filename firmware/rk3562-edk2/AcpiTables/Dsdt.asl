@@ -69,8 +69,27 @@ DefinitionBlock ("DSDT.aml", "DSDT", 2, "MAGI  ", "RK3562U ", 0x00000001)
             Name (_CRS, ResourceTemplate ()
             {
                 Memory32Fixed (ReadWrite, 0xFE500000, 0x00400000)
-                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 181 }
             })
+
+            Device (XHC0)
+            {
+                Name (_ADR, 0)
+                Name (_CCA, 0)
+                Name (_CRS, ResourceTemplate ()
+                {
+                    Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 181 }
+                })
+            }
+
+            Device (UFN0)
+            {
+                Name (_ADR, 1)
+                Name (_CCA, 0)
+                Name (_CRS, ResourceTemplate ()
+                {
+                    Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive) { 181 }
+                })
+            }
         }
 
         /* Synopsys DWCMSHC SDHCI eMMC controller (0xff870000, 64 KB) + RK3562 PERI_CRU (0xff130000, 64 KB)
