@@ -12,7 +12,7 @@ $BuildDir = Join-Path $WorkspaceRoot "build\host-tests"
 New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 
 Write-Host "==> 1. Python unit tests (regcalc, facts, acpi, boot-kit, win11-deploy)"
-foreach ($dir in @("tools\regcalc", "tools\facts", "tools\acpi", "tools\boot-kit", "tools\win11-deploy")) {
+foreach ($dir in @("tools\regcalc", "tools\facts", "tools\acpi", "tools\boot-kit", "tools\win11-deploy", "tools\quality")) {
     & python -m unittest discover -s (Join-Path $RepoRoot $dir)
     if ($LASTEXITCODE -ne 0) { throw "Python unit tests failed in $dir" }
 }
@@ -214,6 +214,10 @@ if ($WithQemu) {
     & pwsh -NoProfile -File (Join-Path $RepoRoot "tools\efi\magi-stage\run_qemu.ps1")
     if ($LASTEXITCODE -ne 0) { throw "QEMU AArch64 EDK II verification failed" }
 }
+
+Write-Host "==> 8a. Batch (.cmd/.bat) syntax & quoting lint gate"
+& python (Join-Path $RepoRoot "tools\quality\lint_cmd.py")
+if ($LASTEXITCODE -ne 0) { throw "Batch (.cmd/.bat) syntax lint failed" }
 
 Write-Host "==> 8. Prose hygiene check (zero em dashes in tracked sources)"
 & python -c @"

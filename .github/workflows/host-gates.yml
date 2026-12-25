@@ -30,6 +30,8 @@ jobs:
           python3 -m unittest discover -s tools/acpi -v
           python3 -m unittest discover -s tools/boot-kit -v
           python3 -m unittest discover -s tools/win11-deploy -v
+          python3 -m unittest discover -s tools/quality -v
+          python3 tools/quality/lint_cmd.py
 
       - name: Verify generated register header and facts pages
         run: |
