@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 <#
 .SYNOPSIS
 Zero-photo automated RAM-boot + ramoops/pstore UEFI log reader for DOOGEE U10 (RK3562).

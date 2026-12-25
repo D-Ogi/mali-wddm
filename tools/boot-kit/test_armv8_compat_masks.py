@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Unit tests verifying MagiArmv8CompatDxe AArch64 instruction classification masks.
 
 Validates that every ARMv8.1 LSE atomic, ARMv8.3 RCPC LDAPR, and ARMv8.4 RCPC2

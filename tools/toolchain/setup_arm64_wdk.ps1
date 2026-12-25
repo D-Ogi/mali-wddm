@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 <#
 .SYNOPSIS
     Downloads and extracts the official Microsoft WDK ARM64 and Windows SDK CPP

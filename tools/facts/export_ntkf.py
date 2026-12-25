@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Compile Magi (mali-wddm) docs/facts/data/*.yaml into a verified NAGI-TKF v1-rc1 (.ntkf) container.
 
 Uses the local nagi-tkf Python package (located via NAGI_TKF_ROOT env var or the sister

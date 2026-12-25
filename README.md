@@ -69,4 +69,8 @@ pwsh -NoProfile -File tools/quality/quick.ps1 -WithQemu
 
 ## License
 
-Project code is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md). See [NOTICE](NOTICE) and [THIRD-PARTY.md](THIRD-PARTY.md) for required notices and third-party license terms.
+Project code is licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md) with D-Ogi as licensor. See [NOTICE](NOTICE), [THIRD-PARTY.md](THIRD-PARTY.md), and [CONTRIBUTING.md](CONTRIBUTING.md) for required notices, attribution rules, and third-party license terms.
+
+- **Permitted (including monetized):** personal use, research, videos, streams, reviews, and benchmarks.
+- **Commercial license required:** selling devices or system images that include Magi, paid support, and commercial/business use. Commercial licensing contact: [https://github.com/D-Ogi](https://github.com/D-Ogi) (no private address is published).
+- **Name and branding:** the name "Magi", logos, and mascot are not covered by the software license; modified distributions must state `changed by <name>` and preserve both `Required Notice` lines in [NOTICE](NOTICE).

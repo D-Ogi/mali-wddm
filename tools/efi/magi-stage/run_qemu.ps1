@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [CmdletBinding()]
 param(
     [string]$QemuExe = "C:\Users\desktop\scoop\apps\qemu\current\qemu-system-aarch64.exe",

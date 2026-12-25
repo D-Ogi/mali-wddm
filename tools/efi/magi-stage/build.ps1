@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [CmdletBinding()]
 param(
     [string]$LlvmBin = "P:\BC-250\toolchain\llvm-23.1.4-win64\bin",

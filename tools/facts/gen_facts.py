@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Machine-checked facts graph generator and validator for Magi (mali-wddm).
 
 Standard-library only. Parses the strict YAML subset under docs/facts/data/*.yaml,

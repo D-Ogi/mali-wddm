@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 [CmdletBinding()]
 param(
     [switch]$WithQemu,
@@ -217,6 +218,10 @@ if ($WithQemu) {
 
 Write-Host "==> 8a. Batch (.cmd/.bat) syntax & quoting lint gate"
 & python (Join-Path $RepoRoot "tools\quality\lint_cmd.py")
+
+Write-Host "==> Checking SPDX licence tags and NOTICE invariants"
+python "$RepoRoot\tools\quality\licence_tags.py"
+if ($LASTEXITCODE -ne 0) { throw "licence_tags.py failed" }
 if ($LASTEXITCODE -ne 0) { throw "Batch (.cmd/.bat) syntax lint failed" }
 
 Write-Host "==> 8. Prose hygiene check (zero em dashes in tracked sources)"

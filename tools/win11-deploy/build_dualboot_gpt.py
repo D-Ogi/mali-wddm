@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Safely split DOOGEE U10's 110 GiB Android userdata GPT entry into dual-boot (userdata + win11).
 
 Preserves partitions [0..23] (boot_a/b, uboot_a/b, trust_a/b, super, cache, misc, etc.)

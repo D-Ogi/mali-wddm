@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Pack and inspect Android boot_b chainload images for stock U-Boot booti -> EDK II.
 
 Stock DOOGEE U10 (RK3562) U-Boot supports `booti` and lacks `bootefi` (E00 fact M10), and the

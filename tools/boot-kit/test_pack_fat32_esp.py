@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Unit tests for tools/boot-kit/pack_fat32_esp.py."""
 
 from __future__ import annotations

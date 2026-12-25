@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Pack a raw filesystem image (such as a FAT32 ESP) into an Android sparse image (.simg).
 
 Android fastboot bootloaders with a 64 MiB max-download-size (including Rockchip U-Boot on

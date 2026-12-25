@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """ACPI 6.5 binary table generator and ACPICA iasl verifier for Magi (mali-wddm).
 
 Generates checksum-valid ARM64 ACPI tables (FADT, MADT, GTDT, SPCR, PPTT) from a board JSON

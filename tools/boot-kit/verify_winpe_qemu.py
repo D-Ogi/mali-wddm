@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Boot a GPT ARM64 WinPE/Windows disk image in QEMU Cortex-A53 UEFI and capture QMP screenshots."""
 
 from __future__ import annotations

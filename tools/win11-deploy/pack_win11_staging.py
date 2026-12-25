@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Streaming FAT32-to-Android-sparse (.simg) packer for large (> 4 GiB) Windows 11 staging partitions.
 
 Creates a standards-compliant FAT32 filesystem (32 KiB clusters, VFAT LFN + 8.3 entries,

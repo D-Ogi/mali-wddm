@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Pure-Python deterministic FAT32 EFI System Partition and GPT disk packer.
 
 Creates a valid FAT32 partition image (with proper 8.3 + VFAT LFN directory entries,

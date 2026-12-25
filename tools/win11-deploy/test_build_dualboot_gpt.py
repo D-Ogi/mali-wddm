@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Unit tests for safe dual-boot GPT splitting (preserving all Android partitions [0..23])."""
 
 import struct

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 """Static PE32+ / HVCI / flavour / import verifier for ARM64 magikmd.sys."""
 
 from __future__ import annotations
