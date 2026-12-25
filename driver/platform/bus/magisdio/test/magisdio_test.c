@@ -1,56 +1,64 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 #include "../magisdio.h"
 
-#include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#define CHECK(expr)                                                                         \
+    do {                                                                                    \
+        if (!(expr)) {                                                                      \
+            fprintf(stderr, "magisdio_test FAIL at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            exit(1);                                                                        \
+        }                                                                                   \
+    } while (0)
 
 static void test_cmd52_cmd53_and_cis(void)
 {
     uint32_t c52 = magisdio_cmd52_arg(true, 0u, false, SKW_FN0_CP_DL_DONE_REG, 0x01u);
-    assert((c52 & (1u << 31)) != 0u);
-    assert(((c52 >> 28) & 7u) == 0u);
-    assert((c52 & (1u << 27)) == 0u);
-    assert(((c52 >> 9) & 0x1FFFFu) == 0x0160u);
-    assert((c52 & 0xFFu) == 0x01u);
+    CHECK((c52 & (1u << 31)) != 0u);
+    CHECK(((c52 >> 28) & 7u) == 0u);
+    CHECK((c52 & (1u << 27)) == 0u);
+    CHECK(((c52 >> 9) & 0x1FFFFu) == 0x0160u);
+    CHECK((c52 & 0xFFu) == 0x01u);
 
     /* CMD52 read, RAW flag, fn > 7 masking, reg_addr > 0x1FFFF masking */
     uint32_t c52_rd = magisdio_cmd52_arg(false, 9u, true, 0x3FFFFu, 0x5Au);
-    assert((c52_rd & (1u << 31)) == 0u);
-    assert(((c52_rd >> 28) & 7u) == 1u);
-    assert((c52_rd & (1u << 27)) != 0u);
-    assert(((c52_rd >> 9) & 0x1FFFFu) == 0x1FFFFu);
-    assert((c52_rd & 0xFFu) == 0x5Au);
+    CHECK((c52_rd & (1u << 31)) == 0u);
+    CHECK(((c52_rd >> 28) & 7u) == 1u);
+    CHECK((c52_rd & (1u << 27)) != 0u);
+    CHECK(((c52_rd >> 9) & 0x1FFFFu) == 0x1FFFFu);
+    CHECK((c52_rd & 0xFFu) == 0x5Au);
 
     uint32_t c53_sram = magisdio_cmd53_arg(true, 1u, true, true, SKW_FN1_SRAM_FIFO_REG, 32u);
-    assert((c53_sram & (1u << 31)) != 0u);
-    assert(((c53_sram >> 28) & 7u) == 1u);
-    assert((c53_sram & (1u << 27)) != 0u);
-    assert((c53_sram & (1u << 26)) != 0u);
-    assert(((c53_sram >> 9) & 0x1FFFFu) == SKW_FN1_SRAM_FIFO_REG);
-    assert((c53_sram & 0x1FFu) == 32u);
+    CHECK((c53_sram & (1u << 31)) != 0u);
+    CHECK(((c53_sram >> 28) & 7u) == 1u);
+    CHECK((c53_sram & (1u << 27)) != 0u);
+    CHECK((c53_sram & (1u << 26)) != 0u);
+    CHECK(((c53_sram >> 9) & 0x1FFFFu) == SKW_FN1_SRAM_FIFO_REG);
+    CHECK((c53_sram & 0x1FFu) == 32u);
 
     /* CMD53 byte mode + 512-byte count encoding (0x200 -> 0 per SDIO 3.0 spec) */
     uint32_t c53_byte512 = magisdio_cmd53_arg(false, 1u, false, true, SKW_FN1_SRAM_FIFO_REG, 512u);
-    assert((c53_byte512 & (1u << 31)) == 0u);
-    assert((c53_byte512 & (1u << 27)) == 0u);
-    assert((c53_byte512 & (1u << 26)) != 0u);
-    assert((c53_byte512 & 0x1FFu) == 0u);
+    CHECK((c53_byte512 & (1u << 31)) == 0u);
+    CHECK((c53_byte512 & (1u << 27)) == 0u);
+    CHECK((c53_byte512 & (1u << 26)) != 0u);
+    CHECK((c53_byte512 & 0x1FFu) == 0u);
 
     uint32_t c53_sdma = magisdio_cmd53_arg(false, 1u, true, false, SKW_FN1_SDMA_FIFO_REG, 4u);
-    assert((c53_sdma & (1u << 31)) == 0u);
-    assert(((c53_sdma >> 28) & 7u) == 1u);
-    assert((c53_sdma & (1u << 27)) != 0u);
-    assert((c53_sdma & (1u << 26)) == 0u);
-    assert(((c53_sdma >> 9) & 0x1FFFFu) == SKW_FN1_SDMA_FIFO_REG);
-    assert((c53_sdma & 0x1FFu) == 4u);
+    CHECK((c53_sdma & (1u << 31)) == 0u);
+    CHECK(((c53_sdma >> 28) & 7u) == 1u);
+    CHECK((c53_sdma & (1u << 27)) != 0u);
+    CHECK((c53_sdma & (1u << 26)) == 0u);
+    CHECK(((c53_sdma >> 9) & 0x1FFFFu) == SKW_FN1_SDMA_FIFO_REG);
+    CHECK((c53_sdma & 0x1FFu) == 4u);
 
     /* CMD53 overflow-bit masking (fn > 7, reg_addr > 0x1FFFF, count > 511) */
     uint32_t c53_mask = magisdio_cmd53_arg(true, 9u, true, true, 0x3FFFFu, 0xFFFFu);
-    assert((c53_mask & (1u << 31)) != 0u);
-    assert(((c53_mask >> 28) & 7u) == 1u);
-    assert(((c53_mask >> 9) & 0x1FFFFu) == 0x1FFFFu);
-    assert((c53_mask & 0x1FFu) == 0x1FFu);
+    CHECK((c53_mask & (1u << 31)) != 0u);
+    CHECK(((c53_mask >> 28) & 7u) == 1u);
+    CHECK(((c53_mask >> 9) & 0x1FFFFu) == 0x1FFFFu);
+    CHECK((c53_mask & 0x1FFu) == 0x1FFu);
 
     /* Valid CIS with CISTPL_MANFID (0x20): SeekWave 1FFE:6621 */
     const uint8_t cis_ok[] = {
@@ -60,8 +68,8 @@ static void test_cmd52_cmd53_and_cis(void)
         0xFFu
     };
     uint16_t vid = 0u, pid = 0u;
-    assert(magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), &vid, &pid));
-    assert(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
+    CHECK(magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), &vid, &pid));
+    CHECK(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
 
     /* Exact end-of-buffer MANFID + zero-length tuple skip + link > 4 MANFID */
     const uint8_t cis_exact[] = {
@@ -69,15 +77,15 @@ static void test_cmd52_cmd53_and_cis(void)
         0x20u, 0x04u, 0xFEu, 0x1Fu, 0x21u, 0x66u
     };
     vid = 0u; pid = 0u;
-    assert(magisdio_parse_cis_manfid(cis_exact, sizeof(cis_exact), &vid, &pid));
-    assert(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
+    CHECK(magisdio_parse_cis_manfid(cis_exact, sizeof(cis_exact), &vid, &pid));
+    CHECK(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
 
     const uint8_t cis_manfid_extra[] = {
         0x20u, 0x06u, 0xFEu, 0x1Fu, 0x21u, 0x66u, 0xAAu, 0xBBu, 0xFFu
     };
     vid = 0u; pid = 0u;
-    assert(magisdio_parse_cis_manfid(cis_manfid_extra, sizeof(cis_manfid_extra), &vid, &pid));
-    assert(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
+    CHECK(magisdio_parse_cis_manfid(cis_manfid_extra, sizeof(cis_manfid_extra), &vid, &pid));
+    CHECK(vid == SKW6621S_SDIO_VENDOR_ID && pid == SKW6621S_SDIO_DEVICE_ID);
 
     /* Truncated / short link / link==0xFF chain end / after CISTPL_END / NULL out pointers must fail closed */
     const uint8_t cis_trunc[] = { 0x20u, 0x04u, 0xFEu, 0x1Fu };
@@ -97,58 +105,58 @@ static void test_cmd52_cmd53_and_cis(void)
     cis_link_ff[260] = 0x1Fu;
     cis_link_ff[261] = 0x21u;
     cis_link_ff[262] = 0x66u;
-    assert(!magisdio_parse_cis_manfid(cis_trunc, sizeof(cis_trunc), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_short_link, sizeof(cis_short_link), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_after_end, sizeof(cis_after_end), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_null_tail1, sizeof(cis_null_tail1), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_null_tail2, sizeof(cis_null_tail2), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_link_ff, sizeof(cis_link_ff), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_one, 0u, &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_one, sizeof(cis_one), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_two, sizeof(cis_two), &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(NULL, 0u, &vid, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), NULL, &pid));
-    assert(!magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), &vid, NULL));
+    CHECK(!magisdio_parse_cis_manfid(cis_trunc, sizeof(cis_trunc), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_short_link, sizeof(cis_short_link), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_after_end, sizeof(cis_after_end), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_null_tail1, sizeof(cis_null_tail1), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_null_tail2, sizeof(cis_null_tail2), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_link_ff, sizeof(cis_link_ff), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_one, 0u, &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_one, sizeof(cis_one), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_two, sizeof(cis_two), &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(NULL, 0u, &vid, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), NULL, &pid));
+    CHECK(!magisdio_parse_cis_manfid(cis_ok, sizeof(cis_ok), &vid, NULL));
 }
 
 static void test_port_isolation(void)
 {
     /* Wi-Fi PDO may only access SV6160LITE ports 6, 7, 8 */
-    assert(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_CMD));
-    assert(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA0));
-    assert(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA1));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_CMD));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_AUDIO));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_ISOC));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_DATA));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_LOOPCHECK));
-    assert(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_MAX_PORTS));
-    assert(!magisdio_port_allowed(0xFFFFFFFFu, MAGI_SDIO_MAX_PORTS));
-    assert(!magisdio_port_allowed(0xFFFFFFFFu, 255u));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_CMD));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA0));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA1));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_CMD));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_AUDIO));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_ISOC));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_BT_DATA));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_PORT_LOOPCHECK));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_WIFI_PORT_MASK, MAGI_SDIO_MAX_PORTS));
+    CHECK(!magisdio_port_allowed(0xFFFFFFFFu, MAGI_SDIO_MAX_PORTS));
+    CHECK(!magisdio_port_allowed(0xFFFFFFFFu, 255u));
 
     /* BT PDO may only access SV6160LITE ports 2, 3, 4, 5 */
-    assert(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_CMD));
-    assert(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_AUDIO));
-    assert(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_ISOC));
-    assert(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_DATA));
-    assert(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_CMD));
-    assert(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA0));
-    assert(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA1));
-    assert(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_CP_LOG));
-    assert((MAGI_SDIO_WIFI_PORT_MASK & MAGI_SDIO_BT_PORT_MASK) == 0u);
+    CHECK(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_CMD));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_AUDIO));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_ISOC));
+    CHECK(magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_BT_DATA));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_CMD));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA0));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_WIFI_DATA1));
+    CHECK(!magisdio_port_allowed(MAGI_SDIO_BT_PORT_MASK, MAGI_SDIO_PORT_CP_LOG));
+    CHECK((MAGI_SDIO_WIFI_PORT_MASK & MAGI_SDIO_BT_PORT_MASK) == 0u);
 
     /* UCOM ports (1..5) carry the 12-byte CP RX header; ports 0 and 6..12 do not */
-    assert(!magisdio_is_ucom_port(0u));
-    assert(magisdio_is_ucom_port(MAGI_SDIO_PORT_LOOPCHECK));
-    assert(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_CMD));
-    assert(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_AUDIO));
-    assert(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_ISOC));
-    assert(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_DATA));
-    assert(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_CMD));
-    assert(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_DATA0));
-    assert(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_DATA1));
-    assert(!magisdio_is_ucom_port(MAGI_SDIO_PORT_CP_LOG));
-    assert(!magisdio_is_ucom_port(MAGI_SDIO_MAX_PORTS));
+    CHECK(!magisdio_is_ucom_port(0u));
+    CHECK(magisdio_is_ucom_port(MAGI_SDIO_PORT_LOOPCHECK));
+    CHECK(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_CMD));
+    CHECK(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_AUDIO));
+    CHECK(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_ISOC));
+    CHECK(magisdio_is_ucom_port(MAGI_SDIO_PORT_BT_DATA));
+    CHECK(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_CMD));
+    CHECK(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_DATA0));
+    CHECK(!magisdio_is_ucom_port(MAGI_SDIO_PORT_WIFI_DATA1));
+    CHECK(!magisdio_is_ucom_port(MAGI_SDIO_PORT_CP_LOG));
+    CHECK(!magisdio_is_ucom_port(MAGI_SDIO_MAX_PORTS));
 }
 
 static void test_packet_framing_and_sdma_batch(void)
@@ -171,21 +179,21 @@ static void test_packet_framing_and_sdma_batch(void)
         frame,
         sizeof(frame),
         false);
-    assert(enc_len == 16u);
-    assert(frame[0] == 8u && frame[1] == 0u && frame[2] == 0u && frame[3] == MAGI_SDIO_PORT_WIFI_CMD);
-    assert(memcmp(frame + 4u, payload, sizeof(payload)) == 0);
-    assert(frame[9] == 0u && frame[10] == 0u && frame[11] == 0u);
-    assert(frame[12] == 0u && frame[13] == 0u && frame[14] == MAGI_SDIO_PKT_FLAG_EOF && frame[15] == 0u);
+    CHECK(enc_len == 16u);
+    CHECK(frame[0] == 8u && frame[1] == 0u && frame[2] == 0u && frame[3] == MAGI_SDIO_PORT_WIFI_CMD);
+    CHECK(memcmp(frame + 4u, payload, sizeof(payload)) == 0);
+    CHECK(frame[9] == 0u && frame[10] == 0u && frame[11] == 0u);
+    CHECK(frame[12] == 0u && frame[13] == 0u && frame[14] == MAGI_SDIO_PKT_FLAG_EOF && frame[15] == 0u);
 
     /* Wi-Fi RX decode (no 12-byte ucom header strip) */
-    assert(!magisdio_rx_slot_is_eof(frame, enc_len));
-    assert(magisdio_frame_decode(frame, enc_len, &port, &flags, &dec_payload, &dec_len));
-    assert(port == MAGI_SDIO_PORT_WIFI_CMD && flags == 0u && dec_len == 8u);
-    assert(memcmp(dec_payload, payload, sizeof(payload)) == 0);
+    CHECK(!magisdio_rx_slot_is_eof(frame, enc_len));
+    CHECK(magisdio_frame_decode(frame, enc_len, &port, &flags, &dec_payload, &dec_len));
+    CHECK(port == MAGI_SDIO_PORT_WIFI_CMD && flags == 0u && dec_len == 8u);
+    CHECK(memcmp(dec_payload, payload, sizeof(payload)) == 0);
 
     /* EOF sentinel slot detection & rejection */
-    assert(magisdio_rx_slot_is_eof(frame + 12u, 4u));
-    assert(!magisdio_frame_decode(frame + 12u, 4u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(magisdio_rx_slot_is_eof(frame + 12u, 4u));
+    CHECK(!magisdio_frame_decode(frame + 12u, 4u, &port, &flags, &dec_payload, &dec_len));
 
     /* Block-padded 512B TX encode */
     enc_len = magisdio_frame_encode(
@@ -196,9 +204,9 @@ static void test_packet_framing_and_sdma_batch(void)
         frame,
         sizeof(frame),
         true);
-    assert(enc_len == 512u);
-    assert(frame[3] == MAGI_SDIO_PORT_BT_CMD);
-    assert(frame[14] == MAGI_SDIO_PKT_FLAG_EOF && frame[511] == 0u);
+    CHECK(enc_len == 512u);
+    CHECK(frame[3] == MAGI_SDIO_PORT_BT_CMD);
+    CHECK(frame[14] == MAGI_SDIO_PKT_FLAG_EOF && frame[511] == 0u);
 
     /* UCOM / BT RX decode: strips 12-byte CP header on port 2 */
     memset(rx_slot, 0, sizeof(rx_slot));
@@ -207,29 +215,29 @@ static void test_packet_framing_and_sdma_batch(void)
     rx_slot[2] = 0u;
     rx_slot[3] = MAGI_SDIO_PORT_BT_CMD;
     memcpy(rx_slot + 16u, payload, sizeof(payload));
-    assert(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
-    assert(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 5u);
-    assert(memcmp(dec_payload, payload, sizeof(payload)) == 0);
+    CHECK(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
+    CHECK(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 5u);
+    CHECK(memcmp(dec_payload, payload, sizeof(payload)) == 0);
 
     /* UCOM 12-byte credit/ack frame decodes cleanly with 0 payload bytes */
     rx_slot[0] = 12u;
-    assert(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
-    assert(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 0u);
+    CHECK(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
+    CHECK(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 0u);
 
     /* UCOM truncated (< 12B) frame rejected */
     rx_slot[0] = 11u;
-    assert(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
 
     /* Exact 4B-aligned TX payload + non-zero flags preservation + out_cap < 512 when pad_block_512=true */
     {
         uint8_t aligned4[4] = { 0x11u, 0x22u, 0x33u, 0x44u };
         enc_len = magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0x05u, aligned4, 4u, frame, sizeof(frame), false);
-        assert(enc_len == 12u);
-        assert(frame[0] == 4u && frame[1] == 0u && frame[2] == 0x05u && frame[3] == MAGI_SDIO_PORT_WIFI_CMD);
-        assert(magisdio_frame_decode(frame, enc_len, &port, &flags, &dec_payload, &dec_len));
-        assert(port == MAGI_SDIO_PORT_WIFI_CMD && flags == 0x05u && dec_len == 4u);
-        assert(memcmp(dec_payload, aligned4, 4u) == 0);
-        assert(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0u, aligned4, 4u, frame, 64u, true) == 0u);
+        CHECK(enc_len == 12u);
+        CHECK(frame[0] == 4u && frame[1] == 0u && frame[2] == 0x05u && frame[3] == MAGI_SDIO_PORT_WIFI_CMD);
+        CHECK(magisdio_frame_decode(frame, enc_len, &port, &flags, &dec_payload, &dec_len));
+        CHECK(port == MAGI_SDIO_PORT_WIFI_CMD && flags == 0x05u && dec_len == 4u);
+        CHECK(memcmp(dec_payload, aligned4, 4u) == 0);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0u, aligned4, 4u, frame, 64u, true) == 0u);
     }
 
     /* UCOM / LOOPCHECK RX decode: strips 12-byte CP header on port 1 */
@@ -237,54 +245,54 @@ static void test_packet_framing_and_sdma_batch(void)
     rx_slot[0] = 20u; /* 12B ucom header + 8B "BSPREADY" */
     rx_slot[3] = MAGI_SDIO_PORT_LOOPCHECK;
     memcpy(rx_slot + 16u, "BSPREADY", 8u);
-    assert(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
-    assert(port == MAGI_SDIO_PORT_LOOPCHECK && dec_len == 8u);
-    assert(memcmp(dec_payload, "BSPREADY", 8u) == 0);
+    CHECK(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
+    CHECK(port == MAGI_SDIO_PORT_LOOPCHECK && dec_len == 8u);
+    CHECK(memcmp(dec_payload, "BSPREADY", 8u) == 0);
 
     /* SDMA RX batch sizing, trailer next-packet extraction (multi-byte LE32 & 0xFFFFFFFF), and validation */
-    assert(magisdio_rx_batch_bytes(0u) == 2048u);
-    assert(magisdio_rx_batch_bytes(1u) == 2048u);
-    assert(magisdio_rx_batch_bytes(2u) == 3584u);
-    assert(magisdio_rx_batch_bytes(MAGI_SDIO_MAX_RX_BATCH) == MAGI_SDIO_RX_BUF_BYTES);
-    assert(magisdio_rx_batch_bytes(99u) == MAGI_SDIO_RX_BUF_BYTES);
-    assert(magisdio_rx_batch_bytes(UINT32_MAX) == MAGI_SDIO_RX_BUF_BYTES);
+    CHECK(magisdio_rx_batch_bytes(0u) == 2048u);
+    CHECK(magisdio_rx_batch_bytes(1u) == 2048u);
+    CHECK(magisdio_rx_batch_bytes(2u) == 3584u);
+    CHECK(magisdio_rx_batch_bytes(MAGI_SDIO_MAX_RX_BATCH) == MAGI_SDIO_RX_BUF_BYTES);
+    CHECK(magisdio_rx_batch_bytes(99u) == MAGI_SDIO_RX_BUF_BYTES);
+    CHECK(magisdio_rx_batch_bytes(UINT32_MAX) == MAGI_SDIO_RX_BUF_BYTES);
 
     memset(rx_slot, 0, sizeof(rx_slot));
     rx_slot[60] = 0x78u;
     rx_slot[61] = 0x56u;
     rx_slot[62] = 0x34u;
     rx_slot[63] = 0x12u;
-    assert(magisdio_rx_batch_next_count(rx_slot, 64u) == 0x12345678u);
+    CHECK(magisdio_rx_batch_next_count(rx_slot, 64u) == 0x12345678u);
     memset(rx_slot + 60u, 0xFF, 4u);
-    assert(magisdio_rx_batch_next_count(rx_slot, 64u) == 0xFFFFFFFFu);
-    assert(magisdio_rx_batch_next_count(rx_slot, 3u) == 0u);
-    assert(magisdio_rx_batch_next_count(NULL, 64u) == 0u);
-    assert(magisdio_rx_next_count_valid(0u));
-    assert(magisdio_rx_next_count_valid(1u));
-    assert(magisdio_rx_next_count_valid(MAGI_SDIO_MAX_RX_BATCH));
-    assert(!magisdio_rx_next_count_valid(MAGI_SDIO_MAX_RX_BATCH + 1u));
-    assert(!magisdio_rx_next_count_valid(0xFFFFFFFFu));
+    CHECK(magisdio_rx_batch_next_count(rx_slot, 64u) == 0xFFFFFFFFu);
+    CHECK(magisdio_rx_batch_next_count(rx_slot, 3u) == 0u);
+    CHECK(magisdio_rx_batch_next_count(NULL, 64u) == 0u);
+    CHECK(magisdio_rx_next_count_valid(0u));
+    CHECK(magisdio_rx_next_count_valid(1u));
+    CHECK(magisdio_rx_next_count_valid(MAGI_SDIO_MAX_RX_BATCH));
+    CHECK(!magisdio_rx_next_count_valid(MAGI_SDIO_MAX_RX_BATCH + 1u));
+    CHECK(!magisdio_rx_next_count_valid(0xFFFFFFFFu));
 
     /* 512B block boundary (504B -> 512B exact vs 505B -> 1024B) and max 1528B encode/decode round-trip */
     {
         uint8_t big_payload[MAGI_SDIO_MAX_PACKET_BYTES];
         memset(big_payload, 0x5Au, sizeof(big_payload));
-        assert(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 504u, frame, sizeof(frame), true) == 512u);
-        assert(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 505u, frame, sizeof(frame), true) == 1024u);
-        assert(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), true) == MAGI_SDIO_SDIO2_SLOT_BYTES);
-        assert(frame[MAGI_SDIO_SDIO2_SLOT_BYTES - 2u] == MAGI_SDIO_PKT_FLAG_EOF);
-        assert(magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        assert(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == MAGI_SDIO_MAX_PACKET_BYTES);
-        assert(memcmp(dec_payload, big_payload, MAGI_SDIO_MAX_PACKET_BYTES) == 0);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 504u, frame, sizeof(frame), true) == 512u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 505u, frame, sizeof(frame), true) == 1024u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), true) == MAGI_SDIO_SDIO2_SLOT_BYTES);
+        CHECK(frame[MAGI_SDIO_SDIO2_SLOT_BYTES - 2u] == MAGI_SDIO_PKT_FLAG_EOF);
+        CHECK(magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == MAGI_SDIO_MAX_PACKET_BYTES);
+        CHECK(memcmp(dec_payload, big_payload, MAGI_SDIO_MAX_PACKET_BYTES) == 0);
         /* Truncated frame_len where raw_len <= MAX_PACKET_BYTES but raw_len > frame_len - 4 */
-        assert(!magisdio_frame_decode(frame, 100u, &port, &flags, &dec_payload, &dec_len));
+        CHECK(!magisdio_frame_decode(frame, 100u, &port, &flags, &dec_payload, &dec_len));
 
         /* Isolated raw_len == MAGI_SDIO_MAX_PACKET_BYTES + 1 inside a full 1536B slot (1529 <= 1532) */
         frame[0] = (uint8_t)((MAGI_SDIO_MAX_PACKET_BYTES + 1u) & 0xFFu);
         frame[1] = (uint8_t)(((MAGI_SDIO_MAX_PACKET_BYTES + 1u) >> 8) & 0xFFu);
         frame[2] = 0u;
         frame[3] = MAGI_SDIO_PORT_WIFI_DATA0;
-        assert(!magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(!magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
 
         /* Max-length UCOM RX decode (raw_len == 1528 -> 1516 payload after 12B strip) */
         memset(frame, 0x3Cu, sizeof(frame));
@@ -292,9 +300,9 @@ static void test_packet_framing_and_sdma_batch(void)
         frame[1] = (uint8_t)((MAGI_SDIO_MAX_PACKET_BYTES >> 8) & 0xFFu);
         frame[2] = 0u;
         frame[3] = MAGI_SDIO_PORT_BT_DATA;
-        assert(magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        assert(port == MAGI_SDIO_PORT_BT_DATA && dec_len == (MAGI_SDIO_MAX_PACKET_BYTES - MAGI_SDIO_UCOM_HDR_BYTES));
-        assert(dec_payload == (frame + MAGI_SDIO_PKT_HDR_BYTES + MAGI_SDIO_UCOM_HDR_BYTES));
+        CHECK(magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(port == MAGI_SDIO_PORT_BT_DATA && dec_len == (MAGI_SDIO_MAX_PACKET_BYTES - MAGI_SDIO_UCOM_HDR_BYTES));
+        CHECK(dec_payload == (frame + MAGI_SDIO_PKT_HDR_BYTES + MAGI_SDIO_UCOM_HDR_BYTES));
     }
 
     /* Integrated multi-slot SDMA RX batch test (2 valid slots + EOF slot + LE32 next_count trailer) */
@@ -305,7 +313,7 @@ static void test_packet_framing_and_sdma_batch(void)
         uint8_t * s1 = batch_buf + (1u * MAGI_SDIO_SDIO2_SLOT_BYTES);
         uint8_t * s2 = batch_buf + (2u * MAGI_SDIO_SDIO2_SLOT_BYTES);
 
-        assert(batch_bytes == sizeof(batch_buf));
+        CHECK(batch_bytes == sizeof(batch_buf));
         memset(batch_buf, 0, sizeof(batch_buf));
 
         /* Slot 0: UCOM BT_CMD 12B hdr + 5B HCI event */
@@ -319,18 +327,18 @@ static void test_packet_framing_and_sdma_batch(void)
         /* Trailer at batch_bytes - 4: next_count = 2 */
         batch_buf[batch_bytes - 4u] = 2u;
 
-        assert(!magisdio_rx_slot_is_eof(s0, MAGI_SDIO_SDIO2_SLOT_BYTES));
-        assert(magisdio_frame_decode(s0, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        assert(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 5u && memcmp(dec_payload, payload, 5u) == 0);
+        CHECK(!magisdio_rx_slot_is_eof(s0, MAGI_SDIO_SDIO2_SLOT_BYTES));
+        CHECK(magisdio_frame_decode(s0, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(port == MAGI_SDIO_PORT_BT_CMD && dec_len == 5u && memcmp(dec_payload, payload, 5u) == 0);
 
-        assert(!magisdio_rx_slot_is_eof(s1, MAGI_SDIO_SDIO2_SLOT_BYTES));
-        assert(magisdio_frame_decode(s1, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        assert(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == 5u && memcmp(dec_payload, payload, 5u) == 0);
+        CHECK(!magisdio_rx_slot_is_eof(s1, MAGI_SDIO_SDIO2_SLOT_BYTES));
+        CHECK(magisdio_frame_decode(s1, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == 5u && memcmp(dec_payload, payload, 5u) == 0);
 
-        assert(magisdio_rx_slot_is_eof(s2, MAGI_SDIO_SDIO2_SLOT_BYTES));
-        assert(!magisdio_frame_decode(s2, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        assert(magisdio_rx_batch_next_count(batch_buf, batch_bytes) == 2u);
-        assert(magisdio_rx_next_count_valid(2u));
+        CHECK(magisdio_rx_slot_is_eof(s2, MAGI_SDIO_SDIO2_SLOT_BYTES));
+        CHECK(!magisdio_frame_decode(s2, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
+        CHECK(magisdio_rx_batch_next_count(batch_buf, batch_bytes) == 2u);
+        CHECK(magisdio_rx_next_count_valid(2u));
     }
 
     /* Exact unaligned Wi-Fi RX length preservation in fixed 1536B SDMA RX slot */
@@ -340,38 +348,38 @@ static void test_packet_framing_and_sdma_batch(void)
     rx_slot[2] = 0u;
     rx_slot[3] = MAGI_SDIO_PORT_WIFI_DATA0;
     memcpy(rx_slot + 4u, payload, sizeof(payload));
-    assert(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
-    assert(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == 5u);
-    assert(memcmp(dec_payload, payload, sizeof(payload)) == 0);
+    CHECK(magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, &dec_len));
+    CHECK(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == 5u);
+    CHECK(memcmp(dec_payload, payload, sizeof(payload)) == 0);
 
     /* Reject invalid / NULL encode & decode cases */
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, NULL, 5u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 5u, NULL, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_MAX_PORTS, 0u, payload, 5u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, MAGI_SDIO_PKT_FLAG_EOF, payload, 5u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, (uint8_t)(MAGI_SDIO_PKT_FLAG_EOF | 0x01u), payload, 5u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 0u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, MAGI_SDIO_MAX_PACKET_BYTES + 1u, frame, sizeof(frame), false) == 0u);
-    assert(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 5u, frame, 12u, false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, NULL, 5u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 5u, NULL, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_MAX_PORTS, 0u, payload, 5u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, MAGI_SDIO_PKT_FLAG_EOF, payload, 5u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, (uint8_t)(MAGI_SDIO_PKT_FLAG_EOF | 0x01u), payload, 5u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 0u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, MAGI_SDIO_MAX_PACKET_BYTES + 1u, frame, sizeof(frame), false) == 0u);
+    CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_BT_CMD, 0u, payload, 5u, frame, 12u, false) == 0u);
 
-    assert(magisdio_rx_slot_is_eof(NULL, 4u));
-    assert(magisdio_rx_slot_is_eof(rx_slot, 3u));
-    assert(!magisdio_frame_decode(NULL, 16u, &port, &flags, &dec_payload, &dec_len));
-    assert(!magisdio_frame_decode(rx_slot, 3u, &port, &flags, &dec_payload, &dec_len));
-    assert(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), NULL, &flags, &dec_payload, &dec_len));
-    assert(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, NULL, &dec_payload, &dec_len));
-    assert(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, NULL, &dec_len));
-    assert(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, NULL));
+    CHECK(magisdio_rx_slot_is_eof(NULL, 4u));
+    CHECK(magisdio_rx_slot_is_eof(rx_slot, 3u));
+    CHECK(!magisdio_frame_decode(NULL, 16u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, 3u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), NULL, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, NULL, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, NULL, &dec_len));
+    CHECK(!magisdio_frame_decode(rx_slot, sizeof(rx_slot), &port, &flags, &dec_payload, NULL));
 
     frame[0] = 0x00u; frame[1] = 0x00u; frame[2] = 0u; frame[3] = MAGI_SDIO_PORT_WIFI_CMD;
-    assert(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
     frame[0] = 0xFFu; frame[1] = 0x0Fu; frame[2] = 0u; frame[3] = MAGI_SDIO_PORT_WIFI_CMD;
-    assert(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
     frame[0] = 0x04u; frame[1] = 0x00u; frame[2] = (uint8_t)(MAGI_SDIO_PKT_FLAG_EOF | 0x01u); frame[3] = MAGI_SDIO_PORT_WIFI_CMD;
-    assert(magisdio_rx_slot_is_eof(frame, 16u));
-    assert(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(magisdio_rx_slot_is_eof(frame, 16u));
+    CHECK(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
     frame[0] = 0x04u; frame[1] = 0x00u; frame[2] = 0u; frame[3] = MAGI_SDIO_MAX_PORTS;
-    assert(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
+    CHECK(!magisdio_frame_decode(frame, 16u, &port, &flags, &dec_payload, &dec_len));
 }
 
 static void test_service_refcounting(void)
@@ -380,56 +388,56 @@ static void test_service_refcounting(void)
     bool hw_toggle = false, hw_en = false;
 
     memset(&st, 0, sizeof(st));
-    assert(magisdio_svc_mask(&st) == 0u);
+    CHECK(magisdio_svc_mask(&st) == 0u);
 
     /* Silicon Fn0 0x01B0 command bytes & 0x0164 memory selectors */
-    assert(magisdio_svc_cmd_byte(MagiSdioServiceWifi, true)  == SKW_CP_SVC_CMD_WIFI_START);
-    assert(magisdio_svc_cmd_byte(MagiSdioServiceWifi, false) == SKW_CP_SVC_CMD_WIFI_STOP);
-    assert(magisdio_svc_cmd_byte(MagiSdioServiceBt, true)    == SKW_CP_SVC_CMD_BT_START);
-    assert(magisdio_svc_cmd_byte(MagiSdioServiceBt, false)   == SKW_CP_SVC_CMD_BT_STOP);
-    assert(magisdio_svc_cmd_byte(MagiSdioServiceCount, true) == 0u);
-    assert(magisdio_svc_mem_sel(MagiSdioServiceWifi)  == SKW_CP_MEM_SEL_WIFI);
-    assert(magisdio_svc_mem_sel(MagiSdioServiceBt)    == SKW_CP_MEM_SEL_BT);
-    assert(magisdio_svc_mem_sel(MagiSdioServiceCount) == 0u);
+    CHECK(magisdio_svc_cmd_byte(MagiSdioServiceWifi, true)  == SKW_CP_SVC_CMD_WIFI_START);
+    CHECK(magisdio_svc_cmd_byte(MagiSdioServiceWifi, false) == SKW_CP_SVC_CMD_WIFI_STOP);
+    CHECK(magisdio_svc_cmd_byte(MagiSdioServiceBt, true)    == SKW_CP_SVC_CMD_BT_START);
+    CHECK(magisdio_svc_cmd_byte(MagiSdioServiceBt, false)   == SKW_CP_SVC_CMD_BT_STOP);
+    CHECK(magisdio_svc_cmd_byte(MagiSdioServiceCount, true) == 0u);
+    CHECK(magisdio_svc_mem_sel(MagiSdioServiceWifi)  == SKW_CP_MEM_SEL_WIFI);
+    CHECK(magisdio_svc_mem_sel(MagiSdioServiceBt)    == SKW_CP_MEM_SEL_BT);
+    CHECK(magisdio_svc_mem_sel(MagiSdioServiceCount) == 0u);
 
     /* Underflow rejected */
-    assert(!magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
+    CHECK(!magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
 
     /* Wi-Fi 0 -> 1 toggles HW on */
-    assert(magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
-    assert(hw_toggle && hw_en);
-    assert(magisdio_svc_mask(&st) == SKW_CP_SVC_BIT_WIFI);
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
+    CHECK(hw_toggle && hw_en);
+    CHECK(magisdio_svc_mask(&st) == SKW_CP_SVC_BIT_WIFI);
 
     /* Wi-Fi 1 -> 2 does not re-toggle HW */
-    assert(magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
-    assert(!hw_toggle && hw_en);
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
+    CHECK(!hw_toggle && hw_en);
 
     /* BT 0 -> 1 toggles BT on independently */
-    assert(magisdio_svc_update(&st, MagiSdioServiceBt, true, &hw_toggle, &hw_en));
-    assert(hw_toggle && hw_en);
-    assert(magisdio_svc_mask(&st) == (SKW_CP_SVC_BIT_WIFI | SKW_CP_SVC_BIT_BT));
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceBt, true, &hw_toggle, &hw_en));
+    CHECK(hw_toggle && hw_en);
+    CHECK(magisdio_svc_mask(&st) == (SKW_CP_SVC_BIT_WIFI | SKW_CP_SVC_BIT_BT));
 
     /* BT 1 -> 0 turns BT off while Wi-Fi remains enabled */
-    assert(magisdio_svc_update(&st, MagiSdioServiceBt, false, &hw_toggle, &hw_en));
-    assert(hw_toggle && !hw_en);
-    assert(magisdio_svc_mask(&st) == SKW_CP_SVC_BIT_WIFI);
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceBt, false, &hw_toggle, &hw_en));
+    CHECK(hw_toggle && !hw_en);
+    CHECK(magisdio_svc_mask(&st) == SKW_CP_SVC_BIT_WIFI);
 
     /* Wi-Fi 2 -> 1 keeps Wi-Fi on; 1 -> 0 turns Wi-Fi off */
-    assert(magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
-    assert(!hw_toggle && hw_en);
-    assert(magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
-    assert(hw_toggle && !hw_en);
-    assert(magisdio_svc_mask(&st) == 0u);
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
+    CHECK(!hw_toggle && hw_en);
+    CHECK(magisdio_svc_update(&st, MagiSdioServiceWifi, false, &hw_toggle, &hw_en));
+    CHECK(hw_toggle && !hw_en);
+    CHECK(magisdio_svc_mask(&st) == 0u);
 
     /* Overflow, invalid service, and NULL argument rejection */
     st.refcount[MagiSdioServiceWifi] = UINT32_MAX;
-    assert(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
-    assert(st.refcount[MagiSdioServiceWifi] == UINT32_MAX);
-    assert(!magisdio_svc_update(&st, MagiSdioServiceCount, true, &hw_toggle, &hw_en));
-    assert(!magisdio_svc_update(NULL, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
-    assert(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, NULL, &hw_en));
-    assert(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, NULL));
-    assert(magisdio_svc_mask(NULL) == 0u);
+    CHECK(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
+    CHECK(st.refcount[MagiSdioServiceWifi] == UINT32_MAX);
+    CHECK(!magisdio_svc_update(&st, MagiSdioServiceCount, true, &hw_toggle, &hw_en));
+    CHECK(!magisdio_svc_update(NULL, MagiSdioServiceWifi, true, &hw_toggle, &hw_en));
+    CHECK(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, NULL, &hw_en));
+    CHECK(!magisdio_svc_update(&st, MagiSdioServiceWifi, true, &hw_toggle, NULL));
+    CHECK(magisdio_svc_mask(NULL) == 0u);
 }
 
 int main(void)

@@ -109,10 +109,11 @@ typedef NTSTATUS (*PFN_MAGI_SDIO_QUEUE_PORT_PACKET)(
     _In_reads_bytes_(Length) const UCHAR * Data,
     _In_ ULONG Length);
 
-/* Snapshot current SDIO bus identity and link/firmware readiness (safe at <= DISPATCH_LEVEL). */
+/* Snapshot current SDIO bus identity and link/firmware readiness (safe at <= DISPATCH_LEVEL).
+ * Callers must initialize OutInfo->Size = sizeof(MAGI_SDIO_BUS_INFO) before calling. */
 typedef NTSTATUS (*PFN_MAGI_SDIO_QUERY_BUS_INFO)(
     _In_ PVOID Context,
-    _Out_ PMAGI_SDIO_BUS_INFO OutInfo);
+    _Inout_ PMAGI_SDIO_BUS_INFO OutInfo);
 
 typedef struct _MAGI_SDIO_INTERFACE_V1 {
     INTERFACE                       Header;

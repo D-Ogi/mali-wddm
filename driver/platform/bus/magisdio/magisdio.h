@@ -64,13 +64,15 @@
 #define RK_GPIO_DR_H                0x0004u
 #define RK_GPIO_DDR_L               0x0008u
 #define RK_GPIO_DDR_H               0x000Cu
+#define RK_GPIO_EXT_PORT            0x0070u
 
 /* SeekWave SWT6621S (SV6160LITE) SDIO identity, pins, and Function 0 / Function 1 registers. */
 #define SKW6621S_SDIO_VENDOR_ID     0x1FFEu
 #define SKW6621S_SDIO_DEVICE_ID     0x6621u
 #define SKW_WIFI_VBAT_PIN           0u   /* GPIO0_A0 */
 #define SKW_WIFI_RST_PIN            11u  /* GPIO0_B3 */
-#define SKW_WIFI_HOST_WAKE_PIN      12u  /* GPIO0_B4 */
+#define SKW_WIFI_HOST_WAKE_PIN      12u  /* GPIO0_B4 (hst_wak_wf, AP->CP wake) */
+#define SKW_WIFI_CP_WAKE_PIN        21u  /* GPIO0_C5 (wf_wak_hst, CP->AP external RX IRQ) */
 #define SKW_BT_WAKE_PIN             23u  /* GPIO0_C7 */
 
 /* Function 0 (CCCR / FBR1 / vendor control registers, accessed via CMD52 Fn0). */
@@ -84,10 +86,12 @@
 #define SKW_FN0_SRAM_ADDR2_REG      0x015Eu
 #define SKW_FN0_SRAM_ADDR3_REG      0x015Fu
 #define SKW_FN0_CP_DL_DONE_REG      0x0160u
+#define SKW_FN0_CP_GPIO_CFG_REG     0x0161u
 #define SKW_FN0_CP_MEM_PWR_SEL_REG  0x0164u
 #define SKW_FN0_CP_DMA_TYPE_REG     0x0165u
 #define SKW_FN0_CP_NOSLEEP_REG      0x0167u
 #define SKW_FN0_CP_MEM_PWR_ACK_REG  0x0180u
+#define SKW_FN0_CP_IRQ_SEQ_REG      0x0181u
 #define SKW_FN0_CP_SVC_CMD_REG      0x01B0u
 
 /* Function 1 CMD53 transfer addresses. */

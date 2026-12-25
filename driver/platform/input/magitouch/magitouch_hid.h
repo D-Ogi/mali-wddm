@@ -12,6 +12,9 @@
 #define MAGI_TOUCH_MAX_CONTACT_ID 15u
 #define MAGI_TOUCH_MAX_X          799u
 #define MAGI_TOUCH_MAX_Y          1279u
+/* DOOGEE U10 GSL3673 raw sensor matrix: 14 drive ch * 64 = 896, 26 sense ch * 64 = 1664. */
+#define MAGI_TOUCH_RAW_MAX_X      896u
+#define MAGI_TOUCH_RAW_MAX_Y      1664u
 /* Max squared pixel travel per frame (~240 px in 10 ms) for GSL_NOID nearest-neighbor ID matching. */
 #define MAGI_TOUCH_NN_MAX_DIST_SQ (240u * 240u)
 #define MAGI_TOUCH_REPORT_ID      0x01u

@@ -210,13 +210,14 @@ int main(void)
     CHECK(!magi_touch_release_all(0u, NULL, &rep));
     CHECK(!magi_touch_release_all(0u, &tracker, NULL));
 
-    /* Coordinate boundary checks: raw (0, 0) -> (799, 0), raw (799, 1279) -> (0, 1279),
+    /* Coordinate boundary checks (14x26 matrix: 896x1664 -> 800x1280):
+     * raw (0, 0) -> (799, 0), raw (895, 1663) -> (0, 1279), midpoint (448, 832) -> (399, 640),
      * and non-zero upper nibble bits [15:12] in p[1] masked cleanly by & 0x0FFFu. */
     memset(raw, 0, sizeof(raw));
     raw[0] = 3u;
     set_finger(raw, 0u, 1u, 0u, 0u);
-    set_finger(raw, 1u, 2u, MAGI_TOUCH_MAX_X, MAGI_TOUCH_MAX_Y);
-    set_finger(raw, 2u, 3u, 100u, 250u);
+    set_finger(raw, 1u, 2u, MAGI_TOUCH_RAW_MAX_X - 1u, MAGI_TOUCH_RAW_MAX_Y - 1u);
+    set_finger(raw, 2u, 3u, 448u, 832u);
     raw[4u + 2u * 4u + 1u] |= 0xA0u; /* non-zero upper nibble in X high byte (p[1] bits [15:12]) */
     CHECK(magi_touch_parse_gsl_packet(raw, 1000u, &tracker, &rep));
     CHECK(rep.contact_count == 3u);
@@ -225,16 +226,31 @@ int main(void)
     CHECK(rep.contacts[1].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[1].contact_id == 1u);
     CHECK(rep.contacts[1].x == 0u && rep.contacts[1].y == MAGI_TOUCH_MAX_Y);
     CHECK(rep.contacts[2].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[2].contact_id == 2u);
-    CHECK(rep.contacts[2].x == (MAGI_TOUCH_MAX_X - 100u) && rep.contacts[2].y == 250u);
+    CHECK(rep.contacts[2].x == (MAGI_TOUCH_MAX_X - 400u) && rep.contacts[2].y == 640u);
     CHECK(magi_touch_release_all(1010u, &tracker, &rep));
     CHECK(rep.contact_count == 3u);
 
-    /* Frame 1: 2-finger touch on DOOGEE U10 800x1280 panel (X inverted, Y non-inverted) + duplicate finger ID ignored. */
+    /* Exact clamping threshold (896, 1664) and max 12-bit (4095, 4095) with valid fid=1..2:
+     * verifies no uint32_t overflow / uint16_t truncation before clamp to (799, 1279) -> (0, 1279). */
+    memset(raw, 0, sizeof(raw));
+    raw[0] = 2u;
+    set_finger(raw, 0u, 1u, MAGI_TOUCH_RAW_MAX_X, MAGI_TOUCH_RAW_MAX_Y);
+    set_finger(raw, 1u, 2u, 0x0FFFu, 0x0FFFu);
+    CHECK(magi_touch_parse_gsl_packet(raw, 1020u, &tracker, &rep));
+    CHECK(rep.contact_count == 2u);
+    CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[0].contact_id == 0u);
+    CHECK(rep.contacts[0].x == 0u && rep.contacts[0].y == MAGI_TOUCH_MAX_Y);
+    CHECK(rep.contacts[1].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[1].contact_id == 1u);
+    CHECK(rep.contacts[1].x == 0u && rep.contacts[1].y == MAGI_TOUCH_MAX_Y);
+    CHECK(magi_touch_release_all(1030u, &tracker, &rep));
+    CHECK(rep.contact_count == 2u);
+
+    /* Frame 1: 2-finger touch on DOOGEE U10 800x1280 panel (896x1664 -> 800x1280, X inverted) + duplicate ID ignored. */
     memset(raw, 0, sizeof(raw));
     raw[0] = 3u;
-    set_finger(raw, 0u, 1u, 400u, 640u);
-    set_finger(raw, 1u, 15u, 950u, 1500u); /* upper ID boundary fid=15 -> cid=14, clamped 799x1279 -> x=0, y=1279 */
-    set_finger(raw, 2u, 1u, 100u, 200u);   /* duplicate fid=1 -> skipped */
+    set_finger(raw, 0u, 1u, 448u, 832u);    /* scaled (400, 640) -> screen (399, 640) */
+    set_finger(raw, 1u, 15u, 950u, 1800u);  /* upper ID boundary fid=15 -> cid=14, clamped -> screen (0, 1279) */
+    set_finger(raw, 2u, 1u, 112u, 260u);    /* duplicate fid=1 -> skipped */
 
     CHECK(magi_touch_parse_gsl_packet(raw, 1234u, &tracker, &rep));
     CHECK(rep.report_id == MAGI_TOUCH_REPORT_ID);
@@ -255,7 +271,7 @@ int main(void)
     /* Frame 2 (2 -> 1): Finger 15 (cid=14) lifts while Finger 1 moves; release preserves last (x, y). */
     memset(raw, 0, sizeof(raw));
     raw[0] = 1u;
-    set_finger(raw, 0u, 1u, 410u, 650u);
+    set_finger(raw, 0u, 1u, 460u, 845u); /* scaled (410, 650) -> screen (389, 650) */
 
     CHECK(magi_touch_parse_gsl_packet(raw, 1334u, &tracker, &rep));
     CHECK(rep.contact_count == 2u);
@@ -281,8 +297,8 @@ int main(void)
         uint8_t cidA, cidB;
         memset(raw, 0, sizeof(raw));
         raw[0] = 2u;
-        set_finger(raw, 0u, 0u, 100u, 200u); /* screen (699, 200) */
-        set_finger(raw, 1u, 0u, 600u, 900u); /* screen (199, 900) */
+        set_finger(raw, 0u, 0u, 112u, 260u);  /* scaled (100, 200) -> screen (699, 200) */
+        set_finger(raw, 1u, 0u, 672u, 1170u); /* scaled (600, 900) -> screen (199, 900) */
         CHECK(magi_touch_parse_gsl_packet(raw, 1550u, &tracker, &rep));
         CHECK(rep.contact_count == 2u);
         cidA = rep.contacts[0].contact_id;
@@ -294,8 +310,8 @@ int main(void)
         /* Swap raw array order and move slightly: contact IDs MUST remain stable per physical finger. */
         memset(raw, 0, sizeof(raw));
         raw[0] = 2u;
-        set_finger(raw, 0u, 0u, 605u, 908u); /* finger B moved */
-        set_finger(raw, 1u, 0u, 108u, 195u); /* finger A moved */
+        set_finger(raw, 0u, 0u, 678u, 1180u); /* finger B moved */
+        set_finger(raw, 1u, 0u, 121u, 254u);  /* finger A moved */
         CHECK(magi_touch_parse_gsl_packet(raw, 1560u, &tracker, &rep));
         CHECK(rep.contact_count == 2u);
         CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[0].contact_id == cidB);
@@ -320,21 +336,21 @@ int main(void)
          * dx=240, dy=1 (dist_sq == 57601 > MAX) MUST release old ID and assign a DISTINCT new ID in the same report. */
         memset(raw, 0, sizeof(raw));
         raw[0] = 1u;
-        set_finger(raw, 0u, 0u, 100u, 200u);
+        set_finger(raw, 0u, 0u, 112u, 260u); /* scaled (100, 200) -> screen (699, 200) */
         CHECK(magi_touch_parse_gsl_packet(raw, 1585u, &tracker, &rep));
         CHECK(rep.contact_count == 1u && rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE);
         cidA = rep.contacts[0].contact_id;
 
         memset(raw, 0, sizeof(raw));
         raw[0] = 1u;
-        set_finger(raw, 0u, 0u, 340u, 200u); /* |dx| = 240, |dy| = 0 -> dist_sq = 57600 */
+        set_finger(raw, 0u, 0u, 381u, 260u); /* scaled (340, 200): |dx| = 240, |dy| = 0 -> dist_sq = 57600 */
         CHECK(magi_touch_parse_gsl_packet(raw, 1590u, &tracker, &rep));
         CHECK(rep.contact_count == 1u);
         CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[0].contact_id == cidA);
 
         memset(raw, 0, sizeof(raw));
         raw[0] = 1u;
-        set_finger(raw, 0u, 0u, 580u, 201u); /* |dx| = 240, |dy| = 1 -> dist_sq = 57601 > 57600 */
+        set_finger(raw, 0u, 0u, 650u, 262u); /* scaled (580, 201): |dx| = 240, |dy| = 1 -> dist_sq = 57601 > 57600 */
         CHECK(magi_touch_parse_gsl_packet(raw, 1591u, &tracker, &rep));
         CHECK(rep.contact_count == 2u);
         CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_RELEASE && rep.contacts[0].contact_id == cidA);
@@ -348,7 +364,8 @@ int main(void)
         CHECK(rep.contact_count == 1u && rep.contacts[0].flags == MAGI_TOUCH_FLAG_RELEASE && rep.contacts[0].contact_id == cidB);
 
         /* Global greedy nearest-neighbor pairing with genuine contention (naive per-index order mismatches):
-         * raw[0] at (155,100) is 45 px from B and 55 px from A; raw[1] at (195,100) is 5 px from B and 95 px from A.
+         * after 896x1664->800x1280 scaling, raw[0] at raw (155,100) is 40 px from B and 49 px from A;
+         * raw[1] at raw (195,100) is 4 px from B and 85 px from A.
          * Naive per-index steals B for raw[0]; global greedy pairs (raw[1], B) first, then (raw[0], A). */
         memset(raw, 0, sizeof(raw));
         raw[0] = 2u;
@@ -361,8 +378,8 @@ int main(void)
 
         memset(raw, 0, sizeof(raw));
         raw[0] = 2u;
-        set_finger(raw, 0u, 0u, 155u, 100u); /* closer to B (45) than A (55), but raw[1] wins B (5) */
-        set_finger(raw, 1u, 0u, 195u, 100u); /* 5 px from B -> global minimum */
+        set_finger(raw, 0u, 0u, 155u, 100u); /* closer to B (40 px) than A (49 px), but raw[1] wins B (4 px) */
+        set_finger(raw, 1u, 0u, 195u, 100u); /* 4 px from B -> global minimum */
         CHECK(magi_touch_parse_gsl_packet(raw, 1594u, &tracker, &rep));
         CHECK(rep.contact_count == 2u);
         CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[0].contact_id == cidA);
@@ -403,7 +420,7 @@ int main(void)
                 prevMask |= (1u << rep.contacts[k].contact_id);
             }
 
-            /* All 10 new points at y = 900 (dy = 800 > 240 -> 0 nearest-neighbor matches). */
+            /* All 10 new points at raw y = 900 (scaled dy = 616 px > 240 -> 0 nearest-neighbor matches). */
             memset(raw, 0, sizeof(raw));
             raw[0] = 10u;
             for (k = 0u; k < 10u; k++) {
@@ -535,8 +552,8 @@ int main(void)
         /* Stateless GSL_NOID decode (tracker == NULL with id == 0). */
         memset(raw, 0, sizeof(raw));
         raw[0] = 2u;
-        set_finger(raw, 0u, 0u, 120u, 340u);
-        set_finger(raw, 1u, 0u, 500u, 800u);
+        set_finger(raw, 0u, 0u, 135u, 442u);  /* scaled (120, 340) */
+        set_finger(raw, 1u, 0u, 560u, 1040u); /* scaled (500, 800) */
         CHECK(magi_touch_decode_gsl_packet(raw, 1599u, &rep));
         CHECK(rep.contact_count == 2u);
         CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[0].contact_id == 0u);
@@ -557,14 +574,15 @@ int main(void)
 
     memset(raw, 0, sizeof(raw));
     raw[0] = 10u;
-    set_finger(raw, 0u, 11u, 600u, 500u);
+    set_finger(raw, 0u, 11u, 672u, 650u); /* scaled (600, 500) */
     for (k = 0u; k < 9u; k++) {
         set_finger(raw, (uint8_t)(k + 1u), (uint8_t)(k + 1u), (uint16_t)(50u + k * 20u), (uint16_t)(100u + k * 30u));
     }
     CHECK(magi_touch_parse_gsl_packet(raw, 1700u, &tracker, &rep));
     CHECK(rep.contact_count == 10u);
     CHECK(rep.contacts[0].flags == MAGI_TOUCH_FLAG_RELEASE && rep.contacts[0].contact_id == 9u);
-    CHECK(rep.contacts[0].x == (MAGI_TOUCH_MAX_X - (50u + 9u * 20u)) && rep.contacts[0].y == (100u + 9u * 30u));
+    CHECK(rep.contacts[0].x == (MAGI_TOUCH_MAX_X - (((50u + 9u * 20u) * (MAGI_TOUCH_MAX_X + 1u)) / MAGI_TOUCH_RAW_MAX_X)) &&
+          rep.contacts[0].y == (((100u + 9u * 30u) * (MAGI_TOUCH_MAX_Y + 1u)) / MAGI_TOUCH_RAW_MAX_Y));
     for (k = 0u; k < 9u; k++) {
         CHECK(rep.contacts[1u + k].flags == MAGI_TOUCH_FLAG_ACTIVE && rep.contacts[1u + k].contact_id == k);
     }

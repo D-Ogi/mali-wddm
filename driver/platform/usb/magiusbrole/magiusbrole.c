@@ -65,6 +65,7 @@ typedef struct _MAGI_USBROLE_DEV_CTX {
     volatile UCHAR *      I2c0Base;
     volatile UCHAR *      SaradcBase;
     volatile UCHAR *      PeriCruBase;
+    volatile UCHAR *      UsbPhyGrfBase;
     ULONG                 I2c0ConTuning;
     BOOLEAN               I2c0Ready;
     BOOLEAN               SaradcReady;
@@ -664,6 +665,58 @@ static BOOLEAN Rk817ReadSysStsRetryLocked(
  * Caller MUST hold Ctx->HwLock at PASSIVE_LEVEL.
  * ------------------------------------------------------------------------- */
 
+/* Ensure RK3562 Innosilicon USB2PHY OTG port is awake (release U-Boot software suspend /
+ * device pull-up override in USB2PHY_CON0 and keep 480 MHz PHY clock enabled in CON2). */
+static BOOLEAN Rk3562EnsureUsb2PhyActiveLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
+{
+    ULONG con2;
+    ULONG con0;
+    BOOLEAN needPllLock;
+
+    if (!Ctx->UsbPhyGrfBase) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+
+    con2 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON2_CLKOUT));
+    if (con2 == 0xFFFFFFFFu) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+    con0 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON0_OTG_SUS));
+    if (con0 == 0xFFFFFFFFu) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+
+    needPllLock = ((con2 & RK3562_USB2PHY_CLKOUT_MASK) != 0u) ||
+                  ((con0 & RK3562_USB2PHY_OTG_SUS_MASK) != 0u);
+
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON2_CLKOUT),
+        RK3562_USB2PHY_CLKOUT_ENABLE_VAL);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON0_OTG_SUS),
+        RK3562_USB2PHY_OTG_RESUME_VAL);
+
+    /* Innosilicon USB2PHY 480 MHz PLL takes ~1.2-1.5 ms to lock when waking from suspend/clock-gate. */
+    if (needPllLock) {
+        MagiUsbSleepMs(2u);
+    } else {
+        MagiUsbWaitShortUsLocked(Ctx, 100u);
+    }
+
+    con2 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON2_CLKOUT));
+    con0 = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON0_OTG_SUS));
+    if (con2 == 0xFFFFFFFFu || con0 == 0xFFFFFFFFu ||
+        (con2 & RK3562_USB2PHY_CLKOUT_MASK) != 0u ||
+        (con0 & RK3562_USB2PHY_OTG_SUS_MASK) != 0u) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static BOOLEAN Dwc3HaltDeviceModeIfActiveLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
 {
     ULONG     gctl;
@@ -700,6 +753,11 @@ static BOOLEAN Dwc3HaltDeviceModeIfActiveLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ct
     if (prtCap != MAGI_DWC3_GCTL_PRTCAP_DEVICE &&
         !(prtCap == MAGI_DWC3_GCTL_PRTCAP_OTG && curMod == MAGI_DWC3_GSTS_CURMOD_DEVICE)) {
         return TRUE;
+    }
+
+    /* Wake RK3562 USB2PHY (480 MHz clock + UTMI un-suspend) before clearing DWC3 SUSPHY / halting. */
+    if (!Rk3562EnsureUsb2PhyActiveLocked(Ctx)) {
+        return FALSE;
     }
 
     /* Un-suspend UTMI PHY (snps,dis_u2_susphy_quirk) before halting device controller. */
@@ -792,10 +850,45 @@ static BOOLEAN Dwc3HaltDeviceModeIfActiveLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ct
     return halted;
 }
 
+static BOOLEAN Dwc3ResetAndUnsuspendUtmiPhyLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
+{
+    ULONG phyCfg = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0));
+    ULONG cleanCfg;
+
+    if (phyCfg == 0xFFFFFFFFu) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+    cleanCfg = phyCfg & ~(MAGI_DWC3_GUSB2PHYCFG_SUSPHY | MAGI_DWC3_GUSB2PHYCFG_PHYSOFTRST);
+    if ((phyCfg & MAGI_DWC3_GUSB2PHYCFG_SUSPHY) != 0u) {
+        WRITE_REGISTER_ULONG(
+            (volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0),
+            cleanCfg);
+        MagiUsbWaitShortUsLocked(Ctx, 100u);
+    }
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0),
+        cleanCfg | MAGI_DWC3_GUSB2PHYCFG_PHYSOFTRST);
+    MagiUsbWaitShortUsLocked(Ctx, 100u);
+    WRITE_REGISTER_ULONG(
+        (volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0),
+        cleanCfg);
+    MagiUsbSleepMs(2u);
+    return TRUE;
+}
+
 static BOOLEAN Dwc3ConfigureHostLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
 {
     ULONG gctl;
-    ULONG phyCfg;
+
+    if (!Ctx->Dwc3GlobalBase) {
+        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+
+    if (!Rk3562EnsureUsb2PhyActiveLocked(Ctx)) {
+        return FALSE;
+    }
 
     if (!Dwc3HaltDeviceModeIfActiveLocked(Ctx)) {
         return FALSE;
@@ -810,26 +903,20 @@ static BOOLEAN Dwc3ConfigureHostLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
            (MAGI_DWC3_GCTL_PRTCAP_HOST << MAGI_DWC3_GCTL_PRTCAP_SHIFT);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GCTL), gctl);
 
-    phyCfg = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0));
-    if (phyCfg == 0xFFFFFFFFu) {
-        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
-        return FALSE;
-    }
-    WRITE_REGISTER_ULONG(
-        (volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0),
-        phyCfg & ~MAGI_DWC3_GUSB2PHYCFG_SUSPHY);
-    MagiUsbWaitShortUsLocked(Ctx, 100u);
-    return TRUE;
+    return Dwc3ResetAndUnsuspendUtmiPhyLocked(Ctx);
 }
 
 static BOOLEAN Dwc3ConfigureDeviceLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
 {
     ULONG gctl;
-    ULONG phyCfg;
     ULONG dcfg;
 
     if (!Ctx->Dwc3GlobalBase) {
         Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+        return FALSE;
+    }
+
+    if (!Rk3562EnsureUsb2PhyActiveLocked(Ctx)) {
         return FALSE;
     }
 
@@ -846,15 +933,9 @@ static BOOLEAN Dwc3ConfigureDeviceLocked(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
            (MAGI_DWC3_GCTL_PRTCAP_DEVICE << MAGI_DWC3_GCTL_PRTCAP_SHIFT);
     WRITE_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GCTL), gctl);
 
-    phyCfg = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0));
-    if (phyCfg == 0xFFFFFFFFu) {
-        Ctx->LastHwError |= MAGI_HWERR_DWC3_FAULT;
+    if (!Dwc3ResetAndUnsuspendUtmiPhyLocked(Ctx)) {
         return FALSE;
     }
-    WRITE_REGISTER_ULONG(
-        (volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0),
-        phyCfg & ~MAGI_DWC3_GUSB2PHYCFG_SUSPHY);
-    MagiUsbWaitShortUsLocked(Ctx, 100u);
 
     /* Program High-Speed 2.0 (maximum-speed = "high-speed" on DOOGEE U10). */
     dcfg = READ_REGISTER_ULONG((volatile ULONG *)(Ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_DCFG));
@@ -1975,6 +2056,10 @@ static VOID MagiUsbCleanupMmio(_Inout_ PMAGI_USBROLE_DEV_CTX Ctx)
         MmUnmapIoSpace((PVOID)Ctx->PeriCruBase, MAGI_PERI_CRU_LEN);
         Ctx->PeriCruBase = NULL;
     }
+    if (Ctx->UsbPhyGrfBase) {
+        MmUnmapIoSpace((PVOID)Ctx->UsbPhyGrfBase, MAGI_USBPHY_GRF_LEN);
+        Ctx->UsbPhyGrfBase = NULL;
+    }
     Ctx->I2c0Ready   = FALSE;
     Ctx->SaradcReady = FALSE;
 }
@@ -2039,6 +2124,7 @@ static NTSTATUS MagiUsbPrepareHardware(
     volatile UCHAR *      i2c0Base = NULL;
     volatile UCHAR *      saradcBase = NULL;
     volatile UCHAR *      periCruBase = NULL;
+    volatile UCHAR *      usbPhyGrfBase = NULL;
     PCALLBACK_OBJECT      cbObj = NULL;
     PVOID                 cbReg = NULL;
     OBJECT_ATTRIBUTES     cbOa;
@@ -2083,12 +2169,21 @@ static NTSTATUS MagiUsbPrepareHardware(
         goto fail;
     }
 
+    phys.QuadPart = (LONGLONG)MAGI_USBPHY_GRF_PHYS;
+    usbPhyGrfBase = (volatile UCHAR *)MmMapIoSpaceEx(
+        phys, MAGI_USBPHY_GRF_LEN, PAGE_READWRITE | PAGE_NOCACHE);
+    if (!usbPhyGrfBase) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto fail;
+    }
+
     /* Publish MMIO bases under HwLock BEFORE registering \Callback\PowerState. */
     WdfWaitLockAcquire(ctx->HwLock, NULL);
     ctx->Dwc3GlobalBase         = dwc3Base;
     ctx->I2c0Base               = i2c0Base;
     ctx->SaradcBase             = saradcBase;
     ctx->PeriCruBase            = periCruBase;
+    ctx->UsbPhyGrfBase          = usbPhyGrfBase;
     ctx->I2c0Ready              = FALSE;
     ctx->SaradcReady            = FALSE;
     ctx->D0Powered              = FALSE;
@@ -2146,6 +2241,9 @@ static NTSTATUS MagiUsbPrepareHardware(
     return STATUS_SUCCESS;
 
 fail:
+    if (usbPhyGrfBase) {
+        MmUnmapIoSpace((PVOID)usbPhyGrfBase, MAGI_USBPHY_GRF_LEN);
+    }
     if (periCruBase) {
         MmUnmapIoSpace((PVOID)periCruBase, MAGI_PERI_CRU_LEN);
     }
@@ -2348,11 +2446,23 @@ static NTSTATUS MagiUsbD0Entry(
                                     : MAGI_DWC3_GCTL_PRTCAP_DEVICE;
                 if (gctl == 0xFFFFFFFFu || prtCap != wantCap) {
                     dwc3Reset = TRUE;
-                } else if (ctx->ReportedRole == UrsRoleHost) {
+                } else {
                     ULONG phyCfg = READ_REGISTER_ULONG(
                         (volatile ULONG *)(ctx->Dwc3GlobalBase + MAGI_DWC3_OFF_GUSB2PHYCFG0));
                     if (phyCfg == 0xFFFFFFFFu || (phyCfg & MAGI_DWC3_GUSB2PHYCFG_SUSPHY) != 0u) {
                         dwc3Reset = TRUE;
+                    } else if (!ctx->UsbPhyGrfBase) {
+                        dwc3Reset = TRUE;
+                    } else {
+                        ULONG con0 = READ_REGISTER_ULONG(
+                            (volatile ULONG *)(ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON0_OTG_SUS));
+                        ULONG con2 = READ_REGISTER_ULONG(
+                            (volatile ULONG *)(ctx->UsbPhyGrfBase + RK3562_USB2PHY_CON2_CLKOUT));
+                        if (con0 == 0xFFFFFFFFu || con2 == 0xFFFFFFFFu ||
+                            (con0 & RK3562_USB2PHY_OTG_SUS_MASK) != 0u ||
+                            (con2 & RK3562_USB2PHY_CLKOUT_MASK) != 0u) {
+                            dwc3Reset = TRUE;
+                        }
                     }
                 }
             }

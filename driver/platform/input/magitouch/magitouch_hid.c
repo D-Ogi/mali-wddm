@@ -130,10 +130,10 @@ bool magi_touch_parse_gsl_packet(
 
         for (i = 0u; i < count; i++) {
             /* GSL3673 packet layout starting at byte 4 (4 bytes per finger) on DOOGEE U10
-             * (verified live against portrait 800x1280 VOP2 scanout and incar_ts.ko XY_SWAP):
-             *   [0..1]: X[11:0] (little-endian, 0..799, inverted along panel X)
-             *   [2..3]: Y[11:0] (0..1279, non-inverted) | (finger_id[3:0] << 12)
-             * Resulting screen coordinates: screen_x = 799 - clamp(x), screen_y = clamp(y). */
+             * (verified live against portrait 800x1280 VOP2 scanout and GSL3673 14x26 matrix):
+             *   [0..1]: raw X[11:0] (0..895 = 14*64, scaled to 0..799 and inverted along panel X)
+             *   [2..3]: raw Y[11:0] (0..1663 = 26*64, scaled to 0..1279, non-inverted) | (id << 12)
+             * Screen coords: sx = 799 - clamp(x * 800 / 896, 799), sy = clamp(y * 1280 / 1664, 1279). */
             const uint8_t * p = &raw[4u + (i * 4u)];
             uint16_t x;
             uint16_t yw;
@@ -149,6 +149,8 @@ bool magi_touch_parse_gsl_packet(
             y  = (uint16_t)(yw & 0x0FFFu);
             id = (uint8_t)((yw >> 12) & 0x0Fu);
 
+            x = (uint16_t)(((uint32_t)x * (MAGI_TOUCH_MAX_X + 1u)) / MAGI_TOUCH_RAW_MAX_X);
+            y = (uint16_t)(((uint32_t)y * (MAGI_TOUCH_MAX_Y + 1u)) / MAGI_TOUCH_RAW_MAX_Y);
             if (x > MAGI_TOUCH_MAX_X) x = MAGI_TOUCH_MAX_X;
             if (y > MAGI_TOUCH_MAX_Y) y = MAGI_TOUCH_MAX_Y;
             raw_x[i]  = (uint16_t)(MAGI_TOUCH_MAX_X - x);
