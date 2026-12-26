@@ -21,12 +21,18 @@ typedef enum magi_escape_op {
     MAGI_ESC_OP_LAB_MMIO_READ  = 0x1001u, /* Gated: MAGI_WDDM_LAB_FLAVOUR only */
 } magi_escape_op_t;
 
-#define MAGI_BO_MAP_FLAG_EXEC      (1u << 0)
-#define MAGI_BO_MAP_FLAG_READONLY  (1u << 1)
+#define MAGI_BO_MAP_FLAG_EXEC                 (1u << 0)
+#define MAGI_BO_MAP_FLAG_READONLY             (1u << 1)
+#define MAGI_BO_MAP_FLAG_GPU_ONLY             (1u << 2) /* GPU-private BO: skip per-submit/wait CPU cache maintenance */
+
+#define MAGI_JOB_SUBMIT_FLAG_SKIP_CPU_FLUSH   (1u << 0) /* Caller asserts no CPU writes since prior flush in batch */
+
+#define MAGI_FENCE_WAIT_SLOT_MASK             0xFFu
+#define MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL     (1u << 31) /* Internal GPU->GPU barrier: skip CPU D-cache invalidate */
 
 typedef struct magi_bo_map_req {
     uint64_t user_va;         /* Page-aligned user-mode virtual address */
-    uint64_t size_bytes;      /* Page-aligned byte size (max 16 MiB per BO) */
+    uint64_t size_bytes;      /* Page-aligned byte size (max 32 MiB per BO) */
     uint32_t flags;           /* MAGI_BO_MAP_FLAG_* */
     uint32_t out_handle;      /* Assigned kernel BO handle */
     uint64_t out_gpu_va;      /* Assigned GPU virtual address in AS0 */
@@ -57,7 +63,7 @@ typedef struct magi_job_submit_req {
 } magi_job_submit_req_t;
 
 typedef struct magi_fence_wait_req {
-    uint32_t slot;            /* 0..2 */
+    uint32_t slot;            /* 0..2 | optional MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL */
     uint32_t target_fence;    /* Target fence to check/wait */
     uint32_t timeout_ms;      /* Bounded wait in ms (0 = non-blocking poll) */
     uint32_t completed_fence; /* Latest retired hardware fence */

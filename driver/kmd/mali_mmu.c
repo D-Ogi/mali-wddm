@@ -314,6 +314,7 @@ VOID MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx)
             }
             Ctx->UserBos[i].InUse          = FALSE;
             Ctx->UserBos[i].IsReadOnly     = FALSE;
+            Ctx->UserBos[i].IsGpuOnly      = FALSE;
             Ctx->UserBos[i].Handle         = 0u;
             Ctx->UserBos[i].OwnerProcessId = NULL;
             Ctx->UserBos[i].SysVa          = NULL;
@@ -380,7 +381,7 @@ VOID MagiMmuFlushUserBosForGpu(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     }
     ExAcquireFastMutex(&Ctx->MmuLock);
     for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
-        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Mdl) {
+        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Mdl && !Ctx->UserBos[i].IsGpuOnly) {
             SIZE_T bytes = ((SIZE_T)Ctx->UserBos[i].PageCount) << MALI_LPAE_PAGE_SHIFT;
             /* Clean CPU D-cache to PoC so non-coherent Mali (_CCA=0) observes CPU writes. */
             if (Ctx->UserBos[i].SysVa) {
@@ -400,7 +401,8 @@ VOID MagiMmuInvalidateUserBosForCpu(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     }
     ExAcquireFastMutex(&Ctx->MmuLock);
     for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
-        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Mdl && !Ctx->UserBos[i].IsReadOnly) {
+        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].Mdl &&
+            !Ctx->UserBos[i].IsReadOnly && !Ctx->UserBos[i].IsGpuOnly) {
             SIZE_T bytes = ((SIZE_T)Ctx->UserBos[i].PageCount) << MALI_LPAE_PAGE_SHIFT;
             /* Clean+invalidate CPU D-cache so CPU reads fresh DRAM written by non-coherent Mali. */
             if (Ctx->UserBos[i].SysVa) {
@@ -412,13 +414,14 @@ VOID MagiMmuInvalidateUserBosForCpu(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     ExReleaseFastMutex(&Ctx->MmuLock);
 }
 
+#define MAGI_CLEANUP_BATCH 64u
+
 VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE ProcessId)
 {
     ULONG   i;
     ULONG   p;
-    PMDL    mdlsToFree[MAGI_MAX_USER_BOS];
-    BOOLEAN roToFree[MAGI_MAX_USER_BOS];
-    ULONG   mdlCount = 0u;
+    PMDL    mdlsToFree[MAGI_CLEANUP_BATCH];
+    BOOLEAN roToFree[MAGI_CLEANUP_BATCH];
     BOOLEAN isOwner  = FALSE;
     BOOLEAN stopped  = TRUE;
 
@@ -444,54 +447,69 @@ VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE Process
         }
     }
 
-    ExAcquireFastMutex(&Ctx->MmuLock);
-    /* Pass 1: Unmap all PTEs for exiting process and detach MDLs before flushing GPU TLB. */
-    for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
-        if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].OwnerProcessId == ProcessId) {
-            for (p = 0u; p < Ctx->UserBos[i].PageCount; p++) {
-                MmuUnmapPageNoFlush(
-                    Ctx,
-                    Ctx->UserBos[i].GpuVa + ((ULONGLONG)p << MALI_LPAE_PAGE_SHIFT));
-            }
-            if (Ctx->UserBos[i].Mdl && mdlCount < MAGI_MAX_USER_BOS) {
-                mdlsToFree[mdlCount] = Ctx->UserBos[i].Mdl;
-                roToFree[mdlCount]   = Ctx->UserBos[i].IsReadOnly;
-                mdlCount++;
-                Ctx->UserBos[i].Mdl  = NULL;
-            }
-            Ctx->UserBos[i].InUse          = FALSE;
-            Ctx->UserBos[i].IsReadOnly     = FALSE;
-            Ctx->UserBos[i].Handle         = 0u;
-            Ctx->UserBos[i].OwnerProcessId = NULL;
-            Ctx->UserBos[i].SysVa          = NULL;
-            Ctx->UserBos[i].GpuVa          = 0ULL;
-            Ctx->UserBos[i].PageCount      = 0u;
-        }
-    }
-    /* Pass 2: Flush Mali MMU TLB/L2 BEFORE returning physical pages to the OS (prevents GPU MMU UAF). */
-    if (mdlCount > 0u) {
-        MagiArm64DsbSy();
-        MagiMmuFlushAsLocked(Ctx, 0u);
-    }
-    if (Ctx->ActiveEscapeOwnerPid == ProcessId) {
-        Ctx->ActiveEscapeOwnerPid = NULL;
-    }
-    ExReleaseFastMutex(&Ctx->MmuLock);
-    ExReleaseFastMutex(&Ctx->JmLock);
+    /* Process exiting BOs in bounded 64-entry stack batches so MAGI_MAX_USER_BOS=256 stays stack-safe. */
+    for (;;) {
+        ULONG   mdlCount = 0u;
+        BOOLEAN moreLeft = FALSE;
 
-    /* Pass 3: Invalidate CPU D-cache for writable BOs and unlock/free MDLs strictly after GPU TLB flush. */
-    for (i = 0u; i < mdlCount; i++) {
-        if (!roToFree[i]) {
-            SIZE_T bytes = (SIZE_T)MmGetMdlByteCount(mdlsToFree[i]);
-            PVOID  sysVa = MmGetSystemAddressForMdlSafe(mdlsToFree[i], NormalPagePriority | MdlMappingNoExecute);
-            if (sysVa && bytes > 0u) {
-                MagiArm64CleanInvDcacheRange(sysVa, bytes);
-                KeFlushIoBuffers(mdlsToFree[i], TRUE, TRUE);
+        ExAcquireFastMutex(&Ctx->MmuLock);
+        for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
+            if (Ctx->UserBos[i].InUse && Ctx->UserBos[i].OwnerProcessId == ProcessId) {
+                if (mdlCount >= MAGI_CLEANUP_BATCH) {
+                    moreLeft = TRUE;
+                    break;
+                }
+                for (p = 0u; p < Ctx->UserBos[i].PageCount; p++) {
+                    MmuUnmapPageNoFlush(
+                        Ctx,
+                        Ctx->UserBos[i].GpuVa + ((ULONGLONG)p << MALI_LPAE_PAGE_SHIFT));
+                }
+                if (Ctx->UserBos[i].Mdl) {
+                    mdlsToFree[mdlCount] = Ctx->UserBos[i].Mdl;
+                    roToFree[mdlCount]   = Ctx->UserBos[i].IsReadOnly;
+                    mdlCount++;
+                    Ctx->UserBos[i].Mdl  = NULL;
+                }
+                Ctx->UserBos[i].InUse          = FALSE;
+                Ctx->UserBos[i].IsReadOnly     = FALSE;
+                Ctx->UserBos[i].IsGpuOnly      = FALSE;
+                Ctx->UserBos[i].Handle         = 0u;
+                Ctx->UserBos[i].OwnerProcessId = NULL;
+                Ctx->UserBos[i].SysVa          = NULL;
+                Ctx->UserBos[i].GpuVa          = 0ULL;
+                Ctx->UserBos[i].PageCount      = 0u;
             }
         }
-        MmUnlockPages(mdlsToFree[i]);
-        IoFreeMdl(mdlsToFree[i]);
+        /* Flush Mali MMU TLB/L2 BEFORE returning physical pages to the OS (prevents GPU MMU UAF). */
+        if (mdlCount > 0u) {
+            MagiArm64DsbSy();
+            MagiMmuFlushAsLocked(Ctx, 0u);
+        }
+        if (!moreLeft && Ctx->ActiveEscapeOwnerPid == ProcessId) {
+            Ctx->ActiveEscapeOwnerPid = NULL;
+        }
+        ExReleaseFastMutex(&Ctx->MmuLock);
+
+        /* Invalidate CPU D-cache for writable BOs and unlock/free MDLs strictly after GPU TLB flush. */
+        for (i = 0u; i < mdlCount; i++) {
+            if (!roToFree[i]) {
+                SIZE_T bytes = (SIZE_T)MmGetMdlByteCount(mdlsToFree[i]);
+                PVOID  sysVa = MmGetSystemAddressForMdlSafe(mdlsToFree[i], NormalPagePriority | MdlMappingNoExecute);
+                if (sysVa && bytes > 0u) {
+                    MagiArm64CleanInvDcacheRange(sysVa, bytes);
+                    KeFlushIoBuffers(mdlsToFree[i], TRUE, TRUE);
+                }
+            }
+            MmUnlockPages(mdlsToFree[i]);
+            IoFreeMdl(mdlsToFree[i]);
+        }
+
+        if (!moreLeft) {
+            break;
+        }
     }
+
+    ExReleaseFastMutex(&Ctx->JmLock);
 }
 
 BOOLEAN MagiMmuValidateOwnerGpuVa(
@@ -575,10 +593,10 @@ NTSTATUS MagiMmuMapUserBuffer(
     if (!Ctx || !g_MagiProcessNotifyOn || !OutHandle || !OutGpuVa) {
         return STATUS_DEVICE_NOT_READY;
     }
-    if ((Flags & ~(MAGI_BO_MAP_FLAG_READONLY | MAGI_BO_MAP_FLAG_EXEC)) != 0u ||
+    if ((Flags & ~(MAGI_BO_MAP_FLAG_READONLY | MAGI_BO_MAP_FLAG_EXEC | MAGI_BO_MAP_FLAG_GPU_ONLY)) != 0u ||
         UserVa == 0ULL || (UserVa & 0xFFFULL) != 0ULL ||
         SizeBytes == 0ULL || (SizeBytes & 0xFFFULL) != 0ULL ||
-        SizeBytes > (16ULL * 1024ULL * 1024ULL)) {
+        SizeBytes > (32ULL * 1024ULL * 1024ULL)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -681,6 +699,7 @@ NTSTATUS MagiMmuMapUserBuffer(
 
     Ctx->UserBos[slot].InUse          = TRUE;
     Ctx->UserBos[slot].IsReadOnly     = ((Flags & MAGI_BO_MAP_FLAG_READONLY) != 0u) ? TRUE : FALSE;
+    Ctx->UserBos[slot].IsGpuOnly      = ((Flags & MAGI_BO_MAP_FLAG_GPU_ONLY) != 0u) ? TRUE : FALSE;
     Ctx->UserBos[slot].Handle         = ++Ctx->NextUserBoHandle;
     if (Ctx->UserBos[slot].Handle == 0u) {
         Ctx->UserBos[slot].Handle     = ++Ctx->NextUserBoHandle;
@@ -750,6 +769,7 @@ NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle
             Ctx->UserBos[i].Mdl            = NULL;
             Ctx->UserBos[i].InUse          = FALSE;
             Ctx->UserBos[i].IsReadOnly     = FALSE;
+            Ctx->UserBos[i].IsGpuOnly      = FALSE;
             Ctx->UserBos[i].Handle         = 0u;
             Ctx->UserBos[i].OwnerProcessId = NULL;
             Ctx->UserBos[i].SysVa          = NULL;

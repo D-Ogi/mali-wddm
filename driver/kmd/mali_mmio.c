@@ -473,11 +473,11 @@ NTSTATUS APIENTRY MagiEscape(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             req = (magi_job_submit_req_t *)payload;
-            /* User-mode escapes exclusively target AS0 with 64-byte-aligned job chains and zero reserved flags. */
+            /* User-mode escapes exclusively target AS0 with 64-byte-aligned job chains and validated flags. */
             if (req->slot >= MAGI_NUM_GPU_NODES ||
                 req->as_id != 0u ||
                 (req->jc_gpu_va & 0x3FULL) != 0ULL ||
-                req->config_flags != 0u) {
+                (req->config_flags & ~MAGI_JOB_SUBMIT_FLAG_SKIP_CPU_FLUSH) != 0u) {
                 hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
                 return STATUS_INVALID_PARAMETER;
             }
@@ -509,14 +509,15 @@ NTSTATUS APIENTRY MagiEscape(
                 }
                 req->out_fence_id = fence;
             }
-            st = MagiJmSubmitJobChain(
+            st = MagiJmSubmitJobChainEx(
                 ctx,
                 req->slot,
                 0u,
                 req->jc_gpu_va,
                 req->affinity_mask,
                 req->out_fence_id,
-                FALSE);
+                FALSE,
+                ((req->config_flags & MAGI_JOB_SUBMIT_FLAG_SKIP_CPU_FLUSH) != 0u) ? TRUE : FALSE);
             ExReleaseFastMutex(&ctx->JmLock);
             hdr->payload_bytes = (uint32_t)sizeof(magi_job_submit_req_t);
             hdr->status        = (int32_t)st;
@@ -533,7 +534,18 @@ NTSTATUS APIENTRY MagiEscape(
                 return STATUS_BUFFER_TOO_SMALL;
             }
             req = (magi_fence_wait_req_t *)payload;
-            st = MagiJmWaitFence(ctx, req->slot, req->target_fence, req->timeout_ms, &completed);
+            if ((req->slot & ~(MAGI_FENCE_WAIT_SLOT_MASK | MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL)) != 0u ||
+                (req->slot & MAGI_FENCE_WAIT_SLOT_MASK) >= MAGI_NUM_GPU_NODES) {
+                hdr->status = (int32_t)STATUS_INVALID_PARAMETER;
+                return STATUS_INVALID_PARAMETER;
+            }
+            st = MagiJmWaitFenceEx(
+                ctx,
+                req->slot & MAGI_FENCE_WAIT_SLOT_MASK,
+                req->target_fence,
+                req->timeout_ms,
+                ((req->slot & MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL) != 0u) ? TRUE : FALSE,
+                &completed);
             req->completed_fence = completed;
             hdr->payload_bytes   = (uint32_t)sizeof(magi_fence_wait_req_t);
             hdr->status          = (int32_t)st;

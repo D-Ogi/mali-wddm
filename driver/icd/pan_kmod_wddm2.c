@@ -168,15 +168,17 @@ bool magi_wddm2_bo_release(magi_wddm2_dev_t *dev, uint32_t handle)
     return false;
 }
 
-bool magi_wddm2_submit_jm(
+bool magi_wddm2_submit_jm_ex(
     magi_wddm2_dev_t *dev,
     uint32_t          slot,
     uint64_t          jc_gpu_va,
+    uint32_t          config_flags,
     uint32_t         *out_fence_id)
 {
     magi_wddm2_esc_submit_t pkt;
 
-    if (!dev || !dev->initialized || slot >= 3u) {
+    if (!dev || !dev->initialized || slot >= 3u ||
+        (config_flags & ~MAGI_JOB_SUBMIT_FLAG_SKIP_CPU_FLUSH) != 0u) {
         return false;
     }
 
@@ -188,6 +190,7 @@ bool magi_wddm2_submit_jm(
     pkt.req.slot          = slot;
     pkt.req.as_id         = 0u;
     pkt.req.jc_gpu_va     = jc_gpu_va;
+    pkt.req.config_flags  = config_flags;
 
     if (dev->transport.escape(dev->transport.user_ctx, &pkt, (uint32_t)sizeof(pkt)) != 0 ||
         pkt.hdr.status != 0) {
@@ -199,11 +202,21 @@ bool magi_wddm2_submit_jm(
     return true;
 }
 
-bool magi_wddm2_wait_fence(
+bool magi_wddm2_submit_jm(
+    magi_wddm2_dev_t *dev,
+    uint32_t          slot,
+    uint64_t          jc_gpu_va,
+    uint32_t         *out_fence_id)
+{
+    return magi_wddm2_submit_jm_ex(dev, slot, jc_gpu_va, 0u, out_fence_id);
+}
+
+bool magi_wddm2_wait_fence_ex(
     magi_wddm2_dev_t *dev,
     uint32_t          slot,
     uint32_t          target_fence,
-    uint32_t          timeout_ms)
+    uint32_t          timeout_ms,
+    bool              skip_cpu_inval)
 {
     magi_wddm2_esc_wait_t pkt;
 
@@ -216,7 +229,7 @@ bool magi_wddm2_wait_fence(
     pkt.hdr.version       = MAGI_ESCAPE_VERSION;
     pkt.hdr.opcode        = MAGI_ESC_OP_WAIT_FENCE;
     pkt.hdr.payload_bytes = sizeof(pkt.req);
-    pkt.req.slot          = slot;
+    pkt.req.slot          = slot | (skip_cpu_inval ? MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL : 0u);
     pkt.req.target_fence  = target_fence;
     pkt.req.timeout_ms    = timeout_ms;
 
@@ -225,4 +238,13 @@ bool magi_wddm2_wait_fence(
         return false;
     }
     return ((int32_t)(pkt.req.completed_fence - target_fence)) >= 0;
+}
+
+bool magi_wddm2_wait_fence(
+    magi_wddm2_dev_t *dev,
+    uint32_t          slot,
+    uint32_t          target_fence,
+    uint32_t          timeout_ms)
+{
+    return magi_wddm2_wait_fence_ex(dev, slot, target_fence, timeout_ms, false);
 }

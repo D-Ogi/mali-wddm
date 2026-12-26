@@ -16,7 +16,7 @@
 #define MAGI_POOL_TAG        ((ULONG)'IGAM')
 #define MAGI_KMD_VER_MAJOR   0u
 #define MAGI_KMD_VER_MINOR   2u
-#define MAGI_KMD_VER_PATCH   1u
+#define MAGI_KMD_VER_PATCH   2u
 
 #define MAGI_VIDPN_SOURCE_ID ((D3DDDI_VIDEO_PRESENT_SOURCE_ID)0u)
 #define MAGI_VIDPN_TARGET_ID ((D3DDDI_VIDEO_PRESENT_TARGET_ID)0u)
@@ -27,12 +27,13 @@
 
 #define MAGI_NUM_GPU_NODES   3u /* JS0=3D/Fragment, JS1=Tiler/Copy, JS2=Compute */
 #define MAGI_MAX_AS_SLOTS    8u /* Arm Mali Bifrost AS0..AS7 */
-#define MAGI_MAX_USER_BOS    64u
+#define MAGI_MAX_USER_BOS    256u
 #define MAGI_MAX_LPAE_PT_PAGES 136u /* Covers full 252 MiB user arena + selftest + headroom */
 
 typedef struct _MAGI_USER_BO {
     BOOLEAN   InUse;
     BOOLEAN   IsReadOnly;
+    BOOLEAN   IsGpuOnly;
     ULONG     Handle;
     HANDLE    OwnerProcessId;
     PMDL      Mdl;
@@ -443,6 +444,16 @@ VOID     MagiJmStopAllSlotsNoReset(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiJmResetAfterTimeout(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiJmResetForDeviceReset(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 ULONG    MagiJmGetInFlightAsMask(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+NTSTATUS MagiJmSubmitJobChainEx(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ ULONG AsId,
+    _In_ ULONGLONG JcGpuVa,
+    _In_ ULONGLONG AffinityMask,
+    _In_ ULONG FenceId,
+    _In_ BOOLEAN IsWddmSubmission,
+    _In_ BOOLEAN SkipCpuFlush);
+
 NTSTATUS MagiJmSubmitJobChain(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,
     _In_ ULONG Slot,
@@ -480,6 +491,14 @@ VOID     MagiJmPublishAsRootPa(
     _In_ ULONG AsId,
     _In_ ULONGLONG RootPa,
     _In_ BOOLEAN BumpGeneration);
+
+NTSTATUS MagiJmWaitFenceEx(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ ULONG TargetFence,
+    _In_ ULONG TimeoutMs,
+    _In_ BOOLEAN SkipCpuInval,
+    _Out_ PULONG OutCompletedFence);
 
 NTSTATUS MagiJmWaitFence(
     _Inout_ PMAGI_ADAPTER_CTX Ctx,

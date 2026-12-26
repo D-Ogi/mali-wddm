@@ -63,11 +63,25 @@ bool magi_wddm2_bo_register(
 
 bool magi_wddm2_bo_release(magi_wddm2_dev_t *dev, uint32_t handle);
 
+bool magi_wddm2_submit_jm_ex(
+    magi_wddm2_dev_t *dev,
+    uint32_t          slot,
+    uint64_t          jc_gpu_va,
+    uint32_t          config_flags,
+    uint32_t         *out_fence_id);
+
 bool magi_wddm2_submit_jm(
     magi_wddm2_dev_t *dev,
     uint32_t          slot,
     uint64_t          jc_gpu_va,
     uint32_t         *out_fence_id);
+
+bool magi_wddm2_wait_fence_ex(
+    magi_wddm2_dev_t *dev,
+    uint32_t          slot,
+    uint32_t          target_fence,
+    uint32_t          timeout_ms,
+    bool              skip_cpu_inval);
 
 bool magi_wddm2_wait_fence(
     magi_wddm2_dev_t *dev,

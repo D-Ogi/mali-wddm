@@ -25,6 +25,15 @@ int main(void)
     esc.version = MAGI_ESCAPE_VERSION;
     esc.opcode  = MAGI_ESC_OP_QUERY_IDENTITY;
     assert(sizeof(esc) == 24u);
+    assert(sizeof(magi_bo_map_req_t) == 32u);
+    assert(sizeof(magi_job_submit_req_t) == 32u);
+    assert(sizeof(magi_fence_wait_req_t) == 16u);
+    assert(MAGI_BO_MAP_FLAG_GPU_ONLY == (1u << 2));
+    assert((MAGI_BO_MAP_FLAG_GPU_ONLY & (MAGI_BO_MAP_FLAG_EXEC | MAGI_BO_MAP_FLAG_READONLY)) == 0u);
+    assert(MAGI_JOB_SUBMIT_FLAG_SKIP_CPU_FLUSH == (1u << 0));
+    assert((MAGI_FENCE_WAIT_SLOT_MASK & MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL) == 0u);
+    assert(MAGI_FENCE_WAIT_SLOT_MASK == 0xFFu);
+    assert(MAGI_FENCE_WAIT_FLAG_NO_CPU_INVAL == (1u << 31));
 
     printf("magi_contract_test: PASS\n");
     return 0;

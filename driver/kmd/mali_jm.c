@@ -1080,6 +1080,19 @@ NTSTATUS MagiJmSubmitJobChain(
     _In_ ULONG FenceId,
     _In_ BOOLEAN IsWddmSubmission)
 {
+    return MagiJmSubmitJobChainEx(Ctx, Slot, AsId, JcGpuVa, AffinityMask, FenceId, IsWddmSubmission, FALSE);
+}
+
+NTSTATUS MagiJmSubmitJobChainEx(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ ULONG AsId,
+    _In_ ULONGLONG JcGpuVa,
+    _In_ ULONGLONG AffinityMask,
+    _In_ ULONG FenceId,
+    _In_ BOOLEAN IsWddmSubmission,
+    _In_ BOOLEAN SkipCpuFlush)
+{
     ULONG               cfg;
     MAGI_JM_SYNC_SUBMIT sub;
     ULONG               waitMs;
@@ -1146,7 +1159,7 @@ NTSTATUS MagiJmSubmitJobChain(
     }
 
     /* Non-coherent ARM64 (_CCA=0): clean CPU D-cache for pinned user BOs before GPU reads them. */
-    if (KeGetCurrentIrql() < DISPATCH_LEVEL) {
+    if (!SkipCpuFlush && KeGetCurrentIrql() < DISPATCH_LEVEL) {
         MagiMmuFlushUserBosForGpu(Ctx);
     }
 
@@ -1589,6 +1602,17 @@ NTSTATUS MagiJmWaitFence(
     _In_ ULONG TimeoutMs,
     _Out_ PULONG OutCompletedFence)
 {
+    return MagiJmWaitFenceEx(Ctx, Slot, TargetFence, TimeoutMs, FALSE, OutCompletedFence);
+}
+
+NTSTATUS MagiJmWaitFenceEx(
+    _Inout_ PMAGI_ADAPTER_CTX Ctx,
+    _In_ ULONG Slot,
+    _In_ ULONG TargetFence,
+    _In_ ULONG TimeoutMs,
+    _In_ BOOLEAN SkipCpuInval,
+    _Out_ PULONG OutCompletedFence)
+{
     ULONGLONG start100ns;
     ULONGLONG max100ns;
     ULONG     maxMs;
@@ -1616,7 +1640,7 @@ NTSTATUS MagiJmWaitFence(
         MagiJmSyncPollSlotEx(Ctx, Slot, TargetFence, &completed, &inFlight, &jobFailed, &escapeFaultStatus);
         if ((LONG)(completed - TargetFence) >= 0) {
             /* Non-coherent ARM64 (_CCA=0): invalidate CPU D-cache so CPU sees GPU output. */
-            if (KeGetCurrentIrql() < DISPATCH_LEVEL) {
+            if (!SkipCpuInval && KeGetCurrentIrql() < DISPATCH_LEVEL) {
                 MagiMmuInvalidateUserBosForCpu(Ctx);
             }
             if (jobFailed) {
