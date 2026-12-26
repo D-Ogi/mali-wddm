@@ -134,13 +134,16 @@
 #define MAGI_SDIO_PKT_EOF_BYTES     4u
 #define MAGI_SDIO_UCOM_HDR_BYTES    12u
 #define MAGI_SDIO_SDIO2_SLOT_BYTES  1536u
+#define MAGI_SDIO_WIFI_DATA_ALIGN   256u
 #define MAGI_SDIO_BLOCK_BYTES       512u
 /* 64 slots * 1536B + 512B trailer = 98,816B (193 blocks, within SDIO 3.0 511-block CMD53 ceiling). */
 #define MAGI_SDIO_MAX_RX_BATCH      64u
 #define MAGI_SDIO_MAX_RX_HINT       MAGI_SDIO_MAX_RX_BATCH
 #define MAGI_SDIO_RX_BUF_BYTES      ((MAGI_SDIO_MAX_RX_BATCH * MAGI_SDIO_SDIO2_SLOT_BYTES) + MAGI_SDIO_BLOCK_BYTES)
-#define MAGI_SDIO_MAX_FRAME_BYTES   ((((MAGI_SDIO_PKT_HDR_BYTES + ((MAGI_SDIO_MAX_PACKET_BYTES + 3u) & ~3u) + \
-                                        MAGI_SDIO_PKT_EOF_BYTES) + (MAGI_SDIO_BLOCK_BYTES - 1u)) & \
+/* Covers Wi-Fi data port 256B align_value + 256B port-tagged EOF tail, rounded to 512B SDIO block (2048B). */
+#define MAGI_SDIO_MAX_FRAME_BYTES   ((((((MAGI_SDIO_PKT_HDR_BYTES + MAGI_SDIO_MAX_PACKET_BYTES + \
+                                          (MAGI_SDIO_WIFI_DATA_ALIGN - 1u)) & ~(MAGI_SDIO_WIFI_DATA_ALIGN - 1u)) + \
+                                        MAGI_SDIO_WIFI_DATA_ALIGN) + (MAGI_SDIO_BLOCK_BYTES - 1u)) & \
                                        ~(MAGI_SDIO_BLOCK_BYTES - 1u)))
 
 /* Service reference-counting state (pure C11, host unit-testable). */
@@ -174,13 +177,15 @@ uint32_t magisdio_rx_batch_next_count(const uint8_t * buf, uint32_t read_bytes);
 bool magisdio_rx_next_count_valid(uint32_t next_count);
 
 /* Encode a SeekWave SWT6621S SDIO2 TX packet:
- *   [aligned_len_lo, aligned_len_hi, flags, port] + payload (zero-padded to 4B) + [00, 00, 80, 00] EOF trailer
- *   + optional zero padding to 512-byte SDIO block boundary.
- * Hardware wire invariant (SV6160LITE SDIO2): the CP TX DMA parser steps by the 16-bit header length
- * field from offset +4 to locate the 32-bit EOF sentinel (0x00800000), so header length MUST carry the
- * 4-byte-aligned body stride (`(payload_len + 3) & ~3`). All upper protocols (BT H4, Wi-Fi skw_msg,
- * Wi-Fi skw_tx_desc) are self-delimiting. By contrast, SDMA RX uses fixed 1536-byte slots, so the CP
- * may populate exact unaligned byte counts in RX slot headers.
+ *   - Control / BT / Wi-Fi CMD (Port 6) ports:
+ *     [aligned_len_lo, aligned_len_hi, flags, port] + payload (zero-padded to 4B) + [00, 00, 80, 00] EOF
+ *     + optional zero padding to 512-byte SDIO block boundary.
+ *     Header length carries `(payload_len + 3) & ~3` so CP TX DMA lands on the 0x00800000 EOF word.
+ *   - Wi-Fi Data Ports 7/8 (`MAGI_SDIO_PORT_WIFI_DATA0`, `MAGI_SDIO_PORT_WIFI_DATA1`, align_value = 256):
+ *     `aligned_total = align_up(4 + payload_len, 256)`, header length = `aligned_total - 4`,
+ *     followed by a 256-byte port-tagged EOF tail `[FC, 00, 80, port]` (`0x078000FC`/`0x088000FC`)
+ *     + optional zero padding to 512-byte SDIO block boundary (up to `MAGI_SDIO_MAX_FRAME_BYTES` = 2048B).
+ * By contrast, SDMA RX uses fixed 1536-byte slots, so the CP may populate exact unaligned lengths.
  * Returns total encoded byte length (> 0) on success, or 0 on invalid parameters / insufficient out_cap. */
 uint32_t magisdio_frame_encode(
     uint8_t port,

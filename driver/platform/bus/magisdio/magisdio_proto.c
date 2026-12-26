@@ -146,6 +146,47 @@ uint32_t magisdio_frame_encode(
         return 0u;
     }
 
+    if (port == MAGI_SDIO_PORT_WIFI_DATA0 || port == MAGI_SDIO_PORT_WIFI_DATA1) {
+        /*
+         * SeekWave SWT6621S Wi-Fi Data Port 7/8 SDIO2 TX contract (align_value = 256):
+         *   - Total packet slot aligned up to 256B: aligned_total = align_up(4 + payload_len, 256)
+         *   - 4B header len = aligned_total - 4 (e.g. 0x00FC for <= 252B)
+         *   - 256B EOF tail starting at +aligned_total with port-tagged EOF header
+         *     ((256 - 4) | (1 << 23) | (port << 24)) = 0x078000FC / 0x088000FC.
+         */
+        uint32_t aligned_total = (MAGI_SDIO_PKT_HDR_BYTES + payload_len + (MAGI_SDIO_WIFI_DATA_ALIGN - 1u)) &
+                                 ~(MAGI_SDIO_WIFI_DATA_ALIGN - 1u);
+        uint32_t eof_len = MAGI_SDIO_WIFI_DATA_ALIGN - MAGI_SDIO_PKT_HDR_BYTES;
+
+        aligned_payload = aligned_total - MAGI_SDIO_PKT_HDR_BYTES;
+        frame_bytes     = aligned_total + MAGI_SDIO_WIFI_DATA_ALIGN;
+        if (pad_block_512) {
+            total_bytes = (frame_bytes + (MAGI_SDIO_BLOCK_BYTES - 1u)) & ~(MAGI_SDIO_BLOCK_BYTES - 1u);
+        } else {
+            total_bytes = frame_bytes;
+        }
+        if (total_bytes > out_cap || total_bytes > MAGI_SDIO_MAX_FRAME_BYTES) {
+            return 0u;
+        }
+
+        out_buf[0] = (uint8_t)(aligned_payload & 0xFFu);
+        out_buf[1] = (uint8_t)((aligned_payload >> 8) & 0xFFu);
+        out_buf[2] = flags;
+        out_buf[3] = port;
+
+        memcpy(out_buf + MAGI_SDIO_PKT_HDR_BYTES, payload, payload_len);
+        if (aligned_payload > payload_len) {
+            memset(out_buf + MAGI_SDIO_PKT_HDR_BYTES + payload_len, 0, aligned_payload - payload_len);
+        }
+
+        out_buf[aligned_total + 0u] = (uint8_t)(eof_len & 0xFFu);
+        out_buf[aligned_total + 1u] = (uint8_t)((eof_len >> 8) & 0xFFu);
+        out_buf[aligned_total + 2u] = MAGI_SDIO_PKT_FLAG_EOF;
+        out_buf[aligned_total + 3u] = port;
+        memset(out_buf + aligned_total + MAGI_SDIO_PKT_HDR_BYTES, 0, total_bytes - (aligned_total + MAGI_SDIO_PKT_HDR_BYTES));
+        return total_bytes;
+    }
+
     aligned_payload = (payload_len + 3u) & ~3u;
     frame_bytes     = MAGI_SDIO_PKT_HDR_BYTES + aligned_payload + MAGI_SDIO_PKT_EOF_BYTES;
     if (pad_block_512) {
@@ -161,7 +202,7 @@ uint32_t magisdio_frame_encode(
      * SDIO2 TX 4-byte LE header: [aligned_len_lo, aligned_len_hi, flags, port].
      * SeekWave SV6160LITE CP SDIO2 DMA advances by header.len from offset +4 to find the
      * 4-byte EOF word (0x00800000), so header.len MUST be 4-byte aligned (upper-layer
-     * BT H4, Wi-Fi skw_msg, and Wi-Fi skw_tx_desc headers carry exact payload lengths).
+     * BT H4 and Wi-Fi skw_msg headers carry exact payload lengths).
      */
     out_buf[0] = (uint8_t)(aligned_payload & 0xFFu);
     out_buf[1] = (uint8_t)((aligned_payload >> 8) & 0xFFu);

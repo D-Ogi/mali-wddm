@@ -860,6 +860,88 @@ bool skw_sta_tx_needs_fix_rate(
     return (eth_frame[12u] == 0x08u && eth_frame[13u] == 0x06u);
 }
 
+bool skw_tx_needs_cmd_channel(
+    const uint8_t * eth_frame,
+    size_t          eth_len)
+{
+    uint16_t etype;
+
+    if (!eth_frame || eth_len < SKW_ETH_HDR_BYTES) {
+        return false;
+    }
+    etype = (uint16_t)(((uint16_t)eth_frame[12u] << 8) | (uint16_t)eth_frame[13u]);
+    /*
+     * Verified SWT6621S STA TX control-plane routing (skw_ndo_xmit):
+     * EAPOL (0x888E), WAPI (0x88B4), TDLS (0x890D), 802.3 (<0x0600), and DHCP
+     * (IPv4 UDP 67/68, IPv6 UDP 546/547) are sent over Port 6 via SKW_CMD_TX_DATA_FRAME (0x0F).
+     */
+    if (etype == 0x888Eu || etype == 0x88B4u || etype == 0x890Du || etype < 0x0600u) {
+        return true;
+    }
+    if (etype == 0x0800u && eth_len >= SKW_ETH_HDR_BYTES + 20u) {
+        const uint8_t * ip  = eth_frame + SKW_ETH_HDR_BYTES;
+        size_t          ihl = (size_t)(ip[0] & 0x0Fu) * 4u;
+        if ((ip[0] >> 4) == 4u && ihl >= 20u && ip[9] == 17u &&
+            (ip[6] & 0x1Fu) == 0u && ip[7] == 0u &&
+            eth_len >= SKW_ETH_HDR_BYTES + ihl + 8u) {
+            const uint8_t * udp = ip + ihl;
+            uint16_t sport = (uint16_t)(((uint16_t)udp[0] << 8) | (uint16_t)udp[1]);
+            uint16_t dport = (uint16_t)(((uint16_t)udp[2] << 8) | (uint16_t)udp[3]);
+            if (sport == 67u || sport == 68u || dport == 67u || dport == 68u) {
+                return true;
+            }
+        }
+    } else if (etype == 0x86DDu && eth_len >= SKW_ETH_HDR_BYTES + 48u) {
+        const uint8_t * ip6 = eth_frame + SKW_ETH_HDR_BYTES;
+        if ((ip6[0] >> 4) == 6u && ip6[6] == 17u) {
+            const uint8_t * udp = ip6 + 40u;
+            uint16_t sport = (uint16_t)(((uint16_t)udp[0] << 8) | (uint16_t)udp[1]);
+            uint16_t dport = (uint16_t)(((uint16_t)udp[2] << 8) | (uint16_t)udp[3]);
+            if (sport == 546u || sport == 547u || dport == 546u || dport == 547u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+size_t skw_encode_tx_data_frame(
+    uint8_t *                  out_buf,
+    size_t                     out_cap,
+    uint8_t                    inst_id,
+    uint16_t                   seq,
+    const skw_tx_desc_meta_t * meta,
+    const uint8_t *            eth_frame,
+    size_t                     eth_len)
+{
+    size_t wrapped_len;
+    size_t total_len;
+
+    if (!out_buf || !meta || !eth_frame || out_cap <= SKW_MSG_HDR_BYTES) {
+        return 0u;
+    }
+    wrapped_len = skw_tx_wrap_eth_frame(
+        out_buf + SKW_MSG_HDR_BYTES,
+        out_cap - SKW_MSG_HDR_BYTES,
+        meta,
+        eth_frame,
+        eth_len);
+    if (wrapped_len == 0u) {
+        return 0u;
+    }
+    total_len = SKW_MSG_HDR_BYTES + wrapped_len;
+    if (total_len > 0xFFFFu) {
+        return 0u;
+    }
+    out_buf[0] = (uint8_t)((inst_id & 0x0Fu) | ((SKW_MSG_TYPE_CMD & 0x0Fu) << 4));
+    out_buf[1] = SKW_CMD_TX_DATA_FRAME;
+    magiwifi_wr16_le(out_buf + 2u, seq);
+    magiwifi_wr16_le(out_buf + 4u, (uint16_t)total_len);
+    out_buf[6] = 0u;
+    out_buf[7] = 0u;
+    return total_len;
+}
+
 size_t skw_tx_wrap_eth_frame(
     uint8_t *                  out_buf,
     size_t                     out_cap,
@@ -938,8 +1020,11 @@ skw_rx_unwrap_status_t skw_rx_unwrap_eth_frame(
     if (rx_len < SKW_RX_DESC_MIN_BYTES) {
         return SKW_RX_UNWRAP_INVALID;
     }
-    if ((rx_buf[4u] & SKW_RX_CREDIT_FLAG_MASK) != 0u ||
-        (rx_buf[4u] & SKW_RX_ETH_FLAG_MASK) == 0u) {
+    /*
+     * Verified SWT6621S skw_rx_desc byte +4: bit 7 (0x80) = mpdu_sniff (skip);
+     * bit 2 (0x04) = snap_match (valid Ethernet/EAPOL MSDUs may have snap_match == 0).
+     */
+    if ((rx_buf[4u] & SKW_RX_CREDIT_FLAG_MASK) != 0u) {
         return SKW_RX_UNWRAP_CREDIT_OR_SPECIAL;
     }
 

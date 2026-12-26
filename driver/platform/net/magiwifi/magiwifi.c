@@ -163,6 +163,12 @@ typedef struct _MAGI_WIFI_DEVICE_CTX {
     UCHAR                  ConnectingBssid[6];
     BOOLEAN                Connected;
     BOOLEAN                PairwiseKeyInstalled;
+    struct {
+        USHORT EtherType;   /* host byte order */
+        ULONG  ActionType;  /* WDI_EXEMPT_ACTION_TYPE */
+        ULONG  PacketType;  /* WDI_EXEMPT_PACKET_TYPE */
+    }                      PrivacyExemptions[8];
+    ULONG                  PrivacyExemptionCount;
     UCHAR                  PeerIdx;
     UCHAR                  BcMcPeerIdx;
     UCHAR                  LmacId;
@@ -213,7 +219,7 @@ typedef struct _MAGI_WIFI_QUEUE_CTX {
     NET_EXTENSION                VaExtension;
     NET_EXTENSION                ExemptionActionExtension;
     UCHAR                        EthScratch[MAGI_WIFI_RX_SLOT_BYTES];
-    UCHAR                        TxScratch[SKW_TX_DESC_BYTES + SKW_ETH_MAX_FRAME_BYTES];
+    UCHAR                        TxScratch[SKW_MSG_HDR_BYTES + SKW_TX_DESC_BYTES + SKW_ETH_MAX_FRAME_BYTES];
 } MAGI_WIFI_QUEUE_CTX, *PMAGI_WIFI_QUEUE_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MAGI_WIFI_QUEUE_CTX, MagiWifiGetQueueCtx);
@@ -2883,6 +2889,23 @@ static VOID MagiWifiProcessWdiRequest(_In_ PMAGI_WIFI_DEVICE_CTX DevCtx, _In_ WI
                 }
             }
 
+            if (macChanged) {
+                NETADAPTER adapter = NULL;
+                BOOLEAN    rundownAcquired = FALSE;
+                KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+                adapter = DevCtx->Adapter;
+                if (adapter != NULL) {
+                    rundownAcquired = ExAcquireRundownProtection(&DevCtx->AdapterRundown);
+                }
+                KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+                if (rundownAcquired && adapter) {
+                    NET_ADAPTER_LINK_LAYER_ADDRESS macAddr;
+                    NET_ADAPTER_LINK_LAYER_ADDRESS_INIT(&macAddr, 6u, assignedMac);
+                    NetAdapterSetCurrentLinkLayerAddress(adapter, &macAddr);
+                    ExReleaseRundownProtection(&DevCtx->AdapterRundown);
+                }
+            }
+
             RtlCopyMemory(attrBuf, assignedMac, 6u);
             magiwifi_wr16_le(attrBuf + 6u, assignedPortId);
             magiwifi_tlv_writer_init(&w, indBuf, sizeof(indBuf));
@@ -2900,8 +2923,10 @@ static VOID MagiWifiProcessWdiRequest(_In_ PMAGI_WIFI_DEVICE_CTX DevCtx, _In_ WI
                 MagiWifiDisconnectHardware(DevCtx, 3u);
             }
             KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
-            DevCtx->PortCreated = FALSE;
-            DevCtx->HasPortMac  = FALSE;
+            DevCtx->PortCreated           = FALSE;
+            DevCtx->HasPortMac            = FALSE;
+            DevCtx->PrivacyExemptionCount = 0u;
+            RtlZeroMemory(DevCtx->PrivacyExemptions, sizeof(DevCtx->PrivacyExemptions));
             KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
             WifiRequestComplete(Request, STATUS_SUCCESS, bytesWritten);
             MagiWifiSendIndication(DevCtx, WDI_INDICATION_DELETE_PORT_COMPLETE, portId, transId, NDIS_STATUS_SUCCESS, NULL, 0u);
@@ -3036,14 +3061,21 @@ static VOID MagiWifiProcessWdiRequest(_In_ PMAGI_WIFI_DEVICE_CTX DevCtx, _In_ WI
         }
 
         case WDI_TASK_DOT11_RESET:
+        {
+            KIRQL oldIrql;
             WifiRequestComplete(Request, STATUS_SUCCESS, bytesWritten);
             MagiWifiStopActiveScanAndComplete(DevCtx, NDIS_STATUS_REQUEST_ABORTED);
             if (MagiWifiIsConnectedLocked(DevCtx)) {
                 MagiWifiDisconnectHardware(DevCtx, 3u);
             }
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->PrivacyExemptionCount = 0u;
+            RtlZeroMemory(DevCtx->PrivacyExemptions, sizeof(DevCtx->PrivacyExemptions));
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
             MagiWifiClearBssCache(DevCtx);
             MagiWifiSendIndication(DevCtx, WDI_INDICATION_DOT11_RESET_COMPLETE, portId, transId, NDIS_STATUS_SUCCESS, NULL, 0u);
             return;
+        }
 
         case WDI_TASK_CHANGE_OPERATION_MODE:
             WifiRequestComplete(Request, STATUS_SUCCESS, bytesWritten);
@@ -3074,10 +3106,45 @@ static VOID MagiWifiProcessWdiRequest(_In_ PMAGI_WIFI_DEVICE_CTX DevCtx, _In_ WI
             WifiRequestComplete(Request, STATUS_SUCCESS, bytesWritten);
             return;
 
+        case WDI_SET_PRIVACY_EXEMPTION_LIST: {
+            magiwifi_tlv_reader_t pr;
+            magiwifi_tlv_view_t   ptlv;
+            KIRQL                 oldIrql;
+            ULONG                 cnt = 0u;
+            struct {
+                USHORT EtherType;
+                ULONG  ActionType;
+                ULONG  PacketType;
+            } tmp[8];
+
+            RtlZeroMemory(tmp, sizeof(tmp));
+            if (inTlv && inTlvLen > 0u) {
+                magiwifi_tlv_reader_init(&pr, inTlv, inTlvLen);
+                while (magiwifi_tlv_next(&pr, &ptlv) && cnt < 8u) {
+                    if (ptlv.type == MAGI_WDI_TLV_PRIVACY_EXEMPTION_ENTRY && ptlv.length >= 10u) {
+                        /* WDI_TLV_PRIVACY_EXEMPTION_ENTRY: USHORT EtherType (BE), UINT32 ActionType (LE), UINT32 PacketType (LE) */
+                        tmp[cnt].EtherType  = (USHORT)(((USHORT)ptlv.value[0] << 8) | (USHORT)ptlv.value[1]);
+                        tmp[cnt].ActionType = magiwifi_rd32_le(ptlv.value + 2u);
+                        tmp[cnt].PacketType = magiwifi_rd32_le(ptlv.value + 6u);
+                        cnt++;
+                    }
+                }
+            }
+            KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
+            DevCtx->PrivacyExemptionCount = cnt;
+            for (ULONG i = 0u; i < cnt; i++) {
+                DevCtx->PrivacyExemptions[i].EtherType  = tmp[i].EtherType;
+                DevCtx->PrivacyExemptions[i].ActionType = tmp[i].ActionType;
+                DevCtx->PrivacyExemptions[i].PacketType = tmp[i].PacketType;
+            }
+            KeReleaseSpinLock(&DevCtx->StateLock, oldIrql);
+            WifiRequestComplete(Request, STATUS_SUCCESS, bytesWritten);
+            return;
+        }
+
         case WDI_SET_POWER_STATE:
         case WDI_SET_RECEIVE_PACKET_FILTER:
         case WDI_SET_MULTICAST_LIST:
-        case WDI_SET_PRIVACY_EXEMPTION_LIST:
         case WDI_SET_DEFAULT_KEY_ID:
         case WDI_SET_NETWORK_LIST_OFFLOAD:
         case WDI_SET_END_DWELL_TIME:
@@ -3236,6 +3303,9 @@ static VOID MagiWifiEvtTxAdvance(_In_ NETPACKETQUEUE PacketQueue)
                 SIZE_T             wrappedLen;
                 BOOLEAN            encryDis = FALSE;
 
+                USHORT ethType = (USHORT)(((USHORT)ethBuf[12u] << 8) | (USHORT)ethBuf[13u]);
+                BOOLEAN useCmdChan = skw_tx_needs_cmd_channel(ethBuf, ethLen) ? TRUE : FALSE;
+
                 if (qCtx->ExemptionActionExtension.Enabled) {
                     const NET_PACKET_WIFI_EXEMPTION_ACTION * ex = WifiExtensionGetExemptionAction(
                         &qCtx->ExemptionActionExtension, pi);
@@ -3246,6 +3316,32 @@ static VOID MagiWifiEvtTxAdvance(_In_ NETPACKETQUEUE PacketQueue)
                                    !pairwiseKeyInstalled) {
                             encryDis = TRUE;
                         }
+                    }
+                } else {
+                    BOOLEAN matchedEx = FALSE;
+                    BOOLEAN isMcast   = ((ethBuf[0u] & 0x01u) != 0u) ? TRUE : FALSE;
+                    KIRQL   exIrql;
+                    KeAcquireSpinLock(&devCtx->StateLock, &exIrql);
+                    for (ULONG ei = 0u; ei < devCtx->PrivacyExemptionCount && ei < 8u; ei++) {
+                        if (devCtx->PrivacyExemptions[ei].EtherType == ethType) {
+                            ULONG pt = devCtx->PrivacyExemptions[ei].PacketType;
+                            BOOLEAN ptOk = (pt == (ULONG)WDI_EXEMPT_PACKET_TYPE_BOTH) ||
+                                           (pt == (ULONG)WDI_EXEMPT_PACKET_TYPE_UNICAST && !isMcast) ||
+                                           (pt == (ULONG)WDI_EXEMPT_PACKET_TYPE_MULTICAST && isMcast);
+                            if (ptOk) {
+                                ULONG act = devCtx->PrivacyExemptions[ei].ActionType;
+                                if (act == (ULONG)WDI_EXEMPT_ALWAYS ||
+                                    (act == (ULONG)WDI_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE && !pairwiseKeyInstalled)) {
+                                    encryDis = TRUE;
+                                }
+                                matchedEx = TRUE;
+                                break;
+                            }
+                        }
+                    }
+                    KeReleaseSpinLock(&devCtx->StateLock, exIrql);
+                    if (!matchedEx && ethType == 0x888Eu && !pairwiseKeyInstalled) {
+                        encryDis = TRUE;
                     }
                 }
 
@@ -3258,18 +3354,25 @@ static VOID MagiWifiEvtTxAdvance(_In_ NETPACKETQUEUE PacketQueue)
                  * for multicast/broadcast (falling back to peer_idx if invalid); encry_dis
                  * (word0 bit 14) disables HW encryption for WDI-exempt frames; fix_rate
                  * (word0 bit 15) is set only for STA ARP frames (EtherType 0x0806).
+                 * EAPOL/WAPI/TDLS/DHCP/802.3 route via Port 6 SKW_CMD_TX_DATA_FRAME (0x0F).
                  */
                 meta.peer_idx  = skw_sta_tx_peer_idx(peerIdx, bcMcPeerIdx, ethBuf, ethLen);
                 meta.encry_dis = encryDis ? true : false;
                 meta.fix_rate  = skw_sta_tx_needs_fix_rate(ethBuf, ethLen);
                 meta.tid       = 0u;
 
-                wrappedLen = skw_tx_wrap_eth_frame(txBuf, sizeof(qCtx->TxScratch), &meta, ethBuf, ethLen);
+                if (useCmdChan) {
+                    USHORT txSeq = MagiWifiAllocSeq(devCtx);
+                    wrappedLen = skw_encode_tx_data_frame(
+                        txBuf, sizeof(qCtx->TxScratch), 0u, txSeq, &meta, ethBuf, ethLen);
+                } else {
+                    wrappedLen = skw_tx_wrap_eth_frame(txBuf, sizeof(qCtx->TxScratch), &meta, ethBuf, ethLen);
+                }
                 if (wrappedLen > 0u && wrappedLen <= MAGI_SDIO_MAX_PACKET_BYTES) {
                     if (ExAcquireRundownProtection(&devCtx->SdioIfaceRundown)) {
                         NTSTATUS qSt = devCtx->SdioIface.QueuePortPacket(
                             devCtx->SdioIface.Header.Context,
-                            MAGI_SDIO_PORT_WIFI_DATA0,
+                            useCmdChan ? MAGI_SDIO_PORT_WIFI_CMD : MAGI_SDIO_PORT_WIFI_DATA0,
                             txBuf,
                             (ULONG)wrappedLen);
                         ExReleaseRundownProtection(&devCtx->SdioIfaceRundown);
@@ -3926,6 +4029,8 @@ static VOID MagiWifiReleaseSdioBinding(_Inout_ PMAGI_WIFI_DEVICE_CTX DevCtx)
     KeAcquireSpinLock(&DevCtx->StateLock, &oldIrql);
     DevCtx->Connected               = FALSE;
     DevCtx->PairwiseKeyInstalled    = FALSE;
+    DevCtx->PrivacyExemptionCount   = 0u;
+    RtlZeroMemory(DevCtx->PrivacyExemptions, sizeof(DevCtx->PrivacyExemptions));
     DevCtx->Connecting              = FALSE;
     DevCtx->ConnectingTargetReady   = FALSE;
     DevCtx->ConnectAborted          = FALSE;

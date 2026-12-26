@@ -50,6 +50,7 @@
 #define SKW_CMD_ASSOC               0x0Bu
 #define SKW_CMD_ADD_KEY             0x0Cu
 #define SKW_CMD_DEL_KEY             0x0Du
+#define SKW_CMD_TX_DATA_FRAME       0x0Fu
 #define SKW_CMD_DISCONNECT          0x11u
 
 /* SeekWave firmware event IDs. */
@@ -157,6 +158,7 @@
 #define MAGI_WDI_TLV_CONNECTION_SETTINGS            0x003Fu
 #define MAGI_WDI_TLV_EXTRA_ASSOC_REQUEST_IES        0x0040u
 #define MAGI_WDI_TLV_CHANNEL_INFO_LIST              0x0041u
+#define MAGI_WDI_TLV_PRIVACY_EXEMPTION_ENTRY        0x0048u
 #define MAGI_WDI_TLV_CIPHER_KEY_TKIP_KEY            0x0049u
 #define MAGI_WDI_TLV_CIPHER_KEY_TKIP_MIC            0x004Au
 #define MAGI_WDI_TLV_CIPHER_KEY_TKIP_INFO           0x004Bu
@@ -431,6 +433,19 @@ uint8_t skw_sta_tx_peer_idx(
 bool skw_sta_tx_needs_fix_rate(
     const uint8_t * eth_frame,
     size_t          eth_len);
+
+bool skw_tx_needs_cmd_channel(
+    const uint8_t * eth_frame,
+    size_t          eth_len);
+
+size_t skw_encode_tx_data_frame(
+    uint8_t *                  out_buf,
+    size_t                     out_cap,
+    uint8_t                    inst_id,
+    uint16_t                   seq,
+    const skw_tx_desc_meta_t * meta,
+    const uint8_t *            eth_frame,
+    size_t                     eth_len);
 
 typedef enum skw_rx_unwrap_status {
     SKW_RX_UNWRAP_OK = 0,

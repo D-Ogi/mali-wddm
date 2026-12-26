@@ -208,6 +208,22 @@ static void test_packet_framing_and_sdma_batch(void)
     CHECK(frame[3] == MAGI_SDIO_PORT_BT_CMD);
     CHECK(frame[14] == MAGI_SDIO_PKT_FLAG_EOF && frame[511] == 0u);
 
+    /* Wi-Fi Data Port 7 TX encode: 256B align_value (hdr_len=0x00FC) + 256B port-tagged EOF (0x078000FC) = 512B */
+    memset(frame, 0xCC, sizeof(frame));
+    enc_len = magisdio_frame_encode(
+        MAGI_SDIO_PORT_WIFI_DATA0,
+        0u,
+        payload,
+        sizeof(payload),
+        frame,
+        sizeof(frame),
+        true);
+    CHECK(enc_len == 512u);
+    CHECK(frame[0] == 0xFCu && frame[1] == 0x00u && frame[2] == 0x00u && frame[3] == MAGI_SDIO_PORT_WIFI_DATA0);
+    CHECK(memcmp(frame + 4u, payload, sizeof(payload)) == 0);
+    CHECK(frame[256] == 0xFCu && frame[257] == 0x00u && frame[258] == MAGI_SDIO_PKT_FLAG_EOF && frame[259] == MAGI_SDIO_PORT_WIFI_DATA0);
+    CHECK(frame[511] == 0u);
+
     /* UCOM / BT RX decode: strips 12-byte CP header on port 2 */
     memset(rx_slot, 0, sizeof(rx_slot));
     rx_slot[0] = 17u; /* 12B ucom header + 5B HCI event */
@@ -277,15 +293,28 @@ static void test_packet_framing_and_sdma_batch(void)
     {
         uint8_t big_payload[MAGI_SDIO_MAX_PACKET_BYTES];
         memset(big_payload, 0x5Au, sizeof(big_payload));
-        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 504u, frame, sizeof(frame), true) == 512u);
-        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 505u, frame, sizeof(frame), true) == 1024u);
-        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), true) == MAGI_SDIO_SDIO2_SLOT_BYTES);
+        /* Port 6 (cmd, 4B align): 504B -> 512B exact, 505B -> 1024B, 1528B -> 1536B round-trip. */
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0u, big_payload, 504u, frame, sizeof(frame), true) == 512u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0u, big_payload, 505u, frame, sizeof(frame), true) == 1024u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_CMD, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), true) == MAGI_SDIO_SDIO2_SLOT_BYTES);
         CHECK(frame[MAGI_SDIO_SDIO2_SLOT_BYTES - 2u] == MAGI_SDIO_PKT_FLAG_EOF);
         CHECK(magisdio_frame_decode(frame, MAGI_SDIO_SDIO2_SLOT_BYTES, &port, &flags, &dec_payload, &dec_len));
-        CHECK(port == MAGI_SDIO_PORT_WIFI_DATA0 && dec_len == MAGI_SDIO_MAX_PACKET_BYTES);
+        CHECK(port == MAGI_SDIO_PORT_WIFI_CMD && dec_len == MAGI_SDIO_MAX_PACKET_BYTES);
         CHECK(memcmp(dec_payload, big_payload, MAGI_SDIO_MAX_PACKET_BYTES) == 0);
-        /* Truncated frame_len where raw_len <= MAX_PACKET_BYTES but raw_len > frame_len - 4 */
+        /* Truncated frame_len where raw_len <= MAX_PACKET_BYTES (1528) but raw_len > frame_len - 4 */
         CHECK(!magisdio_frame_decode(frame, 100u, &port, &flags, &dec_payload, &dec_len));
+        /* Port 7/8 (data, 256B align + 256B port-tagged EOF tail): exact 252B vs 253B, unpadded, Port 8, cap check */
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 252u, frame, sizeof(frame), false) == 512u);
+        CHECK(frame[0] == 0xFCu && frame[1] == 0x00u && frame[256u] == 0xFCu && frame[258u] == MAGI_SDIO_PKT_FLAG_EOF && frame[259u] == MAGI_SDIO_PORT_WIFI_DATA0);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 253u, frame, sizeof(frame), false) == 768u);
+        CHECK(frame[0] == 0xFCu && frame[1] == 0x01u && frame[512u] == 0xFCu && frame[514u] == MAGI_SDIO_PKT_FLAG_EOF && frame[515u] == MAGI_SDIO_PORT_WIFI_DATA0);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA1, 0u, big_payload, 253u, frame, sizeof(frame), true) == 1024u);
+        CHECK(frame[512u] == 0xFCu && frame[513u] == 0x00u && frame[514u] == MAGI_SDIO_PKT_FLAG_EOF && frame[515u] == MAGI_SDIO_PORT_WIFI_DATA1);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, 504u, frame, sizeof(frame), true) == 1024u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), false) == 1792u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, 1791u, false) == 0u);
+        CHECK(magisdio_frame_encode(MAGI_SDIO_PORT_WIFI_DATA0, 0u, big_payload, MAGI_SDIO_MAX_PACKET_BYTES, frame, sizeof(frame), true) == MAGI_SDIO_MAX_FRAME_BYTES);
+        CHECK(frame[1536u] == 0xFCu && frame[1537u] == 0x00u && frame[1538u] == MAGI_SDIO_PKT_FLAG_EOF && frame[1539u] == MAGI_SDIO_PORT_WIFI_DATA0);
 
         /* Isolated raw_len == MAGI_SDIO_MAX_PACKET_BYTES + 1 inside a full 1536B slot (1529 <= 1532) */
         frame[0] = (uint8_t)((MAGI_SDIO_MAX_PACKET_BYTES + 1u) & 0xFFu);

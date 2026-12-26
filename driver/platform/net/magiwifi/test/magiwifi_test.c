@@ -1344,9 +1344,68 @@ static void test_tx_rx_data_descriptors(void)
     rx_pkt[4u] |= SKW_RX_CREDIT_FLAG_MASK;
     assert(skw_rx_unwrap_eth_frame(rx_pkt, sizeof(rx_pkt), &out_eth, &out_len) == SKW_RX_UNWRAP_CREDIT_OR_SPECIAL);
 
-    /* H6 / M9: Non-Ethernet frame filtering (SKW_RX_ETH_FLAG_MASK == 0) */
+    /* SWT6621S snap_match == 0 (rx_buf[4] == 0x00) must still deliver valid Ethernet/EAPOL MSDUs */
     rx_pkt[4u] = 0x00u;
-    assert(skw_rx_unwrap_eth_frame(rx_pkt, sizeof(rx_pkt), &out_eth, &out_len) == SKW_RX_UNWRAP_CREDIT_OR_SPECIAL);
+    assert(skw_rx_unwrap_eth_frame(rx_pkt, sizeof(rx_pkt), &out_eth, &out_len) == SKW_RX_UNWRAP_OK);
+    assert(out_eth == rx_pkt + 24u && out_len == sizeof(eth));
+
+    /* Control-plane TX routing (SKW_CMD_TX_DATA_FRAME 0x0F over Port 6): EAPOL + DHCP */
+    {
+        uint8_t eapol[64];
+        uint8_t cmd_frame[128];
+        memset(eapol, 0, sizeof(eapol));
+        eapol[12] = 0x88u;
+        eapol[13] = 0x8Eu;
+        assert(skw_tx_needs_cmd_channel(eapol, sizeof(eapol)));
+        assert(!skw_tx_needs_cmd_channel(eth, sizeof(eth)));
+        size_t clen = skw_encode_tx_data_frame(cmd_frame, sizeof(cmd_frame), 0u, 77u, &meta, eapol, sizeof(eapol));
+        assert(clen == SKW_MSG_HDR_BYTES + SKW_TX_DESC_BYTES + sizeof(eapol));
+        assert(cmd_frame[1] == SKW_CMD_TX_DATA_FRAME);
+        assert(magiwifi_rd16_le(cmd_frame + 2u) == 77u);
+        assert(magiwifi_rd16_le(cmd_frame + 4u) == (uint16_t)clen);
+        assert(cmd_frame[SKW_MSG_HDR_BYTES + 4u] == 0x88u && cmd_frame[SKW_MSG_HDR_BYTES + 5u] == 0x8Eu);
+
+        /* WAPI (0x88B4), TDLS (0x890D), 802.3 (<0x0600) -> Port 6 */
+        eapol[12] = 0x88u; eapol[13] = 0xB4u;
+        assert(skw_tx_needs_cmd_channel(eapol, sizeof(eapol)));
+        eapol[12] = 0x89u; eapol[13] = 0x0Du;
+        assert(skw_tx_needs_cmd_channel(eapol, sizeof(eapol)));
+        eapol[12] = 0x00u; eapol[13] = 0x40u;
+        assert(skw_tx_needs_cmd_channel(eapol, sizeof(eapol)));
+
+        /* IPv4 DHCP (UDP 67/68), non-first IPv4 fragment negative, bad IHL negative */
+        uint8_t dhcp4[14 + 20 + 8];
+        memset(dhcp4, 0, sizeof(dhcp4));
+        dhcp4[12] = 0x08u; dhcp4[13] = 0x00u;
+        dhcp4[14] = 0x45u; dhcp4[23] = 17u; /* IPv4 IHL=20, proto=UDP */
+        dhcp4[34] = 0x00u; dhcp4[35] = 68u; /* sport=68 */
+        dhcp4[36] = 0x00u; dhcp4[37] = 67u; /* dport=67 */
+        assert(skw_tx_needs_cmd_channel(dhcp4, sizeof(dhcp4)));
+        dhcp4[21] = 0x01u; /* non-zero fragment offset must NOT route over Port 6 */
+        assert(!skw_tx_needs_cmd_channel(dhcp4, sizeof(dhcp4)));
+        dhcp4[21] = 0x00u; dhcp4[14] = 0x44u; /* bad IHL=16 (<20) */
+        assert(!skw_tx_needs_cmd_channel(dhcp4, sizeof(dhcp4)));
+
+        /* IPv6 DHCPv6 (UDP 546/547) */
+        uint8_t dhcp6[14 + 40 + 8];
+        memset(dhcp6, 0, sizeof(dhcp6));
+        dhcp6[12] = 0x86u; dhcp6[13] = 0xDDu;
+        dhcp6[14] = 0x60u; dhcp6[20] = 17u; /* IPv6 next=UDP */
+        dhcp6[54] = 0x02u; dhcp6[55] = 0x22u; /* sport=546 */
+        dhcp6[56] = 0x02u; dhcp6[57] = 0x23u; /* dport=547 */
+        assert(skw_tx_needs_cmd_channel(dhcp6, sizeof(dhcp6)));
+        dhcp6[55] = 0x00u; dhcp6[57] = 0x00u;
+        assert(!skw_tx_needs_cmd_channel(dhcp6, sizeof(dhcp6)));
+
+        /* Error and max-MTU (1494B -> 1510B <= 1528B) checks for skw_encode_tx_data_frame */
+        assert(skw_encode_tx_data_frame(cmd_frame, SKW_MSG_HDR_BYTES, 0u, 1u, &meta, eapol, sizeof(eapol)) == 0u);
+        assert(skw_encode_tx_data_frame(NULL, sizeof(cmd_frame), 0u, 1u, &meta, eapol, sizeof(eapol)) == 0u);
+        uint8_t max_eth[SKW_ETH_MAX_FRAME_BYTES];
+        uint8_t max_cmd[SKW_MSG_HDR_BYTES + SKW_TX_DESC_BYTES + SKW_ETH_MAX_FRAME_BYTES];
+        memset(max_eth, 0xA5, sizeof(max_eth));
+        max_eth[12] = 0x88u; max_eth[13] = 0x8Eu;
+        assert(skw_encode_tx_data_frame(max_cmd, sizeof(max_cmd), 0u, 99u, &meta, max_eth, sizeof(max_eth)) == sizeof(max_cmd));
+    }
 
     /* Overflow / out-of-bounds rejection */
     rx_pkt[4u] = SKW_RX_ETH_FLAG_MASK;
