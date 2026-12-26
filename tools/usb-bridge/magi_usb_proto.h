@@ -13,20 +13,23 @@
 #define MAGI_USB_MAX_PAYLOAD      (64u * 1024u)
 #define MAGI_USB_VID              0x1209u
 #define MAGI_USB_PID              0x5236u
+#define MAGI_USB_AUTH_LEN         32u
 
 /* {7B61D6E0-4D62-4F6B-9E93-8A74C5205236} */
 #define MAGI_USBFN_GUID_STR_W     L"{7B61D6E0-4D62-4F6B-9E93-8A74C5205236}"
 #define MAGI_USBFN_GUID_INIT      { 0x7B61D6E0u, 0x4D62u, 0x4F6Bu, { 0x9Eu, 0x93u, 0x8Au, 0x74u, 0xC5u, 0x20u, 0x52u, 0x36u } }
 
 typedef enum magi_usb_op {
-    MAGI_USB_OP_PING       = 0x01u,
-    MAGI_USB_OP_EXEC       = 0x02u,
-    MAGI_USB_OP_GET_FILE   = 0x03u,
-    MAGI_USB_OP_PUT_FILE   = 0x04u,
-    MAGI_USB_OP_TCP_OPEN   = 0x10u,
-    MAGI_USB_OP_TCP_DATA   = 0x11u,
-    MAGI_USB_OP_TCP_CLOSE  = 0x12u,
-    MAGI_USB_OP_REPLY_FLAG = 0x80u,
+    MAGI_USB_OP_PING           = 0x01u,
+    MAGI_USB_OP_EXEC           = 0x02u,
+    MAGI_USB_OP_GET_FILE       = 0x03u,
+    MAGI_USB_OP_PUT_FILE       = 0x04u,
+    MAGI_USB_OP_AUTH_CHALLENGE = 0x05u,
+    MAGI_USB_OP_AUTH_VERIFY    = 0x06u,
+    MAGI_USB_OP_TCP_OPEN       = 0x10u,
+    MAGI_USB_OP_TCP_DATA       = 0x11u,
+    MAGI_USB_OP_TCP_CLOSE      = 0x12u,
+    MAGI_USB_OP_REPLY_FLAG     = 0x80u,
 } magi_usb_op_t;
 
 #pragma pack(push, 1)

@@ -26,7 +26,7 @@ if (Test-Path $mingwGcc) {
     & $mingwGcc -O2 -Wall -Wextra -Werror `
         "-I$PSScriptRoot" `
         (Join-Path $PSScriptRoot "magi_usb_bridge.c") `
-        -lkernel32 -ladvapi32 -lcfgmgr32 -lws2_32 `
+        -lkernel32 -ladvapi32 -lcfgmgr32 -lws2_32 -lbcrypt -lshell32 `
         -o $exeOut
     if ($LASTEXITCODE -ne 0) { throw "Build failed: magi_usb_bridge.exe" }
     $hash = (Get-FileHash -Algorithm SHA256 -Path $exeOut).Hash
@@ -91,7 +91,7 @@ Write-Host "==> Linking $exeOut"
     /NOLOGO /MACHINE:ARM64 /SUBSYSTEM:CONSOLE,10.00 /ENTRY:mainCRTStartup `
     /NODEFAULTLIB /OPT:REF /OPT:ICF /NXCOMPAT /DYNAMICBASE /Brepro `
     "/LIBPATH:$umLib" "/OUT:$exeOut" $obj1 $obj2 `
-    kernel32.lib advapi32.lib cfgmgr32.lib ws2_32.lib
+    kernel32.lib advapi32.lib cfgmgr32.lib ws2_32.lib bcrypt.lib shell32.lib
 if ($LASTEXITCODE -ne 0) { throw "Link failed: magi_usb_bridge.exe" }
 
 $hash = (Get-FileHash -Algorithm SHA256 -Path $exeOut).Hash

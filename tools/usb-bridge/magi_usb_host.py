@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
+import hmac
 import os
 import select
 import socket
@@ -32,6 +34,8 @@ OP_PING = 0x01
 OP_EXEC = 0x02
 OP_GET_FILE = 0x03
 OP_PUT_FILE = 0x04
+OP_AUTH_CHALLENGE = 0x05
+OP_AUTH_VERIFY = 0x06
 OP_TCP_OPEN = 0x10
 OP_TCP_DATA = 0x11
 OP_TCP_CLOSE = 0x12
@@ -277,12 +281,13 @@ class WinUsbClient:
         self.winusb.WinUsb_SetPipePolicy(self.hwinusb, self.pipe_out, self.PIPE_TRANSFER_TIMEOUT, 4, ctypes.byref(t))
 
     def close(self) -> None:
-        if self.hwinusb and self.hwinusb.value:
-            self.winusb.WinUsb_Free(self.hwinusb)
-            self.hwinusb = ctypes.c_void_p()
-        if self.hdev and self.hdev != self.INVALID_HANDLE_VALUE:
-            self.kernel32.CloseHandle(self.hdev)
-            self.hdev = None
+        with self._lock:
+            if self.hwinusb and self.hwinusb.value:
+                self.winusb.WinUsb_Free(self.hwinusb)
+                self.hwinusb = ctypes.c_void_p()
+            if self.hdev and self.hdev != self.INVALID_HANDLE_VALUE:
+                self.kernel32.CloseHandle(self.hdev)
+                self.hdev = None
 
     def _write_all(self, data: bytes) -> None:
         off = 0
@@ -324,6 +329,8 @@ class WinUsbClient:
 
     def rpc(self, op: int, payload: bytes = b"") -> bytes:
         with self._lock:
+            if not self.hwinusb or not self.hwinusb.value:
+                raise RuntimeError("WinUSB client is closed")
             seq = self.seq
             self.seq += 1
             self._write_all(pack_frame(op, seq, payload))
@@ -333,6 +340,43 @@ class WinUsbClient:
             if rop != (op | OP_REPLY_FLAG) or rseq != seq:
                 raise RuntimeError(f"Mismatched reply op=0x{rop:x} seq={rseq} (expected 0x{op | OP_REPLY_FLAG:x}/{seq})")
             return rpay
+
+
+def load_bridge_key() -> bytes:
+    env_path = os.environ.get("MAGI_USB_BRIDGE_KEY", "").strip()
+    candidates = [env_path] if env_path else [
+        os.path.join(os.environ.get("MAGI_ROOT", r"P:\Magi"), "secrets", "magi_usb_bridge.key"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            with open(path, "rb") as kf:
+                data = kf.read()
+            if len(data) != 32:
+                raise ValueError(f"Invalid bridge auth key length ({len(data)} != 32): {path}")
+            return data
+    raise FileNotFoundError(
+        "Bridge requires HMAC-SHA256 authentication but no 32-byte key was found. "
+        r"Set MAGI_USB_BRIDGE_KEY or place key at P:\Magi\secrets\magi_usb_bridge.key."
+    )
+
+
+def ensure_authenticated(cli: WinUsbClient) -> None:
+    ping_txt = cli.rpc(OP_PING).decode("utf-8", errors="replace")
+    if " auth=1 " not in f"{ping_txt} ":
+        raise RuntimeError(
+            f"Magi USB Bridge did not advertise required HMAC authentication (PING={ping_txt!r})"
+        )
+    key = load_bridge_key()
+    nonce = cli.rpc(OP_AUTH_CHALLENGE)
+    if len(nonce) != 32:
+        raise RuntimeError(f"Invalid auth challenge length: {len(nonce)}")
+    mac = hmac.new(key, nonce, hashlib.sha256).digest()
+    rsp = cli.rpc(OP_AUTH_VERIFY, mac)
+    if len(rsp) < 4:
+        raise RuntimeError(f"Short AUTH_VERIFY reply ({len(rsp)} bytes)")
+    err = struct.unpack_from("<I", rsp, 0)[0]
+    if err != 0:
+        raise PermissionError(f"Magi USB Bridge authentication failed (Win32 error {err})")
 
 
 def cmd_ping(cli: WinUsbClient) -> int:
@@ -443,10 +487,12 @@ def cmd_forward(cli: WinUsbClient, local_port: int, remote_port: int) -> int:
             conn.setblocking(False)
             pending_tx = b""
             local_eof = False
+            remote_eof = False
             fin_sent = False
             eof_last_rx = 0.0
             TCP_FLAG_FIN = 0x80000000
-            while True:
+            ERROR_GRACEFUL_DISCONNECT = 1226
+            while not stop_event.is_set():
                 if not pending_tx and not local_eof:
                     rlist, _, _ = select.select([conn], [], [], 0.005)
                     if rlist:
@@ -454,6 +500,8 @@ def cmd_forward(cli: WinUsbClient, local_port: int, remote_port: int) -> int:
                             chunk = conn.recv(8192)
                         except BlockingIOError:
                             chunk = None
+                        except (ConnectionResetError, BrokenPipeError, OSError):
+                            break
                         if chunk is not None:
                             if not chunk:
                                 local_eof = True
@@ -476,10 +524,17 @@ def cmd_forward(cli: WinUsbClient, local_port: int, remote_port: int) -> int:
                     eof_last_rx = time.monotonic()
                     view = memoryview(rx)
                     sent = 0
+                    write_deadline = time.monotonic() + 5.0
                     while sent < len(view):
-                        _, wlist, _ = select.select([], [conn], [], 5.0)
-                        if not wlist:
+                        if stop_event.is_set():
+                            derr = -1
+                            break
+                        rem = write_deadline - time.monotonic()
+                        if rem <= 0.0:
                             raise TimeoutError("Local forwarded TCP socket write timed out")
+                        _, wlist, _ = select.select([], [conn], [], min(0.1, rem))
+                        if not wlist:
+                            continue
                         try:
                             n = conn.send(view[sent:])
                         except BlockingIOError:
@@ -498,7 +553,16 @@ def cmd_forward(cli: WinUsbClient, local_port: int, remote_port: int) -> int:
                 if sending_fin:
                     fin_sent = True
                 pending_tx = b""
-                if derr != 0:
+                if derr == ERROR_GRACEFUL_DISCONNECT:
+                    if not remote_eof:
+                        remote_eof = True
+                        try:
+                            conn.shutdown(socket.SHUT_WR)
+                        except OSError:
+                            pass
+                    if local_eof and fin_sent:
+                        break
+                elif derr != 0:
                     break
                 if local_eof and not rx and (time.monotonic() - eof_last_rx) >= 10.0:
                     break
@@ -512,15 +576,28 @@ def cmd_forward(cli: WinUsbClient, local_port: int, remote_port: int) -> int:
                     pass
             conn.close()
 
+    stop_event = threading.Event()
+    workers: list[threading.Thread] = []
+    srv.settimeout(0.25)
     try:
         while True:
-            conn, _ = srv.accept()
-            t = threading.Thread(target=handle_conn, args=(conn,), daemon=True)
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                workers = [w for w in workers if w.is_alive()]
+                continue
+            t = threading.Thread(target=handle_conn, args=(conn,), daemon=False)
+            workers.append(t)
             t.start()
     except KeyboardInterrupt:
         return 0
     finally:
+        stop_event.set()
         srv.close()
+        join_deadline = time.monotonic() + 5.0
+        for w in workers:
+            rem = max(0.0, join_deadline - time.monotonic())
+            w.join(timeout=rem)
 
 
 def cmd_selftest() -> int:
@@ -543,7 +620,8 @@ def cmd_selftest() -> int:
 
     reg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "magi_usbfn.reg")
     if os.path.exists(reg_path):
-        txt = open(reg_path, "r", encoding="utf-8").read()
+        with open(reg_path, "r", encoding="utf-8") as rf:
+            txt = rf.read()
         import re
         sections: dict[str, str] = {}
         cur_sec = ""
@@ -562,17 +640,29 @@ def cmd_selftest() -> int:
         assert def_key in sections, f"Missing section {def_key} in magi_usbfn.reg"
         assert cfg_key in sections, f"Missing section {cfg_key} in magi_usbfn.reg"
         assert ifc_key in sections, f"Missing section {ifc_key} in magi_usbfn.reg"
-        assert '"IncludeDefaultCfg"=dword:00000001' in sections[root_key], (
-            "IncludeDefaultCfg must be under Control\\USBFN root in magi_usbfn.reg"
+        assert '"CurrentConfiguration"="Default"' in sections[root_key], (
+            "CurrentConfiguration must be Default in magi_usbfn.reg"
+        )
+        assert '"IncludeDefaultCfg"=dword:00000000' in sections[root_key], (
+            "IncludeDefaultCfg must be 0 under Control\\USBFN root in magi_usbfn.reg"
         )
         assert '"IncludeDefaultCfg"' not in sections[def_key], (
             "IncludeDefaultCfg must not be under Control\\USBFN\\Default in magi_usbfn.reg"
+        )
+        assert '"SerialNumberString"' not in txt, (
+            "SerialNumberString must not be hardcoded in magi_usbfn.reg"
         )
         assert '"MSOSCompatIdDescriptor"=hex:' in sections[cfg_key], (
             "MSOSCompatIdDescriptor must be under Configurations\\Default in magi_usbfn.reg"
         )
         assert '"MSOSCompatIdDescriptor"' not in sections[ifc_key], (
             "MSOSCompatIdDescriptor must not be under Interfaces\\GenericUsbFn in magi_usbfn.reg"
+        )
+        assert '"Disabled"=dword:00000000' in sections[ifc_key], (
+            "Disabled=0 must be set under Interfaces\\GenericUsbFn in magi_usbfn.reg"
+        )
+        assert '"InterfaceNumber"=dword:000000ff' in sections[ifc_key], (
+            "InterfaceNumber must be 0xFF under Interfaces\\GenericUsbFn in magi_usbfn.reg"
         )
         m = re.search(r'"MSOSExtendedPropertyDescriptor"=hex:([0-9a-fA-F,\\\s]+)', sections[ifc_key])
         assert m, "MSOSExtendedPropertyDescriptor missing under Interfaces\\GenericUsbFn in magi_usbfn.reg"
@@ -597,6 +687,7 @@ def main(argv: list[str]) -> int:
     try:
         if sub == "ping":
             return cmd_ping(cli)
+        ensure_authenticated(cli)
         if sub == "exec" and len(argv) >= 3:
             return cmd_exec(cli, " ".join(argv[2:]))
         if sub == "pull" and len(argv) == 4:
