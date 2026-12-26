@@ -280,16 +280,121 @@ static BOOLEAN APIENTRY MagiVopSetVSyncSyncRoutine(_In_opt_ PVOID Arg)
     return TRUE;
 }
 
-VOID MagiVopSetVSyncEnable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ BOOLEAN Enable)
+static BOOLEAN APIENTRY MagiSwVSyncBarrierSyncRoutine(_In_opt_ PVOID Arg)
 {
-    MAGI_VOP_VSYNC_SYNC_ARG req;
+    UNREFERENCED_PARAMETER(Arg);
+    return TRUE;
+}
 
+static BOOLEAN APIENTRY MagiSwVSyncNotifySyncRoutine(_In_opt_ PVOID Arg)
+{
+    PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)Arg;
+    if (!ctx || !ctx->FullWddmActive || !ReadBooleanAcquire(&ctx->IrqsArmed) ||
+        !ReadBooleanAcquire(&ctx->SwVSyncEnabled) || ReadBooleanAcquire(&ctx->VopHwFlipActive)) {
+        return FALSE;
+    }
+    ctx->VSyncCount++;
+    if (ctx->Dxgk.DxgkCbNotifyInterrupt) {
+        DXGKARGCB_NOTIFY_INTERRUPT_DATA note;
+        ULONGLONG fbPhys = ctx->ActiveFbPhys
+                               ? ctx->ActiveFbPhys
+                               : (ULONGLONG)ctx->PostDisplay.PhysicAddress.QuadPart;
+        RtlZeroMemory(&note, sizeof(note));
+        note.InterruptType                      = DXGK_INTERRUPT_CRTC_VSYNC;
+        note.CrtcVsync.VidPnTargetId            = MAGI_VIDPN_TARGET_ID;
+        note.CrtcVsync.PhysicalAddress.QuadPart = (LONGLONG)fbPhys;
+        ctx->Dxgk.DxgkCbNotifyInterrupt(ctx->Dxgk.DeviceHandle, &note);
+        if (ctx->Dxgk.DxgkCbQueueDpc) {
+            ctx->Dxgk.DxgkCbQueueDpc(ctx->Dxgk.DeviceHandle);
+        }
+    }
+    return TRUE;
+}
+
+static KDEFERRED_ROUTINE MagiSwVSyncDpcRoutine;
+static VOID MagiSwVSyncDpcRoutine(
+    _In_ PKDPC Dpc,
+    _In_opt_ PVOID DeferredContext,
+    _In_opt_ PVOID SystemArgument1,
+    _In_opt_ PVOID SystemArgument2)
+{
+    PMAGI_ADAPTER_CTX ctx = (PMAGI_ADAPTER_CTX)DeferredContext;
+    KIRQL             oldIrql;
+    LARGE_INTEGER     due;
+
+    UNREFERENCED_PARAMETER(Dpc);
+    UNREFERENCED_PARAMETER(SystemArgument1);
+    UNREFERENCED_PARAMETER(SystemArgument2);
+
+    if (!ctx || !ReadBooleanAcquire(&ctx->IrqsArmed)) {
+        return;
+    }
+    MagiSyncIrqMsg(ctx, MagiJmIrqMessage(ctx), MagiSwVSyncNotifySyncRoutine, ctx);
+
+    KeAcquireSpinLock(&ctx->PreemptTimerLock, &oldIrql);
+    if (ctx->TimersArmed && ReadBooleanAcquire(&ctx->SwVSyncEnabled) && ReadBooleanAcquire(&ctx->IrqsArmed) &&
+        !ReadBooleanAcquire(&ctx->VopHwFlipActive)) {
+        due.QuadPart = -166667LL; /* 60 Hz relative interval */
+        (VOID)KeSetTimer(&ctx->SwVSyncTimer, due, &ctx->SwVSyncDpc);
+    }
+    KeReleaseSpinLock(&ctx->PreemptTimerLock, oldIrql);
+}
+
+VOID MagiVopInitSwVSyncTimer(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
     if (!Ctx) {
         return;
     }
-    req.Ctx    = Ctx;
-    req.Enable = Enable;
-    MagiSyncIrqMsg(Ctx, MagiJmIrqMessage(Ctx), MagiVopSetVSyncSyncRoutine, &req);
+    WriteBooleanRelease(&Ctx->SwVSyncEnabled, FALSE);
+    KeInitializeTimer(&Ctx->SwVSyncTimer);
+    KeInitializeDpc(&Ctx->SwVSyncDpc, MagiSwVSyncDpcRoutine, Ctx);
+}
+
+VOID MagiVopCancelSwVSyncTimer(_Inout_ PMAGI_ADAPTER_CTX Ctx)
+{
+    KIRQL oldIrql;
+    if (!Ctx || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+    KeAcquireSpinLock(&Ctx->PreemptTimerLock, &oldIrql);
+    WriteBooleanRelease(&Ctx->SwVSyncEnabled, FALSE);
+    (VOID)KeCancelTimer(&Ctx->SwVSyncTimer);
+    KeReleaseSpinLock(&Ctx->PreemptTimerLock, oldIrql);
+}
+
+VOID MagiVopSetVSyncEnable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ BOOLEAN Enable)
+{
+    MAGI_VOP_VSYNC_SYNC_ARG req;
+    KIRQL                   oldIrql;
+    LARGE_INTEGER           due;
+    BOOLEAN                 armedSw = FALSE;
+
+    if (!Ctx || KeGetCurrentIrql() > DISPATCH_LEVEL) {
+        return;
+    }
+    if (ReadBooleanAcquire(&Ctx->VopHwFlipActive)) {
+        MagiVopCancelSwVSyncTimer(Ctx);
+        req.Ctx    = Ctx;
+        req.Enable = Enable;
+        MagiSyncIrqMsg(Ctx, MagiJmIrqMessage(Ctx), MagiVopSetVSyncSyncRoutine, &req);
+        return;
+    }
+    /* Full WDDM without VOP2 HW VSync IRQ (e.g. non-DOOGEE boards / QEMU): 60 Hz software VSync timer. */
+    KeAcquireSpinLock(&Ctx->PreemptTimerLock, &oldIrql);
+    if (Enable && Ctx->FullWddmActive && Ctx->TimersArmed && ReadBooleanAcquire(&Ctx->IrqsArmed)) {
+        WriteBooleanRelease(&Ctx->SwVSyncEnabled, TRUE);
+        due.QuadPart = -166667LL;
+        (VOID)KeSetTimer(&Ctx->SwVSyncTimer, due, &Ctx->SwVSyncDpc);
+        armedSw = TRUE;
+    } else {
+        WriteBooleanRelease(&Ctx->SwVSyncEnabled, FALSE);
+        (VOID)KeCancelTimer(&Ctx->SwVSyncTimer);
+    }
+    KeReleaseSpinLock(&Ctx->PreemptTimerLock, oldIrql);
+    if (!armedSw) {
+        /* DIRQL barrier: ensure any in-flight MagiSwVSyncNotifySyncRoutine finishes before returning. */
+        MagiSyncIrqMsg(Ctx, MagiJmIrqMessage(Ctx), MagiSwVSyncBarrierSyncRoutine, Ctx);
+    }
 }
 
 BOOLEAN MagiVopHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx)

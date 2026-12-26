@@ -193,6 +193,12 @@ BOOLEAN MagiPowerUpMaliCores(_Inout_ PMAGI_ADAPTER_CTX Ctx)
 
     Ctx->GpuHwResetActive = TRUE;
     KeMemoryBarrier();
+    /* Drain any concurrent AsLock holder (MagiMmuFlushAs/ProgramAs) before issuing GPU SOFT_RESET. */
+    if (KeGetCurrentIrql() <= DISPATCH_LEVEL) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&Ctx->AsLock, &oldIrql);
+        KeReleaseSpinLock(&Ctx->AsLock, oldIrql);
+    }
 
     if (!MagiPowerOnRk3562PmuGpuDomain(Ctx)) {
         Ctx->GpuPowered       = FALSE;

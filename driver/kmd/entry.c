@@ -231,7 +231,9 @@ static VOID MagiQuiesceAndMaskAllIrqsNoFlush(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     Ctx->Started = FALSE;
     /* Disarm preemption timers under PreemptTimerLock so no DPC or callback can re-arm them. */
     KeAcquireSpinLock(&Ctx->PreemptTimerLock, &oldIrql);
-    Ctx->TimersArmed = FALSE;
+    Ctx->TimersArmed    = FALSE;
+    WriteBooleanRelease(&Ctx->SwVSyncEnabled, FALSE);
+    (VOID)KeCancelTimer(&Ctx->SwVSyncTimer);
     for (msg = 0u; msg < MAGI_NUM_GPU_NODES; msg++) {
         (VOID)KeCancelTimer(&Ctx->PreemptTimer[msg]);
     }
@@ -298,6 +300,7 @@ VOID MagiTeardownAdapterHardware(_Inout_ PMAGI_ADAPTER_CTX Ctx)
         KeFlushQueuedDpcs();
     }
     MagiJmCancelPreemptTimers(Ctx);
+    MagiVopCancelSwVSyncTimer(Ctx);
 
     /* Step 3 (under JmLock): serialize MMU cleanup and MMIO unmap against MagiProcessNotifyCallback. */
     ExAcquireFastMutex(&Ctx->JmLock);
@@ -396,6 +399,7 @@ NTSTATUS APIENTRY MagiAddDevice(
         KeInitializeEvent(&ctx->JmFenceEvent[s], SynchronizationEvent, FALSE);
     }
     MagiJmInitPreemptTimers(ctx);
+    MagiVopInitSwVSyncTimer(ctx);
     if (!NT_SUCCESS(MagiJmAllocPendingRings(ctx))) {
         ExFreePoolWithTag(ctx, MAGI_POOL_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;

@@ -16,7 +16,7 @@
 #define MAGI_POOL_TAG        ((ULONG)'IGAM')
 #define MAGI_KMD_VER_MAJOR   0u
 #define MAGI_KMD_VER_MINOR   2u
-#define MAGI_KMD_VER_PATCH   0u
+#define MAGI_KMD_VER_PATCH   1u
 
 #define MAGI_VIDPN_SOURCE_ID ((D3DDDI_VIDEO_PRESENT_SOURCE_ID)0u)
 #define MAGI_VIDPN_TARGET_ID ((D3DDDI_VIDEO_PRESENT_TARGET_ID)0u)
@@ -176,6 +176,9 @@ typedef struct _MAGI_ADAPTER_CTX {
     ULONG                    VopWinMstOffset;
     ULONGLONG                ActiveFbPhys;
     BOOLEAN                  VSyncEnabled;
+    BOOLEAN                  SwVSyncEnabled;
+    KTIMER                   SwVSyncTimer;
+    KDPC                     SwVSyncDpc;
     ULONG                    VSyncCount;
     ULONGLONG                FlipCount;
 
@@ -312,6 +315,7 @@ NTSTATUS MagiMmuInit(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiMmuProgramAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId, _In_ ULONGLONG RootPageTablePa);
 VOID     MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId);
+VOID     MagiMmuFlushAsForce(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId);
 VOID     MagiMmuRestoreAllAs(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 NTSTATUS MagiMmuMapSinglePage(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG GpuVa, _In_ ULONGLONG PhysPa);
 VOID     MagiMmuUnmapSinglePage(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG GpuVa);
@@ -501,6 +505,8 @@ VOID     MagiVopProbeLiveWindow(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiVopQuiesceAtDirql(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 BOOLEAN  MagiVopFlipAddress(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG PhysAddr);
 BOOLEAN  MagiVopFlipAddressDirectNoSync(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONGLONG PhysAddr);
+VOID     MagiVopInitSwVSyncTimer(_Inout_ PMAGI_ADAPTER_CTX Ctx);
+VOID     MagiVopCancelSwVSyncTimer(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 VOID     MagiVopSetVSyncEnable(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ BOOLEAN Enable);
 BOOLEAN  MagiVopHandleIrq(_Inout_ PMAGI_ADAPTER_CTX Ctx);
 

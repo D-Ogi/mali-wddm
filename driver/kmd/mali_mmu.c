@@ -237,10 +237,11 @@ static NTSTATUS MmuMapPageNoFlush(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* AttrIdx=1 (0x48 NC + SH_MIDGARD_INNER) with SH_INNER for Shader L1 <-> L2 coherence;
-     * CPU <-> GPU coherence remains explicit via EL1 dc cvac/civac. */
+    /* AttrIdx=2 (0x88 INNER_OUTER_WB + SH_MIDGARD_INNER) with SH_INNER for Bifrost Shader L1/L2;
+     * Bifrost shader stores fault (0xEF MEMORY_ATTRIBUTES_NONCACHEABLE_3) on NC pages (0x48).
+     * CPU <-> GPU coherence remains explicit via JS L2 flush + EL1 dc cvac/civac. */
     {
-        ULONGLONG pte = mali_lpae_make_page_pte(PhysPa, Perm, 1u, true);
+        ULONGLONG pte = mali_lpae_make_page_pte(PhysPa, Perm, MALI_LPAE_ATTR_IDX_GPU_WB, true);
         if (pte == 0ULL) {
             return STATUS_INVALID_PARAMETER;
         }
@@ -302,6 +303,11 @@ VOID MagiMmuCleanup(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     for (i = 0u; i < MAGI_MAX_USER_BOS; i++) {
         if (Ctx->UserBos[i].InUse) {
             if (Ctx->UserBos[i].Mdl) {
+                if (!Ctx->UserBos[i].IsReadOnly && Ctx->UserBos[i].SysVa && Ctx->UserBos[i].PageCount > 0u) {
+                    SIZE_T bytes = ((SIZE_T)Ctx->UserBos[i].PageCount) << MALI_LPAE_PAGE_SHIFT;
+                    MagiArm64CleanInvDcacheRange(Ctx->UserBos[i].SysVa, bytes);
+                    KeFlushIoBuffers(Ctx->UserBos[i].Mdl, TRUE, TRUE);
+                }
                 MmUnlockPages(Ctx->UserBos[i].Mdl);
                 IoFreeMdl(Ctx->UserBos[i].Mdl);
                 Ctx->UserBos[i].Mdl = NULL;
@@ -345,7 +351,7 @@ NTSTATUS MagiMmuMapSinglePage(
     ExAcquireFastMutex(&Ctx->MmuLock);
     status = MmuMapPageNoFlush(Ctx, GpuVa, PhysPa, MALI_LPAE_PERM_RWX);
     if (NT_SUCCESS(status)) {
-        KeMemoryBarrier();
+        MagiArm64DsbSy();
         MagiMmuFlushAsLocked(Ctx, 0u);
     }
     ExReleaseFastMutex(&Ctx->MmuLock);
@@ -361,7 +367,7 @@ VOID MagiMmuUnmapSinglePage(
     }
     ExAcquireFastMutex(&Ctx->MmuLock);
     MmuUnmapPageNoFlush(Ctx, GpuVa);
-    KeMemoryBarrier();
+    MagiArm64DsbSy();
     MagiMmuFlushAsLocked(Ctx, 0u);
     ExReleaseFastMutex(&Ctx->MmuLock);
 }
@@ -411,6 +417,7 @@ VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE Process
     ULONG   i;
     ULONG   p;
     PMDL    mdlsToFree[MAGI_MAX_USER_BOS];
+    BOOLEAN roToFree[MAGI_MAX_USER_BOS];
     ULONG   mdlCount = 0u;
     BOOLEAN isOwner  = FALSE;
     BOOLEAN stopped  = TRUE;
@@ -447,8 +454,10 @@ VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE Process
                     Ctx->UserBos[i].GpuVa + ((ULONGLONG)p << MALI_LPAE_PAGE_SHIFT));
             }
             if (Ctx->UserBos[i].Mdl && mdlCount < MAGI_MAX_USER_BOS) {
-                mdlsToFree[mdlCount++] = Ctx->UserBos[i].Mdl;
-                Ctx->UserBos[i].Mdl    = NULL;
+                mdlsToFree[mdlCount] = Ctx->UserBos[i].Mdl;
+                roToFree[mdlCount]   = Ctx->UserBos[i].IsReadOnly;
+                mdlCount++;
+                Ctx->UserBos[i].Mdl  = NULL;
             }
             Ctx->UserBos[i].InUse          = FALSE;
             Ctx->UserBos[i].IsReadOnly     = FALSE;
@@ -470,8 +479,16 @@ VOID MagiMmuCleanupProcessBos(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ HANDLE Process
     ExReleaseFastMutex(&Ctx->MmuLock);
     ExReleaseFastMutex(&Ctx->JmLock);
 
-    /* Pass 3: Unlock and free MDLs strictly after GPU TLB invalidation. */
+    /* Pass 3: Invalidate CPU D-cache for writable BOs and unlock/free MDLs strictly after GPU TLB flush. */
     for (i = 0u; i < mdlCount; i++) {
+        if (!roToFree[i]) {
+            SIZE_T bytes = (SIZE_T)MmGetMdlByteCount(mdlsToFree[i]);
+            PVOID  sysVa = MmGetSystemAddressForMdlSafe(mdlsToFree[i], NormalPagePriority | MdlMappingNoExecute);
+            if (sysVa && bytes > 0u) {
+                MagiArm64CleanInvDcacheRange(sysVa, bytes);
+                KeFlushIoBuffers(mdlsToFree[i], TRUE, TRUE);
+            }
+        }
         MmUnlockPages(mdlsToFree[i]);
         IoFreeMdl(mdlsToFree[i]);
     }
@@ -646,7 +663,7 @@ NTSTATUS MagiMmuMapUserBuffer(
             for (u = 0u; u < p; u++) {
                 MmuUnmapPageNoFlush(Ctx, baseGpuVa + ((ULONGLONG)u << MALI_LPAE_PAGE_SHIFT));
             }
-            KeMemoryBarrier();
+            MagiArm64DsbSy();
             if (!Ctx->GpuResetInProgress) {
                 MagiMmuFlushAsLocked(Ctx, 0u);
             }
@@ -657,7 +674,7 @@ NTSTATUS MagiMmuMapUserBuffer(
         }
     }
 
-    KeMemoryBarrier();
+    MagiArm64DsbSy();
     if (!Ctx->GpuResetInProgress) {
         MagiMmuFlushAsLocked(Ctx, 0u);
     }
@@ -687,7 +704,10 @@ NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle
     ULONG   p;
     HANDLE  curPid = PsGetCurrentProcessId();
     BOOLEAN found  = FALSE;
-    PMDL    mdlToFree = NULL;
+    PMDL    mdlToFree  = NULL;
+    PVOID   sysVaFree  = NULL;
+    SIZE_T  bytesFree  = 0u;
+    BOOLEAN roFree     = TRUE;
 
     if (!Ctx || Handle == 0u) {
         return STATUS_INVALID_PARAMETER;
@@ -724,6 +744,9 @@ NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle
             MagiArm64DsbSy();
             MagiMmuFlushAsLocked(Ctx, 0u);
             mdlToFree                      = Ctx->UserBos[i].Mdl;
+            sysVaFree                      = Ctx->UserBos[i].SysVa;
+            bytesFree                      = (SIZE_T)Ctx->UserBos[i].PageCount << MALI_LPAE_PAGE_SHIFT;
+            roFree                         = Ctx->UserBos[i].IsReadOnly;
             Ctx->UserBos[i].Mdl            = NULL;
             Ctx->UserBos[i].InUse          = FALSE;
             Ctx->UserBos[i].IsReadOnly     = FALSE;
@@ -747,6 +770,12 @@ NTSTATUS MagiMmuUnmapUserBuffer(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG Handle
             }
             ExReleaseFastMutex(&Ctx->MmuLock);
             if (mdlToFree) {
+                /* Non-coherent ARM64 (_CCA=0): invalidate CPU D-cache for writable BOs before unlocking
+                 * so user-mode reads never observe stale pre-GPU lines even if WAIT_FENCE timed out. */
+                if (!roFree && sysVaFree && bytesFree > 0u) {
+                    MagiArm64CleanInvDcacheRange(sysVaFree, bytesFree);
+                    KeFlushIoBuffers(mdlToFree, TRUE, TRUE);
+                }
                 MmUnlockPages(mdlToFree);
                 IoFreeMdl(mdlToFree);
             }
@@ -789,9 +818,11 @@ VOID MagiMmuProgramAs(
     MmuWaitAsIdle(Ctx, AsId);
 }
 
-VOID MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
+static VOID MagiMmuFlushAsInternal(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId, _In_ BOOLEAN AllowDuringReset)
 {
-    if (!Ctx || !Ctx->MaliMmioVa || Ctx->GpuHwResetActive || !(Ctx->PmuDomainPowered || Ctx->GpuPowered) || AsId >= MAGI_MAX_AS_SLOTS) {
+    if (!Ctx || !Ctx->MaliMmioVa || Ctx->GpuHwResetActive ||
+        (!AllowDuringReset && Ctx->GpuResetInProgress) ||
+        !(Ctx->PmuDomainPowered || Ctx->GpuPowered) || AsId >= MAGI_MAX_AS_SLOTS) {
         return;
     }
     MagiArm64DsbSy();
@@ -802,6 +833,16 @@ VOID MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
     MmuWaitAsIdle(Ctx, AsId);
     MmuWrite32(Ctx, MALI_REG_AS_SLOT(AsId, MALI_REG_AS0_COMMAND), MALI_AS_CMD_FLUSH_MEM);
     MmuWaitAsIdle(Ctx, AsId);
+}
+
+VOID MagiMmuFlushAs(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
+{
+    MagiMmuFlushAsInternal(Ctx, AsId, FALSE);
+}
+
+VOID MagiMmuFlushAsForce(_Inout_ PMAGI_ADAPTER_CTX Ctx, _In_ ULONG AsId)
+{
+    MagiMmuFlushAsInternal(Ctx, AsId, TRUE);
 }
 
 typedef struct _MAGI_MMU_SYNC_CTX {

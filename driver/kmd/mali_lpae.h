@@ -18,6 +18,7 @@
 
 /* Lower attributes */
 #define MALI_LPAE_ATTR_IDX_SHIFT   2u
+#define MALI_LPAE_ATTR_IDX_GPU_WB  2u /* AS_MEMATTR[2]=0x88 INNER_OUTER_WB|SH_MIDGARD_INNER */
 #define MALI_LPAE_AP_RW_UNPRIV     (1ULL << 6) /* AP[2:1] = 01 (EL0/GPU RW) */
 #define MALI_LPAE_AP_RO_UNPRIV     (3ULL << 6) /* AP[2:1] = 11 (EL0/GPU RO) */
 #define MALI_LPAE_SH_NONE          (0ULL << 8)

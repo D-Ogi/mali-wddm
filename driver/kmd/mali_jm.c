@@ -634,7 +634,7 @@ static VOID MagiJmSeverAllAsOnFailedReset(_Inout_ PMAGI_ADAPTER_CTX Ctx)
     }
     for (as = 0u; as < MAGI_MAX_AS_SLOTS; as++) {
         MagiMmuProgramAs(Ctx, as, 0ULL);
-        MagiMmuFlushAs(Ctx, as);
+        MagiMmuFlushAsForce(Ctx, as);
     }
     InterlockedOr(&Ctx->AsFaultedMask, 0xFF);
     if (lockSafe) {

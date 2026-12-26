@@ -1031,9 +1031,9 @@ static NTSTATUS APIENTRY MagiWddmBuildPagingBuffer(
                         } else {
                             perm = (entry.NoExecute != 0u) ? MALI_LPAE_PERM_RW : MALI_LPAE_PERM_RWX;
                         }
-                        /* AttrIdx=1 (0x48 NC + SH_MIDGARD_INNER) with SH_INNER for intra-GPU L1 <-> L2 coherence. */
+                        /* AttrIdx=2 (0x88 INNER_OUTER_WB + SH_MIDGARD_INNER) with SH_INNER for Bifrost Shader L1/L2. */
                         pteBase[u->StartIndex + idx] = (u->PageTableLevel == 0u)
-                            ? mali_lpae_make_page_pte(pa, perm, 1u, true)
+                            ? mali_lpae_make_page_pte(pa, perm, MALI_LPAE_ATTR_IDX_GPU_WB, true)
                             : mali_lpae_make_table_pte(pa);
                     } else {
                         pteBase[u->StartIndex + idx] = MALI_LPAE_TYPE_INVALID;
@@ -1357,12 +1357,25 @@ static NTSTATUS APIENTRY MagiWddmGetScanLine(
     _In_ CONST HANDLE hAdapter,
     _Inout_ DXGKARG_GETSCANLINE * pGetScanLine)
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (!pGetScanLine) {
+    PMAGI_ADAPTER_CTX adapter = (PMAGI_ADAPTER_CTX)hAdapter;
+    ULONGLONG         phase;
+    ULONG             activeLines;
+    if (!adapter || !pGetScanLine) {
         return STATUS_INVALID_PARAMETER;
     }
-    pGetScanLine->InVerticalBlank = FALSE;
-    pGetScanLine->ScanLine = 0u;
+    if (pGetScanLine->VidPnTargetId != MAGI_VIDPN_TARGET_ID) {
+        return STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET;
+    }
+    /* Derive monotonic 60 Hz frame phase (166667 * 100ns): 96% active lines [0..activeLines-1], 4% vblank. */
+    activeLines = (adapter->PostDisplay.Height > 0u) ? adapter->PostDisplay.Height : MAGI_DEFAULT_HEIGHT;
+    phase       = KeQueryInterruptTime() % 166667ULL;
+    if (phase >= 160000ULL) {
+        pGetScanLine->InVerticalBlank = TRUE;
+        pGetScanLine->ScanLine        = 0u;
+    } else {
+        pGetScanLine->InVerticalBlank = FALSE;
+        pGetScanLine->ScanLine        = (ULONG)((phase * (ULONGLONG)activeLines) / 160000ULL);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1420,7 +1433,7 @@ static NTSTATUS APIENTRY MagiWddmControlInterrupt2(
         return STATUS_INVALID_PARAMETER;
     }
     if (ControlInterrupt2.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
-        BOOLEAN enable = (ControlInterrupt2.InterruptState == DXGK_INTERRUPT_ENABLE) ? TRUE : FALSE;
+        BOOLEAN enable = (ControlInterrupt2.CrtcVsyncState == DXGK_VSYNC_ENABLE) ? TRUE : FALSE;
         MagiVopSetVSyncEnable(adapter, enable);
     }
     return STATUS_SUCCESS;

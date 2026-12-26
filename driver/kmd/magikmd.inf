@@ -14,7 +14,7 @@ Class       = Display
 ClassGUID   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %MagiMfg%
 CatalogFile = magikmd.cat
-DriverVer   = 12/22/2026,0.2.0.0
+DriverVer   = 12/26/2026,0.2.1.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -37,7 +37,7 @@ magiumd.dll = 1
 %MagiRk3562.DeviceDesc% = Magi_Inst, ACPI\RKCP3562
 
 [Magi_Inst.NTARM64]
-FeatureScore = F8
+FeatureScore = F9
 CopyFiles    = Magi_CopyFiles
 AddReg       = Magi_UserModeReg
 
@@ -47,7 +47,8 @@ magiumd.dll
 
 [Magi_UserModeReg]
 ; Driver Isolation compliant DIRID 13 (%13%) UMD registration for Full WDDM mode.
-HKR,, UserModeDriverName, 0x00010000, %13%\magiumd.dll, %13%\magiumd.dll, %13%\magiumd.dll
+HKR,, UserModeDriverName, 0x00010000, <>, %13%\magiumd.dll, %13%\magiumd.dll, %13%\magiumd.dll
+HKR,, InstalledDisplayDrivers, 0x00010000, magiumd, magiumd, magiumd, magiumd
 
 [Magi_Inst.NTARM64.Services]
 AddService = magikmd, 0x00000002, Magi_Service_Inst

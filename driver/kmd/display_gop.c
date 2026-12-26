@@ -563,7 +563,7 @@ static NTSTATUS MagiPopulateNativeSourceModeSet(
         srcMode->Format.Graphics.VisibleRegionSize    = srcMode->Format.Graphics.PrimSurfSize;
         srcMode->Format.Graphics.Stride               = Ctx->PostDisplay.Pitch;
         srcMode->Format.Graphics.PixelFormat          = fmts[f];
-        srcMode->Format.Graphics.ColorBasis           = D3DKMDT_CB_SRGB;
+        srcMode->Format.Graphics.ColorBasis           = D3DKMDT_CB_SCRGB;
         srcMode->Format.Graphics.PixelValueAccessMode = D3DKMDT_PVAM_DIRECT;
 
         status = srcIf->pfnAddMode(hSrcSet, srcMode);
@@ -610,11 +610,20 @@ static NTSTATUS MagiPopulateNativeTargetModeSet(
     tgtMode->VideoSignalInfo.TotalSize.cy            = h;
     tgtMode->VideoSignalInfo.ActiveSize.cx           = w;
     tgtMode->VideoSignalInfo.ActiveSize.cy           = h;
-    tgtMode->VideoSignalInfo.VSyncFreq.Numerator     = MAGI_DEFAULT_REFRESH;
-    tgtMode->VideoSignalInfo.VSyncFreq.Denominator   = 1u;
-    tgtMode->VideoSignalInfo.HSyncFreq.Numerator     = h * MAGI_DEFAULT_REFRESH;
-    tgtMode->VideoSignalInfo.HSyncFreq.Denominator   = 1u;
-    tgtMode->VideoSignalInfo.PixelRate               = (SIZE_T)w * (SIZE_T)h * MAGI_DEFAULT_REFRESH;
+    if (Ctx->FullWddmActive) {
+        tgtMode->VideoSignalInfo.VSyncFreq.Numerator     = MAGI_DEFAULT_REFRESH;
+        tgtMode->VideoSignalInfo.VSyncFreq.Denominator   = 1u;
+        tgtMode->VideoSignalInfo.HSyncFreq.Numerator     = h * MAGI_DEFAULT_REFRESH;
+        tgtMode->VideoSignalInfo.HSyncFreq.Denominator   = 1u;
+        tgtMode->VideoSignalInfo.PixelRate               = (SIZE_T)w * (SIZE_T)h * MAGI_DEFAULT_REFRESH;
+    } else {
+        /* KMDOD omits DxgkDdiControlInterrupt/GetScanLine; WDK requires NOTSPECIFIED timings. */
+        tgtMode->VideoSignalInfo.VSyncFreq.Numerator     = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        tgtMode->VideoSignalInfo.VSyncFreq.Denominator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        tgtMode->VideoSignalInfo.HSyncFreq.Numerator     = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        tgtMode->VideoSignalInfo.HSyncFreq.Denominator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        tgtMode->VideoSignalInfo.PixelRate               = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    }
     tgtMode->VideoSignalInfo.ScanLineOrdering        = D3DDDI_VSSLO_PROGRESSIVE;
     tgtMode->Preference                              = D3DKMDT_MP_PREFERRED;
 
@@ -1007,11 +1016,19 @@ NTSTATUS APIENTRY MagiRecommendMonitorModes(
     mode->VideoSignalInfo.TotalSize.cy          = h;
     mode->VideoSignalInfo.ActiveSize.cx         = w;
     mode->VideoSignalInfo.ActiveSize.cy         = h;
-    mode->VideoSignalInfo.VSyncFreq.Numerator   = MAGI_DEFAULT_REFRESH;
-    mode->VideoSignalInfo.VSyncFreq.Denominator = 1u;
-    mode->VideoSignalInfo.HSyncFreq.Numerator   = h * MAGI_DEFAULT_REFRESH;
-    mode->VideoSignalInfo.HSyncFreq.Denominator = 1u;
-    mode->VideoSignalInfo.PixelRate             = (SIZE_T)w * (SIZE_T)h * MAGI_DEFAULT_REFRESH;
+    if (ctx->FullWddmActive) {
+        mode->VideoSignalInfo.VSyncFreq.Numerator   = MAGI_DEFAULT_REFRESH;
+        mode->VideoSignalInfo.VSyncFreq.Denominator = 1u;
+        mode->VideoSignalInfo.HSyncFreq.Numerator   = h * MAGI_DEFAULT_REFRESH;
+        mode->VideoSignalInfo.HSyncFreq.Denominator = 1u;
+        mode->VideoSignalInfo.PixelRate             = (SIZE_T)w * (SIZE_T)h * MAGI_DEFAULT_REFRESH;
+    } else {
+        mode->VideoSignalInfo.VSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        mode->VideoSignalInfo.VSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        mode->VideoSignalInfo.HSyncFreq.Numerator   = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        mode->VideoSignalInfo.HSyncFreq.Denominator = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+        mode->VideoSignalInfo.PixelRate             = D3DKMDT_FREQUENCY_NOTSPECIFIED;
+    }
     mode->VideoSignalInfo.ScanLineOrdering      = D3DDDI_VSSLO_PROGRESSIVE;
     mode->ColorBasis                            = D3DKMDT_CB_SRGB;
     mode->ColorCoeffDynamicRanges.FirstChannel  = 8u;
