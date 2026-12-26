@@ -1882,9 +1882,12 @@ static int query_bulk_pipes(HANDLE hDev, USBFN_BUS_SPEED speed,
     m_memset(&info, 0, sizeof(info));
     DWORD got = 0;
 
+    /* Inbox ufx01000.sys completes IOCTL_GENERICUSBFN_GET_CLASS_INFO_EX via
+     * WdfRequestComplete (IoStatus.Information == 0) after filling the
+     * METHOD_OUT_DIRECT buffer, so accept got == 0 or got >= sizeof(info). */
     if (!ioctl_sync(hDev, IOCTL_GENERICUSBFN_GET_CLASS_INFO_EX,
                     NULL, 0, &info, (DWORD)sizeof(info), &got) ||
-        got < (DWORD)sizeof(info)) {
+        (got != 0u && got < (DWORD)sizeof(info))) {
         return 0;
     }
 
